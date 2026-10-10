@@ -79,6 +79,7 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
     *   🟣 **Violet**: *Fake* GPS fix (injected when `ALPHALOC_FAKE_GPS=1`).
     *   🔴 **Red**: No fix (searching for satellites).
 3.  **Third Flash: Battery Level (Optional)**
+    *   Skipped when the battery monitor has no valid reading.
     *   🟢 **Green**: > 50%
     *   🟡 **Yellow**: > 30%
     *   🔴 **Red**: <= 30%
@@ -308,9 +309,25 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_BATTERY_SDA_PIN` | I2C SDA pin for battery monitor. | (Board dependent) |
 | `ALPHALOC_BATTERY_SCL_PIN` | I2C SCL pin for battery monitor. | (Board dependent) |
 | `ALPHALOC_BATTERY_I2C_POWER_PIN` | Optional power-enable pin for I2C battery monitor. | (Unset) |
+| `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
 | `DALPHALOC_FACTORY_RESET` | If set to `1`, wipes NVS settings on boot. Dangerous. | Undefined |
+
+Battery monitoring is optional: USB-powered operation continues without a
+battery. Unavailable readings show **Battery: n/a** in the web UI and skip the
+battery LED flash. A missing or failing gauge is retried every minute.
+
+For older Feather ESP32-S3 boards with an LC709203F, set
+`ALPHALOC_LC709203F_APA` to suit your pack. Manufacturer examples for the
+standard LiPo profile are `0x08` (100 mAh), `0x0B` (200 mAh), `0x10` (500 mAh),
+`0x19` (1000 mAh), `0x2D` (2000 mAh), and `0x36` (3000 mAh). The firmware uses
+I2C temperature mode with a fixed 25°C assumption, so percentage accuracy
+depends on pack calibration and temperature. See the
+[LC709203F datasheet](https://cdn-learn.adafruit.com/assets/assets/000/094/597/original/LC709203F-D.PDF).
+The [Feather schematic](https://github.com/adafruit/Adafruit-Feather-ESP32-S3-PCB/blob/main/Adafruit%20ESP32-S3%208MB%20No%20PSRAM.sch)
+has no dedicated battery-presence signal: voltage on the charger's battery
+terminal can still produce a reading with no battery connected.
 
 **Security Best Practices:**
 - Keep `ALPHALOC_BLE_CONFIG=0` in production builds
