@@ -399,7 +399,6 @@ static void gps_task(void *arg) {
     }
 
     if (len == 0) {
-      vTaskDelay(pdMS_TO_TICKS(s_cfg.update_interval_ms));
       continue;
     }
 
