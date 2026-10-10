@@ -6,6 +6,7 @@
 #include "ble_config_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
 #include "host/ble_att.h"
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
@@ -76,7 +77,6 @@ static bool s_discovery_reconnect_pending;
 static bool s_dd21_in_progress;
 static struct ble_npl_callout s_setup_retry_callout;
 static bool s_setup_retry_initialized;
-static bool s_setup_retry_enabled;
 static uint8_t s_own_addr_type;
 static const app_config_t *s_cfg;
 static ble_focus_cb_t s_focus_cb;
@@ -117,6 +117,45 @@ static bool s_payload_logged;
 static bool s_bonded_camera;
 static bool s_rebond_attempted;
 static bool s_retried_disc_after_enc;
+
+// The status/mailbox and focus callback pair are protected by this lock.
+// Camera/GATT state belongs to the NimBLE host task after initialization.
+static portMUX_TYPE s_client_lock = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+  bool active;
+  bool connected;
+  bool bonded;
+  bool ready;
+  bool pending;
+  bool wakeup_pending;
+  gps_fix_t fix;
+} s_client;
+static struct ble_npl_callout s_location_callout;
+static bool s_location_callout_initialized;
+
+static bool client_active(void) {
+  portENTER_CRITICAL(&s_client_lock);
+  bool active = s_client.active;
+  portEXIT_CRITICAL(&s_client_lock);
+  return active;
+}
+
+// Host-only: invalidate pending data whenever the connection or setup changes.
+// Clearing the copied fix also handles reused connection/attribute handles.
+static void publish_camera_status(bool invalidate_location) {
+  portENTER_CRITICAL(&s_client_lock);
+  s_client.connected = s_client.active &&
+                       s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE;
+  s_client.bonded = s_client.connected && s_bonded_camera;
+  s_client.ready = s_client.connected && s_location_callout_initialized &&
+                   s_encrypted && s_location_enabled &&
+                   !s_discovery_reconnect_pending && s_handles.chr_dd11 != 0 &&
+                   (s_handles.chr_dd21 == 0 || s_dd21_ready);
+  if (invalidate_location) {
+    s_client.pending = false;
+  }
+  portEXIT_CRITICAL(&s_client_lock);
+}
 
 static void ble_start_scan(void);
 static void schedule_dsc_retry(void);
@@ -223,6 +262,7 @@ static void reset_camera_setup_state(void) {
   s_last_disc_attempt_us = 0;
   s_last_dd21_attempt_us = 0;
   s_last_loc_enable_attempt_us = 0;
+  publish_camera_status(true);
   schedule_camera_setup_retry();
 }
 
@@ -354,7 +394,7 @@ static bool uuid16_matches(const ble_uuid_any_t *uuid, uint16_t short_uuid);
 static void start_all_char_discovery(uint16_t conn_handle);
 
 static bool begin_discovery(uint16_t conn_handle, disc_state_t state) {
-  if (!s_setup_retry_enabled || conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+  if (!client_active() || conn_handle == BLE_HS_CONN_HANDLE_NONE ||
       conn_handle != s_handles.conn_handle || s_discovery_reconnect_pending ||
       s_discovery_in_progress || s_dsc_in_progress) {
     return false;
@@ -367,7 +407,7 @@ static bool begin_discovery(uint16_t conn_handle, disc_state_t state) {
 }
 
 static bool discovery_callback_current(uint16_t conn_handle, void *arg) {
-  return conn_handle == s_handles.conn_handle && s_setup_retry_enabled &&
+  return conn_handle == s_handles.conn_handle && client_active() &&
          !s_discovery_reconnect_pending &&
          (s_discovery_in_progress || s_dsc_in_progress) &&
          (uintptr_t)arg == s_discovery_generation;
@@ -388,6 +428,7 @@ static void reconnect_camera_discovery(void) {
     s_location_enabled = false;
     s_loc_enable_in_flight = false;
     s_loc_enable_generation++;
+    publish_camera_status(true);
     if (s_dsc_retry_initialized) {
       ble_npl_callout_stop(&s_dsc_retry_callout);
     }
@@ -473,7 +514,8 @@ static int dd21_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg) {
   (void)arg;
-  if (conn_handle != s_handles.conn_handle || s_discovery_reconnect_pending) {
+  if (!client_active() || conn_handle != s_handles.conn_handle ||
+      s_discovery_reconnect_pending) {
     return 0;
   }
   s_dd21_in_progress = false;
@@ -529,7 +571,7 @@ static int cccd_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
-  if (conn_handle != s_handles.conn_handle) {
+  if (!client_active() || conn_handle != s_handles.conn_handle) {
     return 0;
   }
   cccd_ctx_t *ctx = (cccd_ctx_t *)arg;
@@ -625,7 +667,7 @@ static void try_start_pending_dsc(uint16_t conn_handle) {
 
 static void dsc_retry_cb(struct ble_npl_event *event) {
   (void)event;
-  if (!s_setup_retry_enabled || s_discovery_reconnect_pending ||
+  if (!client_active() || s_discovery_reconnect_pending ||
       s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE ||
       !s_dsc_pending_ff02 || s_dsc_in_progress) {
     return;
@@ -644,7 +686,7 @@ static void dsc_retry_cb(struct ble_npl_event *event) {
 }
 
 static void schedule_dsc_retry(void) {
-  if (!s_dsc_retry_initialized || !s_setup_retry_enabled ||
+  if (!s_dsc_retry_initialized || !client_active() ||
       s_discovery_reconnect_pending ||
       s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
     return;
@@ -660,7 +702,8 @@ static int dd31_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
-  if (conn_handle != s_handles.conn_handle || !s_loc_enable_in_flight ||
+  if (!client_active() || conn_handle != s_handles.conn_handle ||
+      !s_loc_enable_in_flight ||
       (uintptr_t)arg != s_loc_enable_generation) {
     return 0;
   }
@@ -672,6 +715,7 @@ static int dd31_write_cb(uint16_t conn_handle,
     return 0;
   }
   s_location_enabled = true;
+  publish_camera_status(false);
   ESP_LOGI(TAG, "Location updates enabled");
   return 0;
 }
@@ -680,7 +724,8 @@ static int dd30_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
-  if (conn_handle != s_handles.conn_handle || !s_loc_enable_in_flight ||
+  if (!client_active() || conn_handle != s_handles.conn_handle ||
+      !s_loc_enable_in_flight ||
       (uintptr_t)arg != s_loc_enable_generation) {
     return 0;
   }
@@ -804,7 +849,7 @@ static void retry_camera_setup(void) {
 }
 
 static void schedule_camera_setup_retry(void) {
-  if (!s_setup_retry_initialized || !s_setup_retry_enabled ||
+  if (!s_setup_retry_initialized || !client_active() ||
       s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
     return;
   }
@@ -817,7 +862,7 @@ static void schedule_camera_setup_retry(void) {
 
 static void camera_setup_retry_cb(struct ble_npl_event *event) {
   (void)event;
-  if (!s_setup_retry_enabled) {
+  if (!client_active()) {
     return;
   }
   retry_camera_setup();
@@ -1183,7 +1228,10 @@ static bool build_location_payload(const gps_fix_t *fix, bool require_tz_dst,
   return true;
 }
 
-bool ble_client_send_location(const gps_fix_t *fix) {
+static bool send_location_on_host(const gps_fix_t *fix) {
+  if (!client_active() || !s_encrypted || s_discovery_reconnect_pending) {
+    return false;
+  }
   if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
     VLOGW("Skip location send: no connection");
     return false;
@@ -1203,9 +1251,20 @@ bool ble_client_send_location(const gps_fix_t *fix) {
   app_config_t cfg;
   int16_t tz_off_min = s_tz_off_min;
   int16_t dst_off_min = s_dst_off_min;
-  if (config_get_snapshot(s_cfg, &cfg)) {
+  config_set_defaults(&cfg);
+  if (s_cfg) {
+    if (!config_get_snapshot(s_cfg, &cfg)) {
+      ESP_LOGW(TAG, "Location send skipped: configuration unavailable");
+      return false;
+    }
     tz_off_min = cfg.tz_offset_min;
     dst_off_min = cfg.dst_offset_min;
+  }
+  // A fix may expire while waiting for the host queue to drain.
+  int64_t age_us = esp_timer_get_time() - fix->last_fix_time_us;
+  if (age_us < 0 || age_us > (int64_t)cfg.max_gps_age_s * 1000000LL) {
+    VLOGW("Skip location send: GPS fix expired");
+    return false;
   }
   uint8_t payload[95];
   size_t payload_len = 0;
@@ -1217,6 +1276,9 @@ bool ble_client_send_location(const gps_fix_t *fix) {
   uint16_t mtu = ble_att_mtu(s_handles.conn_handle);
   uint16_t max_payload = mtu > 3 ? (uint16_t)(mtu - 3) : 0;
   int rc = 0;
+  if (!client_active()) {
+    return false;
+  }
   if (payload_len > max_payload) {
     struct os_mbuf *om = ble_hs_mbuf_from_flat(payload, (uint16_t)payload_len);
     if (om == NULL) {
@@ -1238,6 +1300,9 @@ bool ble_client_send_location(const gps_fix_t *fix) {
 #endif
   VLOGI("Location write %s (%u bytes)", rc == 0 ? "ok" : "failed",
         (unsigned)payload_len);
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Location write start failed: %d", rc);
+  }
   if (rc == 0 && s_ff02_cccd_deferred && !s_ff02_cccd_sent && s_encrypted &&
       s_handles.cccd_ff02 != 0) {
     ESP_LOGI(TAG, "Enabling FF02 notifications after first location write");
@@ -1246,13 +1311,72 @@ bool ble_client_send_location(const gps_fix_t *fix) {
   return rc == 0;
 }
 
-bool ble_client_is_connected(void) {
-  return s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE;
+static void location_send_cb(struct ble_npl_event *event) {
+  (void)event;
+  gps_fix_t fix;
+  portENTER_CRITICAL(&s_client_lock);
+  bool pending = s_client.active && s_client.ready && s_client.pending;
+  if (pending) {
+    fix = s_client.fix;
+  }
+  s_client.pending = false;
+  s_client.wakeup_pending = false;
+  portEXIT_CRITICAL(&s_client_lock);
+  if (pending) {
+    send_location_on_host(&fix);
+  }
 }
 
-bool ble_client_is_bonded(void) { return s_bonded_camera; }
+bool ble_client_send_location(const gps_fix_t *fix) {
+  if (!fix || !fix->valid) {
+    return false;
+  }
+  portENTER_CRITICAL(&s_client_lock);
+  if (!s_client.ready) {
+    portEXIT_CRITICAL(&s_client_lock);
+    return false;
+  }
+  // One owned copy: newer updates replace a fix still waiting for dispatch.
+  s_client.fix = *fix;
+  s_client.pending = true;
+  bool wakeup = !s_client.wakeup_pending;
+  s_client.wakeup_pending = true;
+  portEXIT_CRITICAL(&s_client_lock);
+  if (wakeup) {
+    // The timer posts a persistent event to the host queue. Direct queue put
+    // can block a host-task producer (the focus callback) if that queue is full.
+    int rc = ble_npl_callout_reset(&s_location_callout,
+                                  ble_npl_time_ms_to_ticks32(1));
+    if (rc != 0) {
+      portENTER_CRITICAL(&s_client_lock);
+      s_client.pending = false;
+      s_client.wakeup_pending = false;
+      portEXIT_CRITICAL(&s_client_lock);
+      ESP_LOGW(TAG, "Location send scheduling failed: %d", rc);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ble_client_is_connected(void) {
+  portENTER_CRITICAL(&s_client_lock);
+  bool connected = s_client.connected;
+  portEXIT_CRITICAL(&s_client_lock);
+  return connected;
+}
+
+bool ble_client_is_bonded(void) {
+  portENTER_CRITICAL(&s_client_lock);
+  bool bonded = s_client.bonded;
+  portEXIT_CRITICAL(&s_client_lock);
+  return bonded;
+}
 
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
+  if (!client_active()) {
+    return 0;
+  }
   switch (event->type) {
   case BLE_GAP_EVENT_DISC: {
     struct ble_hs_adv_fields fields;
@@ -1283,6 +1407,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     if (event->connect.status == 0) {
       if (s_connecting_camera) {
         s_handles.conn_handle = event->connect.conn_handle;
+        publish_camera_status(true);
         ESP_LOGI(TAG, "Connected to camera");
         struct ble_gap_conn_desc desc;
         if (ble_gap_conn_find(s_handles.conn_handle, &desc) == 0 &&
@@ -1345,6 +1470,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       s_bonded_camera = false;
       s_rebond_attempted = false;
       s_retried_disc_after_enc = false;
+      publish_camera_status(true);
       ble_start_scan();
     } else {
       ESP_LOGI(TAG, "Config client disconnected");
@@ -1378,8 +1504,12 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
           memcmp(event->notify_rx.om->om_data, focus_msg, sizeof(focus_msg)) ==
               0) {
         ESP_LOGI(TAG, "Focus acquired notification");
-        if (s_focus_cb) {
-          s_focus_cb(s_focus_ctx);
+        portENTER_CRITICAL(&s_client_lock);
+        ble_focus_cb_t cb = s_focus_cb;
+        void *ctx = s_focus_ctx;
+        portEXIT_CRITICAL(&s_client_lock);
+        if (cb) {
+          cb(ctx);
         }
       }
     }
@@ -1453,6 +1583,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     } else {
       s_bonded_camera = false;
     }
+    publish_camera_status(!s_encrypted);
     ESP_LOGI(TAG, "Encryption %s", s_encrypted ? "enabled" : "failed");
     if (s_encrypted && s_dd21_pending && s_handles.chr_dd21 != 0 &&
         !s_dd21_ready) {
@@ -1541,6 +1672,16 @@ void ble_client_init(const app_config_t *cfg) {
 #endif
 
   nimble_port_init();
+  if (!s_location_callout_initialized) {
+    int rc = ble_npl_callout_init(&s_location_callout,
+                                 nimble_port_get_dflt_eventq(),
+                                 location_send_cb, NULL);
+    if (rc == 0) {
+      s_location_callout_initialized = true;
+    } else {
+      ESP_LOGE(TAG, "Location send initialization failed: %d", rc);
+    }
+  }
   if (!s_setup_retry_initialized) {
     int rc = ble_npl_callout_init(&s_setup_retry_callout,
                                  nimble_port_get_dflt_eventq(),
@@ -1551,7 +1692,12 @@ void ble_client_init(const app_config_t *cfg) {
       ESP_LOGE(TAG, "Camera setup retry initialization failed: %d", rc);
     }
   }
-  s_setup_retry_enabled = true;
+  portENTER_CRITICAL(&s_client_lock);
+  s_client.active = true;
+  s_client.pending = false;
+  s_client.wakeup_pending = false;
+  portEXIT_CRITICAL(&s_client_lock);
+  publish_camera_status(true);
   ble_svc_gap_init();
   ble_svc_gatt_init();
   ble_store_config_init();
@@ -1585,16 +1731,24 @@ void ble_client_init(const app_config_t *cfg) {
 }
 
 void ble_client_set_focus_callback(ble_focus_cb_t cb, void *ctx) {
+  portENTER_CRITICAL(&s_client_lock);
   s_focus_cb = cb;
   s_focus_ctx = ctx;
+  portEXIT_CRITICAL(&s_client_lock);
 }
 
 void ble_client_deinit(void) {
-  s_loc_enable_in_flight = false;
-  s_loc_enable_generation++;
-  s_discovery_generation++;
-  s_setup_retry_enabled = false;
+  portENTER_CRITICAL(&s_client_lock);
+  s_client.active = false;
+  s_client.connected = false;
+  s_client.bonded = false;
+  s_client.ready = false;
+  s_client.pending = false;
+  portEXIT_CRITICAL(&s_client_lock);
   // Keep the callout allocated while the NimBLE host and its queue are alive.
+  if (s_location_callout_initialized) {
+    ble_npl_callout_stop(&s_location_callout);
+  }
   if (s_setup_retry_initialized) {
     ble_npl_callout_stop(&s_setup_retry_callout);
   }
