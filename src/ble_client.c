@@ -106,6 +106,7 @@ static bool s_service_changed_reconnect_attempted;
 static bool s_payload_logged;
 #endif
 static bool s_bonded_camera;
+static bool s_rebond_attempted;
 static bool s_retried_disc_after_enc;
 
 static void ble_start_scan(void);
@@ -175,40 +176,14 @@ static void delete_camera_bond(const struct ble_gap_conn_desc *desc) {
 }
 
 static bool enc_failure_needs_rebond(int status) {
-  if (status == 0) {
-    return false;
-  }
-#ifdef BLE_HS_ERR_HCI_BASE
-#ifdef BLE_ERR_PINKEY_MISSING
-  if (status == (BLE_HS_ERR_HCI_BASE + BLE_ERR_PINKEY_MISSING)) {
-    return true;
-  }
-#endif
-#ifdef BLE_ERR_KEY_MISSING
-  if (status == (BLE_HS_ERR_HCI_BASE + BLE_ERR_KEY_MISSING)) {
-    return true;
-  }
-#endif
-#ifdef BLE_ERR_AUTH_FAIL
-  if (status == (BLE_HS_ERR_HCI_BASE + BLE_ERR_AUTH_FAIL)) {
-    return true;
-  }
-#endif
-#endif
-#ifdef BLE_HS_ERR_SM_AUTHFAIL
-  if (status == BLE_HS_ERR_SM_AUTHFAIL) {
-    return true;
-  }
-#endif
-#ifdef BLE_HS_ERR_SM_KEY_MISSING
-  if (status == BLE_HS_ERR_SM_KEY_MISSING) {
-    return true;
-  }
-#endif
-  return false;
+  return status == BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING) ||
+         status == BLE_HS_HCI_ERR(BLE_ERR_AUTH_FAIL);
 }
 
 static void reset_camera_setup_state(void) {
+  if (s_dsc_retry_timer) {
+    esp_timer_stop(s_dsc_retry_timer);
+  }
   uint16_t conn_handle = s_handles.conn_handle;
   memset(&s_handles, 0, sizeof(s_handles));
   s_handles.conn_handle = conn_handle;
@@ -444,6 +419,7 @@ static void enable_notifications(uint16_t conn_handle) {
     return;
   }
   ESP_LOGI(TAG, "Subscribing to FF02 notifications");
+  s_ff02_cccd_sent = true;
   s_notify_pending = false;
 }
 
@@ -451,9 +427,13 @@ static int cccd_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
+  if (conn_handle != s_handles.conn_handle) {
+    return 0;
+  }
   cccd_ctx_t *ctx = (cccd_ctx_t *)arg;
   const char *label = ctx ? ctx->label : "CCCD";
   if (error->status != 0) {
+    s_ff02_cccd_sent = false;
     ESP_LOGW(TAG, "%s CCCD write failed: %d", label, error->status);
     return 0;
   }
@@ -489,6 +469,10 @@ static int cccd_read_cb(uint16_t conn_handle,
 }
 
 static void try_start_ff02_dsc(uint16_t conn_handle) {
+  if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+      conn_handle != s_handles.conn_handle) {
+    return;
+  }
   if (s_handles.chr_ff02 == 0 || s_handles.cccd_ff02 != 0) {
     return;
   }
@@ -501,12 +485,17 @@ static void try_start_ff02_dsc(uint16_t conn_handle) {
     schedule_dsc_retry();
     return;
   }
-  s_disc_state = DISC_REM_DSC;
-  s_dsc_in_progress = true;
-  s_dsc_target = DSC_FF02;
   uint16_t end = s_handles.end_ff02
                      ? s_handles.end_ff02
                      : (s_handles.rem_svc_end ? s_handles.rem_svc_end : 0xFFFF);
+  if (end <= s_handles.chr_ff02) {
+    s_dsc_pending_ff02 = false;
+    ESP_LOGW(TAG, "FF02 has no descriptor range");
+    return;
+  }
+  s_disc_state = DISC_REM_DSC;
+  s_dsc_in_progress = true;
+  s_dsc_target = DSC_FF02;
   int rc = ble_gattc_disc_all_dscs(conn_handle, s_handles.chr_ff02, end,
                                    gatt_disc_dsc_cb, NULL);
   if (rc == 0) {
@@ -514,8 +503,9 @@ static void try_start_ff02_dsc(uint16_t conn_handle) {
     return;
   }
   s_dsc_in_progress = false;
+  s_dsc_target = DSC_NONE;
   s_dsc_pending_ff02 = true;
-  VLOGW("Descriptor discovery start failed: %d", rc);
+  ESP_LOGW(TAG, "Descriptor discovery start failed: %d", rc);
   schedule_dsc_retry();
 }
 
@@ -530,18 +520,17 @@ static void try_start_pending_dsc(uint16_t conn_handle) {
 
 static void dsc_retry_cb(void *arg) {
   (void)arg;
-  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+      !s_dsc_pending_ff02 || s_dsc_in_progress) {
+    return;
+  }
+  if (!s_encrypted) {
+    schedule_dsc_retry();
     return;
   }
   if (s_dsc_retry_count >= 4) {
-    if (s_dsc_pending_ff02 && s_handles.chr_ff02 != 0 &&
-        s_handles.cccd_ff02 == 0) {
-      s_dsc_pending_ff02 = false;
-      s_handles.cccd_ff02 = (uint16_t)(s_handles.chr_ff02 + 1);
-      ESP_LOGW(TAG, "FF02 CCCD not found; using fallback handle=%u",
-               s_handles.cccd_ff02);
-      enable_notifications(s_handles.conn_handle);
-    }
+    s_dsc_pending_ff02 = false;
+    ESP_LOGW(TAG, "FF02 descriptor discovery retries exhausted");
     return;
   }
   s_dsc_retry_count++;
@@ -553,7 +542,11 @@ static void schedule_dsc_retry(void) {
     return;
   }
   esp_timer_stop(s_dsc_retry_timer);
-  esp_timer_start_once(s_dsc_retry_timer, 500000);
+  esp_err_t err = esp_timer_start_once(s_dsc_retry_timer, 500000);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Descriptor retry timer start failed: %s",
+             esp_err_to_name(err));
+  }
 }
 
 static void enable_location_updates(uint16_t conn_handle) {
@@ -882,10 +875,8 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
     }
     if (s_disc_state == DISC_REM_CHR) {
       if (s_handles.chr_ff02 != 0) {
-        s_disc_state = DISC_REM_DSC;
-        return ble_gattc_disc_all_dscs(conn_handle, s_handles.rem_svc_start,
-                                       s_handles.rem_svc_end, gatt_disc_dsc_cb,
-                                       NULL);
+        try_start_ff02_dsc(conn_handle);
+        return 0;
       }
       ESP_LOGW(TAG, "FF02 not found in remote service");
     }
@@ -901,6 +892,11 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             uint16_t chr_val_handle,
                             const struct ble_gatt_dsc *dsc, void *arg) {
+  if (conn_handle != s_handles.conn_handle ||
+      chr_val_handle != s_handles.chr_ff02 ||
+      s_dsc_target != DSC_FF02 || !s_dsc_in_progress) {
+    return 0;
+  }
   if (error->status == 0 && dsc != NULL) {
     if (dsc->uuid.u.type == BLE_UUID_TYPE_16 &&
         dsc->uuid.u16.value == BLE_GATT_DSC_CLT_CFG_UUID16) {
@@ -913,19 +909,20 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
   }
 
   if (error->status == BLE_HS_EDONE) {
-    if (s_dsc_target == DSC_FF02) {
-      if (s_handles.cccd_ff02 != 0) {
-        s_ff02_cccd_deferred = true;
-      } else {
-        s_handles.cccd_ff02 = (uint16_t)(s_handles.chr_ff02 + 1);
-        ESP_LOGW(TAG, "FF02 CCCD not found; using fallback handle=%u",
-                 s_handles.cccd_ff02);
-        s_ff02_cccd_deferred = true;
-      }
-      s_dsc_in_progress = false;
-      s_dsc_target = DSC_NONE;
-      try_start_pending_dsc(conn_handle);
+    s_dsc_in_progress = false;
+    s_dsc_target = DSC_NONE;
+    s_dsc_pending_ff02 = false;
+    s_ff02_cccd_deferred = s_handles.cccd_ff02 != 0;
+    if (!s_ff02_cccd_deferred) {
+      ESP_LOGW(TAG, "FF02 CCCD not found; notifications unavailable");
     }
+  } else if (error->status != 0) {
+    ESP_LOGW(TAG, "FF02 descriptor discovery failed: %d", error->status);
+    s_dsc_in_progress = false;
+    s_dsc_target = DSC_NONE;
+    s_handles.cccd_ff02 = 0;
+    s_dsc_pending_ff02 = true;
+    schedule_dsc_retry();
   }
   return error->status;
 }
@@ -1047,7 +1044,6 @@ bool ble_client_send_location(const gps_fix_t *fix) {
         (unsigned)payload_len);
   if (rc == 0 && s_ff02_cccd_deferred && !s_ff02_cccd_sent && s_encrypted &&
       s_handles.cccd_ff02 != 0) {
-    s_ff02_cccd_sent = true;
     ESP_LOGI(TAG, "Enabling FF02 notifications after first location write");
     enable_notifications(s_handles.conn_handle);
   }
@@ -1117,6 +1113,9 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
   case BLE_GAP_EVENT_DISCONNECT: {
     if (event->disconnect.conn.conn_handle == s_handles.conn_handle) {
       ESP_LOGI(TAG, "Camera disconnected");
+      if (s_dsc_retry_timer) {
+        esp_timer_stop(s_dsc_retry_timer);
+      }
       memset(&s_handles, 0, sizeof(s_handles));
       s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
       s_connecting_camera = false;
@@ -1137,6 +1136,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       s_ff02_cccd_deferred = false;
       s_ff02_cccd_sent = false;
       s_bonded_camera = false;
+      s_rebond_attempted = false;
       s_retried_disc_after_enc = false;
       ble_start_scan();
     } else {
@@ -1206,21 +1206,29 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     return BLE_GAP_REPEAT_PAIRING_RETRY;
   }
   case BLE_GAP_EVENT_ENC_CHANGE:
+    if (event->enc_change.conn_handle != s_handles.conn_handle) {
+      return 0;
+    }
     s_encrypted = (event->enc_change.status == 0);
     if (!s_encrypted) {
       ESP_LOGW(TAG, "Encryption failed: %d", event->enc_change.status);
     }
-    if (!s_encrypted) {
+    if (!s_encrypted && !s_rebond_attempted &&
+        enc_failure_needs_rebond(event->enc_change.status)) {
       struct ble_gap_conn_desc desc;
-      if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0) {
+      int rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
+      if (rc == 0) {
+        // Avoid repeated bond deletion and immediate pairing loops.
+        s_rebond_attempted = true;
         delete_camera_bond(&desc);
-        ESP_LOGW(TAG, "Deleted camera bond after encryption failure");
-        if (enc_failure_needs_rebond(event->enc_change.status)) {
-          int rc = ble_gap_security_initiate(event->enc_change.conn_handle);
-          if (rc != 0) {
-            ESP_LOGW(TAG, "Security retry start failed: %d", rc);
-          }
+        ESP_LOGW(TAG, "Retrying pairing after missing or invalid camera key");
+        s_last_security_attempt_us = esp_timer_get_time();
+        rc = ble_gap_security_initiate(event->enc_change.conn_handle);
+        if (rc != 0) {
+          ESP_LOGW(TAG, "Security retry start failed: %d", rc);
         }
+      } else {
+        ESP_LOGW(TAG, "Camera connection lookup failed: %d", rc);
       }
     }
     if (s_encrypted) {
@@ -1296,6 +1304,7 @@ void ble_client_init(const app_config_t *cfg) {
   s_cfg = cfg;
   memset(&s_handles, 0, sizeof(s_handles));
   s_bonded_camera = false;
+  s_rebond_attempted = false;
   s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
   s_disc_state = DISC_NONE;
   s_require_tz_dst = false;
