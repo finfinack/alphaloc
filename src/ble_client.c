@@ -71,6 +71,8 @@ static const uint8_t SONY_MFG_PREFIX[4] = {0x2D, 0x01, 0x00, 0x03};
 static ble_handles_t s_handles;
 static disc_state_t s_disc_state;
 static bool s_discovery_in_progress;
+static uint32_t s_discovery_generation;
+static bool s_discovery_reconnect_pending;
 static bool s_dd21_in_progress;
 static struct ble_npl_callout s_setup_retry_callout;
 static bool s_setup_retry_initialized;
@@ -104,11 +106,11 @@ typedef enum {
 } dsc_target_t;
 static dsc_target_t s_dsc_target;
 static uint8_t s_dsc_retry_count;
-static esp_timer_handle_t s_dsc_retry_timer;
+static struct ble_npl_callout s_dsc_retry_callout;
+static bool s_dsc_retry_initialized;
 static int8_t s_last_chr_interest;
 static bool s_ff02_cccd_deferred;
 static bool s_ff02_cccd_sent;
-static bool s_service_changed_reconnect_attempted;
 #if ALPHALOC_VERBOSE
 static bool s_payload_logged;
 #endif
@@ -192,14 +194,15 @@ static bool enc_failure_needs_rebond(int status) {
 }
 
 static void reset_camera_setup_state(void) {
-  if (s_dsc_retry_timer) {
-    esp_timer_stop(s_dsc_retry_timer);
+  if (s_dsc_retry_initialized) {
+    ble_npl_callout_stop(&s_dsc_retry_callout);
   }
   uint16_t conn_handle = s_handles.conn_handle;
   memset(&s_handles, 0, sizeof(s_handles));
   s_handles.conn_handle = conn_handle;
   s_disc_state = DISC_NONE;
   s_discovery_in_progress = false;
+  s_discovery_generation++;
   s_dd21_in_progress = false;
   s_location_enabled = false;
   s_loc_enable_in_flight = false;
@@ -350,51 +353,112 @@ static bool uuid_matches(const ble_uuid_any_t *uuid, uint16_t first,
 static bool uuid16_matches(const ble_uuid_any_t *uuid, uint16_t short_uuid);
 static void start_all_char_discovery(uint16_t conn_handle);
 
-static int discovery_started(int rc) {
-  s_discovery_in_progress = (rc == 0);
+static bool begin_discovery(uint16_t conn_handle, disc_state_t state) {
+  if (!s_setup_retry_enabled || conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+      conn_handle != s_handles.conn_handle || s_discovery_reconnect_pending ||
+      s_discovery_in_progress || s_dsc_in_progress) {
+    return false;
+  }
+  s_discovery_generation++;
+  s_disc_state = state;
+  s_discovery_in_progress = state != DISC_REM_DSC;
+  s_dsc_in_progress = state == DISC_REM_DSC;
+  return true;
+}
+
+static bool discovery_callback_current(uint16_t conn_handle, void *arg) {
+  return conn_handle == s_handles.conn_handle && s_setup_retry_enabled &&
+         !s_discovery_reconnect_pending &&
+         (s_discovery_in_progress || s_dsc_in_progress) &&
+         (uintptr_t)arg == s_discovery_generation;
+}
+
+static void finish_discovery(void) {
+  s_discovery_in_progress = false;
+  s_dsc_in_progress = false;
+}
+
+static void reconnect_camera_discovery(void) {
+  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+    return;
+  }
+  if (!s_discovery_reconnect_pending) {
+    s_discovery_reconnect_pending = true;
+    s_discovery_generation++;
+    s_location_enabled = false;
+    s_loc_enable_in_flight = false;
+    s_loc_enable_generation++;
+    if (s_dsc_retry_initialized) {
+      ble_npl_callout_stop(&s_dsc_retry_callout);
+    }
+  }
+  // Keep discovery blocked until DISCONNECT; old procedures may still be live.
+  s_last_disc_attempt_us = esp_timer_get_time();
+  int rc = ble_gap_terminate(s_handles.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
   if (rc != 0) {
+    ESP_LOGW(TAG, "Camera discovery reconnect failed: %d", rc);
+  }
+  schedule_camera_setup_retry();
+}
+
+static int discovery_started(int rc) {
+  if (rc != 0) {
+    finish_discovery();
     ESP_LOGW(TAG, "Discovery start failed: %d", rc);
   }
   return rc;
 }
 
 static void start_location_service_discovery(uint16_t conn_handle) {
+  if (!begin_discovery(conn_handle, DISC_LOC_SVC)) {
+    return;
+  }
   ble_uuid128_t svc_uuid;
   make_sony_uuid(0xDD00, 0xDD00, &svc_uuid);
-  s_disc_state = DISC_LOC_SVC;
   int rc =
-      ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb, NULL);
-  s_discovery_in_progress = (rc == 0);
-  if (rc != 0) {
-    ESP_LOGW(TAG, "Location service discovery start failed: %d", rc);
-  }
+      ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb,
+                                (void *)(uintptr_t)s_discovery_generation);
+  discovery_started(rc);
 }
 
 static void start_remote_service_discovery(uint16_t conn_handle) {
+  if (!begin_discovery(conn_handle, DISC_REM_SVC)) {
+    return;
+  }
   ble_uuid128_t svc_uuid;
   make_sony_uuid(0xFF00, 0xFF00, &svc_uuid);
-  s_disc_state = DISC_REM_SVC;
   VLOGI("Starting remote service discovery");
   int rc =
-      ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb, NULL);
-  s_discovery_in_progress = (rc == 0);
-  if (rc != 0) {
-    ESP_LOGW(TAG, "Remote service discovery start failed: %d", rc);
+      ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb,
+                                (void *)(uintptr_t)s_discovery_generation);
+  discovery_started(rc);
+}
+
+static int start_char_discovery(uint16_t conn_handle, uint16_t start,
+                                 uint16_t end, disc_state_t state) {
+  if (!begin_discovery(conn_handle, state)) {
+    return 0;
   }
+  return discovery_started(ble_gattc_disc_all_chrs(
+      conn_handle, start, end, gatt_disc_chrs_cb,
+      (void *)(uintptr_t)s_discovery_generation));
 }
 
 static void start_all_char_discovery(uint16_t conn_handle) {
-  s_disc_state = DISC_ALL_CHR;
-  int rc = ble_gattc_disc_all_chrs(conn_handle, 1, 0xFFFF, gatt_disc_chrs_cb,
-                                   NULL);
-  s_discovery_in_progress = (rc == 0);
-  if (rc != 0) {
-    ESP_LOGW(TAG, "Full characteristic discovery start failed: %d", rc);
+  start_char_discovery(conn_handle, 1, 0xFFFF, DISC_ALL_CHR);
+}
+
+static int start_all_service_discovery(uint16_t conn_handle) {
+  if (!begin_discovery(conn_handle, DISC_ALL_SVC)) {
+    return 0;
   }
+  return discovery_started(ble_gattc_disc_all_svcs(
+      conn_handle, gatt_disc_all_svc_cb,
+      (void *)(uintptr_t)s_discovery_generation));
 }
 
 static void start_dd21_read(uint16_t conn_handle) {
-  if (s_dd21_in_progress) {
+  if (s_dd21_in_progress || s_discovery_reconnect_pending) {
     return;
   }
   s_last_dd21_attempt_us = esp_timer_get_time();
@@ -409,7 +473,7 @@ static int dd21_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg) {
   (void)arg;
-  if (conn_handle != s_handles.conn_handle) {
+  if (conn_handle != s_handles.conn_handle || s_discovery_reconnect_pending) {
     return 0;
   }
   s_dd21_in_progress = false;
@@ -514,7 +578,8 @@ static void try_start_ff02_dsc(uint16_t conn_handle) {
   if (s_handles.chr_ff02 == 0 || s_handles.cccd_ff02 != 0) {
     return;
   }
-  if (s_dsc_in_progress) {
+  if (s_dsc_in_progress || s_discovery_in_progress ||
+      s_discovery_reconnect_pending) {
     s_dsc_pending_ff02 = true;
     return;
   }
@@ -531,16 +596,18 @@ static void try_start_ff02_dsc(uint16_t conn_handle) {
     ESP_LOGW(TAG, "FF02 has no descriptor range");
     return;
   }
-  s_disc_state = DISC_REM_DSC;
-  s_dsc_in_progress = true;
+  if (!begin_discovery(conn_handle, DISC_REM_DSC)) {
+    return;
+  }
   s_dsc_target = DSC_FF02;
   int rc = ble_gattc_disc_all_dscs(conn_handle, s_handles.chr_ff02, end,
-                                   gatt_disc_dsc_cb, NULL);
+                                   gatt_disc_dsc_cb,
+                                   (void *)(uintptr_t)s_discovery_generation);
   if (rc == 0) {
     s_dsc_pending_ff02 = false;
     return;
   }
-  s_dsc_in_progress = false;
+  finish_discovery();
   s_dsc_target = DSC_NONE;
   s_dsc_pending_ff02 = true;
   ESP_LOGW(TAG, "Descriptor discovery start failed: %d", rc);
@@ -556,13 +623,14 @@ static void try_start_pending_dsc(uint16_t conn_handle) {
   }
 }
 
-static void dsc_retry_cb(void *arg) {
-  (void)arg;
-  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+static void dsc_retry_cb(struct ble_npl_event *event) {
+  (void)event;
+  if (!s_setup_retry_enabled || s_discovery_reconnect_pending ||
+      s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE ||
       !s_dsc_pending_ff02 || s_dsc_in_progress) {
     return;
   }
-  if (!s_encrypted) {
+  if (!s_encrypted || s_discovery_in_progress) {
     schedule_dsc_retry();
     return;
   }
@@ -576,14 +644,15 @@ static void dsc_retry_cb(void *arg) {
 }
 
 static void schedule_dsc_retry(void) {
-  if (!s_dsc_retry_timer) {
+  if (!s_dsc_retry_initialized || !s_setup_retry_enabled ||
+      s_discovery_reconnect_pending ||
+      s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
     return;
   }
-  esp_timer_stop(s_dsc_retry_timer);
-  esp_err_t err = esp_timer_start_once(s_dsc_retry_timer, 500000);
-  if (err != ESP_OK) {
-    ESP_LOGW(TAG, "Descriptor retry timer start failed: %s",
-             esp_err_to_name(err));
+  int rc = ble_npl_callout_reset(&s_dsc_retry_callout,
+                                ble_npl_time_ms_to_ticks32(500));
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Descriptor retry scheduling failed: %d", rc);
   }
 }
 
@@ -603,7 +672,6 @@ static int dd31_write_cb(uint16_t conn_handle,
     return 0;
   }
   s_location_enabled = true;
-  s_service_changed_reconnect_attempted = false;
   ESP_LOGI(TAG, "Location updates enabled");
   return 0;
 }
@@ -638,6 +706,7 @@ static int dd30_write_cb(uint16_t conn_handle,
 static void enable_location_updates(uint16_t conn_handle) {
   if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
       conn_handle != s_handles.conn_handle || s_loc_enable_in_flight ||
+      s_discovery_reconnect_pending ||
       s_location_enabled || s_discovery_in_progress || s_dsc_in_progress ||
       s_dsc_pending_ff02) {
     return;
@@ -683,6 +752,12 @@ static void retry_camera_setup(void) {
   }
 
   int64_t now = esp_timer_get_time();
+  if (s_discovery_reconnect_pending) {
+    if (now - s_last_disc_attempt_us > 3000000) {
+      reconnect_camera_discovery();
+    }
+    return;
+  }
   if (!s_encrypted) {
     if (now - s_last_security_attempt_us <= 3000000) {
       return;
@@ -757,11 +832,16 @@ static void camera_setup_retry_cb(struct ble_npl_event *event) {
 static int gatt_disc_svc_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             const struct ble_gatt_svc *svc, void *arg) {
-  if (conn_handle != s_handles.conn_handle) {
+  if (!discovery_callback_current(conn_handle, arg)) {
+    return 0;
+  }
+  if (error->status == BLE_HS_ETIMEOUT) {
+    ESP_LOGW(TAG, "Service discovery timed out; reconnecting");
+    reconnect_camera_discovery();
     return 0;
   }
   if (error->status != 0) {
-    s_discovery_in_progress = false;
+    finish_discovery();
   }
   if (error->status == 0 && svc != NULL) {
     if (s_disc_state == DISC_LOC_SVC) {
@@ -784,62 +864,50 @@ static int gatt_disc_svc_cb(uint16_t conn_handle,
 
   if (error->status == BLE_HS_EDONE) {
     if (s_disc_state == DISC_LOC_SVC && s_handles.loc_svc_start != 0) {
-      s_disc_state = DISC_LOC_CHR;
-      return discovery_started(ble_gattc_disc_all_chrs(
+      return start_char_discovery(
           conn_handle, s_handles.loc_svc_start, s_handles.loc_svc_end,
-          gatt_disc_chrs_cb, NULL));
+          DISC_LOC_CHR);
     }
     if (s_disc_state == DISC_LOC_SVC && s_handles.loc_svc_start == 0) {
       VLOGI("Location service not found by UUID, falling back to all services");
-      s_disc_state = DISC_ALL_SVC;
-      return discovery_started(
-          ble_gattc_disc_all_svcs(conn_handle, gatt_disc_all_svc_cb, NULL));
+      return start_all_service_discovery(conn_handle);
     }
     if (s_disc_state == DISC_REM_SVC && s_handles.rem_svc_start != 0) {
-      s_disc_state = DISC_REM_CHR;
-      return discovery_started(ble_gattc_disc_all_chrs(
+      return start_char_discovery(
           conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-          gatt_disc_chrs_cb, NULL));
+          DISC_REM_CHR);
     }
     if (s_disc_state == DISC_REM_SVC && s_handles.rem_svc_start == 0) {
       VLOGI("Remote service not found by UUID, falling back to all services");
-      s_disc_state = DISC_ALL_SVC;
-      return discovery_started(
-          ble_gattc_disc_all_svcs(conn_handle, gatt_disc_all_svc_cb, NULL));
+      return start_all_service_discovery(conn_handle);
     }
   }
   if (error->status != BLE_HS_EDONE) {
     if (s_disc_state == DISC_LOC_SVC && s_handles.loc_svc_start != 0) {
       ESP_LOGW(TAG, "Location service discovery ended with %d; continuing",
                error->status);
-      s_disc_state = DISC_LOC_CHR;
-      return discovery_started(ble_gattc_disc_all_chrs(
+      return start_char_discovery(
           conn_handle, s_handles.loc_svc_start, s_handles.loc_svc_end,
-          gatt_disc_chrs_cb, NULL));
+          DISC_LOC_CHR);
     }
     if (s_disc_state == DISC_REM_SVC && s_handles.rem_svc_start != 0) {
       ESP_LOGW(TAG, "Remote service discovery ended with %d; continuing",
                error->status);
-      s_disc_state = DISC_REM_CHR;
-      return discovery_started(ble_gattc_disc_all_chrs(
+      return start_char_discovery(
           conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-          gatt_disc_chrs_cb, NULL));
+          DISC_REM_CHR);
     }
     if (s_disc_state == DISC_LOC_SVC) {
       ESP_LOGW(TAG,
                "Location service discovery failed with %d; scanning all services",
                error->status);
-      s_disc_state = DISC_ALL_SVC;
-      return discovery_started(
-          ble_gattc_disc_all_svcs(conn_handle, gatt_disc_all_svc_cb, NULL));
+      return start_all_service_discovery(conn_handle);
     }
     if (s_disc_state == DISC_REM_SVC) {
       ESP_LOGW(TAG,
                "Remote service discovery failed with %d; scanning all services",
                error->status);
-      s_disc_state = DISC_ALL_SVC;
-      return discovery_started(
-          ble_gattc_disc_all_svcs(conn_handle, gatt_disc_all_svc_cb, NULL));
+      return start_all_service_discovery(conn_handle);
     }
     VLOGW("Service discovery error=%d state=%d", error->status, s_disc_state);
   }
@@ -849,11 +917,16 @@ static int gatt_disc_svc_cb(uint16_t conn_handle,
 static int gatt_disc_all_svc_cb(uint16_t conn_handle,
                                 const struct ble_gatt_error *error,
                                 const struct ble_gatt_svc *svc, void *arg) {
-  if (conn_handle != s_handles.conn_handle) {
+  if (!discovery_callback_current(conn_handle, arg)) {
+    return 0;
+  }
+  if (error->status == BLE_HS_ETIMEOUT) {
+    ESP_LOGW(TAG, "Full service discovery timed out; reconnecting");
+    reconnect_camera_discovery();
     return 0;
   }
   if (error->status != 0) {
-    s_discovery_in_progress = false;
+    finish_discovery();
   }
   if (error->status == 0 && svc != NULL) {
     if ((uuid_matches(&svc->uuid, 0xDD00, 0xDD00) ||
@@ -876,16 +949,14 @@ static int gatt_disc_all_svc_cb(uint16_t conn_handle,
 
   if (error->status == BLE_HS_EDONE) {
     if (s_handles.loc_svc_start != 0 && s_handles.chr_dd11 == 0) {
-      s_disc_state = DISC_LOC_CHR;
-      return discovery_started(ble_gattc_disc_all_chrs(
+      return start_char_discovery(
           conn_handle, s_handles.loc_svc_start, s_handles.loc_svc_end,
-          gatt_disc_chrs_cb, NULL));
+          DISC_LOC_CHR);
     }
     if (s_handles.rem_svc_start != 0) {
-      s_disc_state = DISC_REM_CHR;
-      return discovery_started(ble_gattc_disc_all_chrs(
+      return start_char_discovery(
           conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-          gatt_disc_chrs_cb, NULL));
+          DISC_REM_CHR);
     }
     ESP_LOGW(TAG,
              "Sony services not found in all-svc scan; scanning all characteristics");
@@ -909,11 +980,16 @@ static bool uuid16_matches(const ble_uuid_any_t *uuid, uint16_t short_uuid) {
 static int gatt_disc_chrs_cb(uint16_t conn_handle,
                              const struct ble_gatt_error *error,
                              const struct ble_gatt_chr *chr, void *arg) {
-  if (conn_handle != s_handles.conn_handle) {
+  if (!discovery_callback_current(conn_handle, arg)) {
+    return 0;
+  }
+  if (error->status == BLE_HS_ETIMEOUT) {
+    ESP_LOGW(TAG, "Characteristic discovery timed out; reconnecting");
+    reconnect_camera_discovery();
     return 0;
   }
   if (error->status != 0) {
-    s_discovery_in_progress = false;
+    finish_discovery();
   }
   if (error->status == 0 && chr != NULL) {
     if (s_last_chr_interest == 1 && s_handles.end_ff02 == 0 &&
@@ -964,10 +1040,9 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
         return 0;
       }
       if (s_handles.rem_svc_start != 0) {
-        s_disc_state = DISC_REM_CHR;
-        return discovery_started(ble_gattc_disc_all_chrs(
+        return start_char_discovery(
             conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-            gatt_disc_chrs_cb, NULL));
+            DISC_REM_CHR);
       }
       if (!s_remote_disc_started) {
         s_remote_disc_started = true;
@@ -980,10 +1055,9 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
         ESP_LOGW(TAG, "DD11 not found in full characteristic scan");
       }
       if (s_handles.rem_svc_start != 0) {
-        s_disc_state = DISC_REM_CHR;
-        return discovery_started(ble_gattc_disc_all_chrs(
+        return start_char_discovery(
             conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-            gatt_disc_chrs_cb, NULL));
+            DISC_REM_CHR);
       }
       if (!s_remote_disc_started) {
         s_remote_disc_started = true;
@@ -1010,9 +1084,14 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             uint16_t chr_val_handle,
                             const struct ble_gatt_dsc *dsc, void *arg) {
-  if (conn_handle != s_handles.conn_handle ||
+  if (!discovery_callback_current(conn_handle, arg) ||
       chr_val_handle != s_handles.chr_ff02 ||
       s_dsc_target != DSC_FF02 || !s_dsc_in_progress) {
+    return 0;
+  }
+  if (error->status == BLE_HS_ETIMEOUT) {
+    ESP_LOGW(TAG, "FF02 descriptor discovery timed out; reconnecting");
+    reconnect_camera_discovery();
     return 0;
   }
   if (error->status == 0 && dsc != NULL) {
@@ -1027,7 +1106,7 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
   }
 
   if (error->status == BLE_HS_EDONE) {
-    s_dsc_in_progress = false;
+    finish_discovery();
     s_dsc_target = DSC_NONE;
     s_dsc_pending_ff02 = false;
     s_ff02_cccd_deferred = s_handles.cccd_ff02 != 0;
@@ -1036,7 +1115,7 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
     }
   } else if (error->status != 0) {
     ESP_LOGW(TAG, "FF02 descriptor discovery failed: %d", error->status);
-    s_dsc_in_progress = false;
+    finish_discovery();
     s_dsc_target = DSC_NONE;
     s_handles.cccd_ff02 = 0;
     s_dsc_pending_ff02 = true;
@@ -1231,13 +1310,15 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
   case BLE_GAP_EVENT_DISCONNECT: {
     if (event->disconnect.conn.conn_handle == s_handles.conn_handle) {
       ESP_LOGI(TAG, "Camera disconnected");
-      if (s_dsc_retry_timer) {
-        esp_timer_stop(s_dsc_retry_timer);
+      if (s_dsc_retry_initialized) {
+        ble_npl_callout_stop(&s_dsc_retry_callout);
       }
       memset(&s_handles, 0, sizeof(s_handles));
       s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
       s_disc_state = DISC_NONE;
       s_discovery_in_progress = false;
+      s_discovery_generation++;
+      s_discovery_reconnect_pending = false;
       s_dd21_in_progress = false;
       if (s_setup_retry_initialized) {
         ble_npl_callout_stop(&s_setup_retry_callout);
@@ -1271,6 +1352,9 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     return 0;
   }
   case BLE_GAP_EVENT_NOTIFY_RX: {
+    if (event->notify_rx.conn_handle != s_handles.conn_handle) {
+      return 0;
+    }
 #if ALPHALOC_VERBOSE
     ESP_LOGI(TAG, "Notify rx handle=%u len=%u", event->notify_rx.attr_handle,
              (unsigned)event->notify_rx.om->om_len);
@@ -1283,16 +1367,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         event->notify_rx.om->om_data[2] == 0xFF &&
         event->notify_rx.om->om_data[3] == 0xFF) {
       ESP_LOGW(TAG, "Camera reported GATT service change");
-      reset_camera_setup_state();
-      if (!s_service_changed_reconnect_attempted) {
-        s_service_changed_reconnect_attempted = true;
-        int rc = ble_gap_terminate(event->notify_rx.conn_handle,
-                                   BLE_ERR_REM_USER_CONN_TERM);
-        if (rc != 0) {
-          ESP_LOGW(TAG, "Service-change reconnect failed: %d", rc);
-        } else {
-          ESP_LOGI(TAG, "Reconnecting after camera service change");
-        }
+      if (!s_discovery_reconnect_pending) {
+        reconnect_camera_discovery();
       }
       return 0;
     }
@@ -1332,7 +1408,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     return BLE_GAP_REPEAT_PAIRING_RETRY;
   }
   case BLE_GAP_EVENT_ENC_CHANGE:
-    if (event->enc_change.conn_handle != s_handles.conn_handle) {
+    if (event->enc_change.conn_handle != s_handles.conn_handle ||
+        s_discovery_reconnect_pending) {
       return 0;
     }
     s_encrypted = (event->enc_change.status == 0);
@@ -1431,6 +1508,8 @@ void ble_client_init(const app_config_t *cfg) {
   s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
   s_disc_state = DISC_NONE;
   s_discovery_in_progress = false;
+  s_discovery_generation++;
+  s_discovery_reconnect_pending = false;
   s_dd21_in_progress = false;
   s_require_tz_dst = false;
   s_tz_off_min = cfg ? cfg->tz_offset_min : 0;
@@ -1456,7 +1535,6 @@ void ble_client_init(const app_config_t *cfg) {
   s_last_disc_attempt_us = 0;
   s_ff02_cccd_deferred = false;
   s_ff02_cccd_sent = false;
-  s_service_changed_reconnect_attempted = false;
   s_retried_disc_after_enc = false;
 #if ALPHALOC_VERBOSE
   s_payload_logged = false;
@@ -1492,17 +1570,15 @@ void ble_client_init(const app_config_t *cfg) {
   ble_hs_cfg.sm_their_key_dist =
       BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
-  const esp_timer_create_args_t dsc_timer_args = {
-      .callback = dsc_retry_cb,
-      .arg = NULL,
-      .dispatch_method = ESP_TIMER_TASK,
-      .name = "ff02_dsc_retry",
-      .skip_unhandled_events = true,
-  };
-  int rc = esp_timer_create(&dsc_timer_args, &s_dsc_retry_timer);
-  if (rc != ESP_OK) {
-    ESP_LOGW(TAG, "Descriptor retry timer create failed: %d", rc);
-    s_dsc_retry_timer = NULL;
+  if (!s_dsc_retry_initialized) {
+    int rc = ble_npl_callout_init(&s_dsc_retry_callout,
+                                 nimble_port_get_dflt_eventq(),
+                                 dsc_retry_cb, NULL);
+    if (rc == 0) {
+      s_dsc_retry_initialized = true;
+    } else {
+      ESP_LOGW(TAG, "Descriptor retry initialization failed: %d", rc);
+    }
   }
 
   nimble_port_freertos_init(ble_host_task);
@@ -1516,15 +1592,13 @@ void ble_client_set_focus_callback(ble_focus_cb_t cb, void *ctx) {
 void ble_client_deinit(void) {
   s_loc_enable_in_flight = false;
   s_loc_enable_generation++;
+  s_discovery_generation++;
   s_setup_retry_enabled = false;
   // Keep the callout allocated while the NimBLE host and its queue are alive.
   if (s_setup_retry_initialized) {
     ble_npl_callout_stop(&s_setup_retry_callout);
   }
-  // Stop and delete the retry timer to prevent resource leak
-  if (s_dsc_retry_timer) {
-    esp_timer_stop(s_dsc_retry_timer);
-    esp_timer_delete(s_dsc_retry_timer);
-    s_dsc_retry_timer = NULL;
+  if (s_dsc_retry_initialized) {
+    ble_npl_callout_stop(&s_dsc_retry_callout);
   }
 }
