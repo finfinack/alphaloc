@@ -85,6 +85,8 @@ static int16_t s_dst_off_min;
 static bool s_connecting_camera;
 static uint8_t s_dd21_retry;
 static bool s_location_enabled;
+static bool s_loc_enable_in_flight;
+static uint32_t s_loc_enable_generation;
 static bool s_dd21_ready;
 static bool s_dd21_pending;
 static bool s_encrypted;
@@ -200,6 +202,8 @@ static void reset_camera_setup_state(void) {
   s_discovery_in_progress = false;
   s_dd21_in_progress = false;
   s_location_enabled = false;
+  s_loc_enable_in_flight = false;
+  s_loc_enable_generation++;
   s_dd21_retry = 0;
   s_dd21_ready = false;
   s_dd21_pending = false;
@@ -583,7 +587,61 @@ static void schedule_dsc_retry(void) {
   }
 }
 
+static int dd31_write_cb(uint16_t conn_handle,
+                         const struct ble_gatt_error *error,
+                         struct ble_gatt_attr *attr, void *arg) {
+  (void)attr;
+  if (conn_handle != s_handles.conn_handle || !s_loc_enable_in_flight ||
+      (uintptr_t)arg != s_loc_enable_generation) {
+    return 0;
+  }
+  s_loc_enable_in_flight = false;
+  if (error->status != 0 || !s_encrypted) {
+    s_last_loc_enable_attempt_us = esp_timer_get_time();
+    ESP_LOGW(TAG, "DD31 write failed: status=%d encrypted=%d", error->status,
+             s_encrypted);
+    return 0;
+  }
+  s_location_enabled = true;
+  s_service_changed_reconnect_attempted = false;
+  ESP_LOGI(TAG, "Location updates enabled");
+  return 0;
+}
+
+static int dd30_write_cb(uint16_t conn_handle,
+                         const struct ble_gatt_error *error,
+                         struct ble_gatt_attr *attr, void *arg) {
+  (void)attr;
+  if (conn_handle != s_handles.conn_handle || !s_loc_enable_in_flight ||
+      (uintptr_t)arg != s_loc_enable_generation) {
+    return 0;
+  }
+  if (error->status != 0 || !s_encrypted) {
+    s_loc_enable_in_flight = false;
+    s_last_loc_enable_attempt_us = esp_timer_get_time();
+    ESP_LOGW(TAG, "DD30 write failed: status=%d encrypted=%d", error->status,
+             s_encrypted);
+    return 0;
+  }
+  uint8_t on = 0x01;
+  ESP_LOGI(TAG, "Enabling location updates");
+  int rc = ble_gattc_write_flat(conn_handle, s_handles.chr_dd31, &on,
+                                sizeof(on), dd31_write_cb, arg);
+  if (rc != 0) {
+    s_loc_enable_in_flight = false;
+    s_last_loc_enable_attempt_us = esp_timer_get_time();
+    ESP_LOGW(TAG, "DD31 write start failed: %d", rc);
+  }
+  return 0;
+}
+
 static void enable_location_updates(uint16_t conn_handle) {
+  if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+      conn_handle != s_handles.conn_handle || s_loc_enable_in_flight ||
+      s_location_enabled || s_discovery_in_progress || s_dsc_in_progress ||
+      s_dsc_pending_ff02) {
+    return;
+  }
   if (s_handles.chr_dd21 != 0) {
     if (!s_encrypted) {
       s_dd21_pending = true;
@@ -597,35 +655,20 @@ static void enable_location_updates(uint16_t conn_handle) {
     VLOGI("Deferring DD30/DD31 writes until encrypted and DD21 read");
     return;
   }
+  if (s_handles.chr_dd30 == 0 || s_handles.chr_dd31 == 0) {
+    return;
+  }
   s_last_loc_enable_attempt_us = esp_timer_get_time();
-  bool dd30_started = false;
-  bool dd31_started = false;
-  if (s_handles.chr_dd30 != 0) {
-    uint8_t on = 0x01;
-    ESP_LOGI(TAG, "Unlocking location");
-    int rc = ble_gattc_write_flat(conn_handle, s_handles.chr_dd30, &on,
-                                  sizeof(on), NULL, NULL);
-    if (rc != 0) {
-      ESP_LOGW(TAG, "DD30 write start failed: %d", rc);
-    } else {
-      dd30_started = true;
-    }
-  }
-  if (s_handles.chr_dd31 != 0) {
-    uint8_t on = 0x01;
-    ESP_LOGI(TAG, "Enabling location updates");
-    int rc = ble_gattc_write_flat(conn_handle, s_handles.chr_dd31, &on,
-                                  sizeof(on), NULL, NULL);
-    if (rc != 0) {
-      ESP_LOGW(TAG, "DD31 write start failed: %d", rc);
-    } else {
-      dd31_started = true;
-    }
-  }
-  s_location_enabled = dd30_started && dd31_started;
-  if (s_location_enabled) {
-    s_service_changed_reconnect_attempted = false;
-    ESP_LOGI(TAG, "Location updates enabled");
+  s_loc_enable_in_flight = true;
+  s_loc_enable_generation++;
+  uint8_t on = 0x01;
+  ESP_LOGI(TAG, "Unlocking location");
+  int rc = ble_gattc_write_flat(
+      conn_handle, s_handles.chr_dd30, &on, sizeof(on), dd30_write_cb,
+      (void *)(uintptr_t)s_loc_enable_generation);
+  if (rc != 0) {
+    s_loc_enable_in_flight = false;
+    ESP_LOGW(TAG, "DD30 write start failed: %d", rc);
   }
 }
 
@@ -654,7 +697,7 @@ static void retry_camera_setup(void) {
   }
 
   if (s_discovery_in_progress || s_dsc_in_progress || s_dsc_pending_ff02 ||
-      s_dd21_in_progress) {
+      s_dd21_in_progress || s_loc_enable_in_flight) {
     return;
   }
 
@@ -920,7 +963,6 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
         start_all_char_discovery(conn_handle);
         return 0;
       }
-      enable_location_updates(conn_handle);
       if (s_handles.rem_svc_start != 0) {
         s_disc_state = DISC_REM_CHR;
         return discovery_started(ble_gattc_disc_all_chrs(
@@ -936,8 +978,6 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
     if (s_disc_state == DISC_ALL_CHR) {
       if (s_handles.chr_dd11 == 0) {
         ESP_LOGW(TAG, "DD11 not found in full characteristic scan");
-      } else {
-        enable_location_updates(conn_handle);
       }
       if (s_handles.rem_svc_start != 0) {
         s_disc_state = DISC_REM_CHR;
@@ -1204,6 +1244,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       }
       s_connecting_camera = false;
       s_location_enabled = false;
+      s_loc_enable_in_flight = false;
+      s_loc_enable_generation++;
       s_dd21_retry = 0;
       s_dd21_ready = false;
       s_dd21_pending = false;
@@ -1396,6 +1438,8 @@ void ble_client_init(const app_config_t *cfg) {
   s_connecting_camera = false;
   s_dd21_retry = 0;
   s_location_enabled = false;
+  s_loc_enable_in_flight = false;
+  s_loc_enable_generation++;
   s_dd21_ready = false;
   s_dd21_pending = false;
   s_encrypted = false;
@@ -1470,6 +1514,8 @@ void ble_client_set_focus_callback(ble_focus_cb_t cb, void *ctx) {
 }
 
 void ble_client_deinit(void) {
+  s_loc_enable_in_flight = false;
+  s_loc_enable_generation++;
   s_setup_retry_enabled = false;
   // Keep the callout allocated while the NimBLE host and its queue are alive.
   if (s_setup_retry_initialized) {
