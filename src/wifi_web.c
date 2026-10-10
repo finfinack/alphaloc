@@ -207,53 +207,77 @@ static bool parse_u32_range(const char *value, uint32_t max, uint32_t *out) {
   return true;
 }
 
-static void url_decode(char *dst, const char *src, size_t dst_len) {
+static bool url_decode(char *dst, const char *src, size_t dst_len) {
   size_t di = 0;
-  for (size_t si = 0; src[si] != '\0' && di + 1 < dst_len; ++si) {
+  for (size_t si = 0; src[si] != '\0'; ++si) {
+    if (di + 1 >= dst_len) {
+      return false;
+    }
     if (src[si] == '+') {
       dst[di++] = ' ';
-    } else if (src[si] == '%' && src[si + 1] && src[si + 2]) {
-      if (isxdigit((unsigned char)src[si + 1]) &&
-          isxdigit((unsigned char)src[si + 2])) {
-        char hex[3] = {src[si + 1], src[si + 2], '\0'};
-        dst[di++] = (char)strtoul(hex, NULL, 16);
-        si += 2;
+    } else if (src[si] == '%') {
+      if (!src[si + 1] || !src[si + 2] ||
+          !isxdigit((unsigned char)src[si + 1]) ||
+          !isxdigit((unsigned char)src[si + 2])) {
+        return false;
       }
+      char hex[3] = {src[si + 1], src[si + 2], '\0'};
+      char decoded = (char)strtoul(hex, NULL, 16);
+      if (decoded == '\0') {
+        return false;
+      }
+      dst[di++] = decoded;
+      si += 2;
     } else {
       dst[di++] = src[si];
     }
   }
   dst[di] = '\0';
+  return true;
 }
 
-static void form_get(const char *body, const char *key, char *out,
-                     size_t out_len) {
+typedef enum {
+  FORM_MISSING,
+  FORM_PRESENT,
+  FORM_INVALID,
+} form_result_t;
+
+static form_result_t form_get(const char *body, const char *key, char *out,
+                              size_t out_len) {
+  if (!out || out_len == 0) {
+    return FORM_INVALID;
+  }
+  out[0] = '\0';
   const char *p = body;
   size_t key_len = strlen(key);
   while (p && *p) {
-    const char *eq = strchr(p, '=');
     const char *amp = strchr(p, '&');
-    if (!eq) {
-      break;
-    }
-    size_t klen = (size_t)(eq - p);
+    const char *end = amp ? amp : p + strlen(p);
+    const char *eq = memchr(p, '=', (size_t)(end - p));
+    size_t klen = (size_t)((eq ? eq : end) - p);
     if (klen == key_len && strncmp(p, key, key_len) == 0) {
-      size_t vlen = amp ? (size_t)(amp - eq - 1) : strlen(eq + 1);
+      if (!eq) {
+        return FORM_INVALID;
+      }
+      size_t vlen = (size_t)(end - eq - 1);
       char tmp[CONFIG_STR_MAX_64];
       if (vlen >= sizeof(tmp)) {
-        vlen = sizeof(tmp) - 1;
+        return FORM_INVALID;
       }
       memcpy(tmp, eq + 1, vlen);
       tmp[vlen] = '\0';
-      url_decode(out, tmp, out_len);
-      return;
+      if (!url_decode(out, tmp, out_len)) {
+        out[0] = '\0';
+        return FORM_INVALID;
+      }
+      return FORM_PRESENT;
     }
     if (!amp) {
       break;
     }
     p = amp + 1;
   }
-  out[0] = '\0';
+  return FORM_MISSING;
 }
 
 static void html_escape_attr(char *dst, size_t dst_len, const char *src) {
@@ -427,6 +451,9 @@ static esp_err_t handle_save(httpd_req_t *req) {
   if (total == 0) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No data");
   }
+  if (memchr(body, '\0', total)) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form data");
+  }
   body[total] = '\0';
 
   app_config_t next;
@@ -436,55 +463,89 @@ static esp_err_t handle_save(httpd_req_t *req) {
   }
 
   char value[CONFIG_STR_MAX_64];
-  form_get(body, "cam_name", value, sizeof(value));
-  if (value[0] != '\0') {
+  form_result_t result = form_get(body, "cam_name", value,
+                                  sizeof(next.camera_name_prefix));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid camera name prefix field");
+  }
+  if (result == FORM_PRESENT) {
     strncpy(next.camera_name_prefix, value, sizeof(next.camera_name_prefix) - 1);
     next.camera_name_prefix[sizeof(next.camera_name_prefix) - 1] = '\0';
   }
 
-  form_get(body, "cam_mac", value, sizeof(value));
-  if (value[0] != '\0') {
+  result = form_get(body, "cam_mac", value, sizeof(next.camera_mac_prefix));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid camera MAC prefix field");
+  }
+  if (result == FORM_PRESENT) {
     strncpy(next.camera_mac_prefix, value, sizeof(next.camera_mac_prefix) - 1);
     next.camera_mac_prefix[sizeof(next.camera_mac_prefix) - 1] = '\0';
   }
 
-  form_get(body, "tz", value, sizeof(value));
+  result = form_get(body, "tz", value, sizeof(value));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid TZ field");
+  }
   int16_t tz = 0;
   if (parse_i16_range(value, -1440, 1440, &tz)) {
     next.tz_offset_min = tz;
   }
 
-  form_get(body, "dst", value, sizeof(value));
+  result = form_get(body, "dst", value, sizeof(value));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid DST field");
+  }
   int16_t dst = 0;
   if (parse_i16_range(value, -1440, 1440, &dst)) {
     next.dst_offset_min = dst;
   }
 
-  form_get(body, "wifi_ssid", value, sizeof(value));
-  if (value[0] != '\0') {
+  result = form_get(body, "wifi_ssid", value, sizeof(next.wifi_ssid));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid WiFi SSID field");
+  }
+  if (result == FORM_PRESENT && value[0] != '\0') {
     strncpy(next.wifi_ssid, value, sizeof(next.wifi_ssid) - 1);
     next.wifi_ssid[sizeof(next.wifi_ssid) - 1] = '\0';
   }
 
-  form_get(body, "wifi_pass", value, sizeof(value));
-  if (value[0] != '\0') {
+  result = form_get(body, "wifi_pass", value, sizeof(next.wifi_pass));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid WiFi password field");
+  }
+  if (result == FORM_PRESENT) {
     strncpy(next.wifi_pass, value, sizeof(next.wifi_pass) - 1);
     next.wifi_pass[sizeof(next.wifi_pass) - 1] = '\0';
   }
 
-  form_get(body, "ap_ssid", value, sizeof(value));
-  if (value[0] != '\0') {
+  result = form_get(body, "ap_ssid", value, sizeof(next.ap_ssid));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid AP SSID field");
+  }
+  if (result == FORM_PRESENT && value[0] != '\0') {
     strncpy(next.ap_ssid, value, sizeof(next.ap_ssid) - 1);
     next.ap_ssid[sizeof(next.ap_ssid) - 1] = '\0';
   }
 
-  form_get(body, "ap_pass", value, sizeof(value));
-  if (value[0] != '\0' || strstr(body, "ap_pass=") != NULL) {
+  result = form_get(body, "ap_pass", value, sizeof(next.ap_pass));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid AP password field");
+  }
+  if (result == FORM_PRESENT) {
     strncpy(next.ap_pass, value, sizeof(next.ap_pass) - 1);
     next.ap_pass[sizeof(next.ap_pass) - 1] = '\0';
   }
 
-  form_get(body, "max_age_s", value, sizeof(value));
+  result = form_get(body, "max_age_s", value, sizeof(value));
+  if (result == FORM_INVALID) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid max GPS age field");
+  }
   uint32_t max_age = 0;
   if (parse_u32_range(value, 86400, &max_age)) {
     next.max_gps_age_s = max_age;

@@ -105,13 +105,17 @@ On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). Duri
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| **Camera Name Prefix** | Filter which cameras to connect to. Useful if you have multiple Sonys. | `SonyA7` |
+| **Camera Name Prefix** | Filter which cameras to connect to. Empty removes the name filter. | `SonyA7` |
 | **Camera MAC Prefix** | Connect only to a specific MAC address prefix. Empty matches any. | (Empty) |
 | **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). | `60` |
 | **DST Offset** | Daylight Savings Time offset in minutes. | `60` |
 | **WiFi SSID/Pass** | Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
 | **AP SSID/Pass** | Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / `alphaloc1234` |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. Minimum 5 seconds. | `300` |
+
+In the web interface, clearing a camera prefix removes that filter. Clearing
+the WiFi password saves an empty password for an open network. Empty WiFi
+and AP SSIDs keep their existing names.
 
 #### Method A: WiFi Web Interface
 
