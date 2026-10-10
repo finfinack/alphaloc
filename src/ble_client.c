@@ -295,6 +295,7 @@ static void make_sony_uuid(uint16_t first, uint16_t second,
                        (uint8_t)(first >> 8),
                        0x00,
                        0x80};
+  out->u.type = BLE_UUID_TYPE_128;
   memcpy(out->value, bytes, sizeof(bytes));
 }
 
