@@ -207,16 +207,20 @@ static bool parse_u32_range(const char *value, uint32_t max, uint32_t *out) {
   return true;
 }
 
-static bool url_decode(char *dst, const char *src, size_t dst_len) {
+static bool url_decode(char *dst, const char *src, size_t src_len,
+                        size_t dst_len) {
+  if (dst_len == 0) {
+    return false;
+  }
   size_t di = 0;
-  for (size_t si = 0; src[si] != '\0'; ++si) {
+  for (size_t si = 0; si < src_len; ++si) {
     if (di + 1 >= dst_len) {
       return false;
     }
     if (src[si] == '+') {
       dst[di++] = ' ';
     } else if (src[si] == '%') {
-      if (!src[si + 1] || !src[si + 2] ||
+      if (src_len - si < 3 ||
           !isxdigit((unsigned char)src[si + 1]) ||
           !isxdigit((unsigned char)src[si + 2])) {
         return false;
@@ -260,13 +264,7 @@ static form_result_t form_get(const char *body, const char *key, char *out,
         return FORM_INVALID;
       }
       size_t vlen = (size_t)(end - eq - 1);
-      char tmp[CONFIG_STR_MAX_64];
-      if (vlen >= sizeof(tmp)) {
-        return FORM_INVALID;
-      }
-      memcpy(tmp, eq + 1, vlen);
-      tmp[vlen] = '\0';
-      if (!url_decode(out, tmp, out_len)) {
+      if (!url_decode(out, eq + 1, vlen, out_len)) {
         out[0] = '\0';
         return FORM_INVALID;
       }
@@ -436,7 +434,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
-  char body[512];
+  // Maximum-length strings and normal numeric fields fit when percent-encoded.
+  char body[1024];
   if (req->content_len >= sizeof(body)) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Request too large");
   }
@@ -485,20 +484,22 @@ static esp_err_t handle_save(httpd_req_t *req) {
   }
 
   result = form_get(body, "tz", value, sizeof(value));
-  if (result == FORM_INVALID) {
+  int16_t tz = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT && !parse_i16_range(value, -1440, 1440, &tz))) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid TZ field");
   }
-  int16_t tz = 0;
-  if (parse_i16_range(value, -1440, 1440, &tz)) {
+  if (result == FORM_PRESENT) {
     next.tz_offset_min = tz;
   }
 
   result = form_get(body, "dst", value, sizeof(value));
-  if (result == FORM_INVALID) {
+  int16_t dst = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT && !parse_i16_range(value, -1440, 1440, &dst))) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid DST field");
   }
-  int16_t dst = 0;
-  if (parse_i16_range(value, -1440, 1440, &dst)) {
+  if (result == FORM_PRESENT) {
     next.dst_offset_min = dst;
   }
 
@@ -542,12 +543,13 @@ static esp_err_t handle_save(httpd_req_t *req) {
   }
 
   result = form_get(body, "max_age_s", value, sizeof(value));
-  if (result == FORM_INVALID) {
+  uint32_t max_age = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT && !parse_u32_range(value, 86400, &max_age))) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                "Invalid max GPS age field");
   }
-  uint32_t max_age = 0;
-  if (parse_u32_range(value, 86400, &max_age)) {
+  if (result == FORM_PRESENT) {
     next.max_gps_age_s = max_age;
   }
 
