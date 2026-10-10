@@ -11,6 +11,7 @@
 #define NVS_NAMESPACE "alphaloc"
 #define GPS_INTERVAL_MIN_MS 1000U
 #define GPS_INTERVAL_MAX_MS 60000U
+#define MAX_GPS_AGE_MIN_S 5U
 #define MAX_GPS_AGE_MAX_S 86400U
 #define CONFIG_WINDOW_MAX_S 3600U
 #define TZ_OFFSET_MIN_MIN -1440
@@ -131,7 +132,11 @@ void config_validate(app_config_t *cfg)
   {
     cfg->gps_interval_ms = defaults.gps_interval_ms;
   }
-  if (cfg->max_gps_age_s > MAX_GPS_AGE_MAX_S)
+  if (cfg->max_gps_age_s < MAX_GPS_AGE_MIN_S)
+  {
+    cfg->max_gps_age_s = MAX_GPS_AGE_MIN_S;
+  }
+  else if (cfg->max_gps_age_s > MAX_GPS_AGE_MAX_S)
   {
     cfg->max_gps_age_s = defaults.max_gps_age_s;
   }

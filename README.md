@@ -111,7 +111,7 @@ On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). Duri
 | **DST Offset** | Daylight Savings Time offset in minutes. | `60` |
 | **WiFi SSID/Pass** | Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
 | **AP SSID/Pass** | Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / `alphaloc1234` |
-| **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. | `300` |
+| **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. Minimum 5 seconds. | `300` |
 
 #### Method A: WiFi Web Interface
 
@@ -260,7 +260,7 @@ Once services and characteristics are resolved:
 
 - **Camera Name Prefix**: Limits connection to cameras starting with this name (Default: "SonyA7").
 - **Timezone/DST**: Offset in minutes for timestamp correction.
-- **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost.
+- **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Values below 5 seconds are clamped to 5. Reused locations retain their last fix date/time; the GPS LED reports the current lock status.
 
 ## Building
 

@@ -8,7 +8,7 @@ typedef struct {
   double lat_deg;
   double lon_deg;
   double altitude_m;
-  bool valid;
+  bool valid; // A saved position exists; check last_fix_time_us before sending.
   bool time_valid;
   uint16_t year;
   uint8_t month;

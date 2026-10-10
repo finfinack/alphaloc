@@ -290,6 +290,7 @@ static bool parse_rmc(const char *line, gps_fix_t *out) {
 static void update_fix(const gps_fix_t *fix, bool has_fix) {
   if (xSemaphoreTake(s_fix_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     s_latest_fix.last_update_time_us = esp_timer_get_time();
+    s_status.has_lock = has_fix;
     if (has_fix) {
       const bool date_present =
           (fix->year != 0 && fix->month != 0 && fix->day != 0);
@@ -314,11 +315,11 @@ static void update_fix(const gps_fix_t *fix, bool has_fix) {
             (unsigned)fix->month, (unsigned)fix->day, (unsigned)fix->hour,
             (unsigned)fix->minute, (unsigned)fix->second);
     } else {
-      s_latest_fix.valid = false;
+      // Retain the last position; senders enforce its maximum age.
       int64_t now = esp_timer_get_time();
       if (now - s_last_no_fix_log_us > 5000000) {
         s_last_no_fix_log_us = now;
-        VLOGI("No valid fix");
+        VLOGI("No current GPS fix");
       }
     }
     xSemaphoreGive(s_fix_mutex);
@@ -329,13 +330,15 @@ static void update_time_date(const gps_fix_t *fix, bool time_present,
                              bool date_present) {
   if (xSemaphoreTake(s_fix_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     s_latest_fix.last_update_time_us = esp_timer_get_time();
-    if (time_present) {
+    // Keep the date/time associated with a position retained after lock loss.
+    const bool update_time = !s_latest_fix.valid || s_status.has_lock;
+    if (time_present && update_time) {
       s_latest_fix.hour = fix->hour;
       s_latest_fix.minute = fix->minute;
       s_latest_fix.second = fix->second;
       s_latest_fix.time_valid = true;
     }
-    if (date_present) {
+    if (date_present && update_time) {
       s_latest_fix.year = fix->year;
       s_latest_fix.month = fix->month;
       s_latest_fix.day = fix->day;
