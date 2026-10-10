@@ -1172,7 +1172,7 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
 static bool build_location_payload(const gps_fix_t *fix, bool require_tz_dst,
                                    int16_t tz_off_min, int16_t dst_off_min,
                                    uint8_t *out, size_t *out_len) {
-  if (!fix || !fix->valid) {
+  if (!fix || !fix->valid || fix->year == 0) {
     return false;
   }
 
@@ -1602,10 +1602,10 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
 static void ble_start_scan(void) {
   struct ble_gap_disc_params params = {0};
   params.passive = 0;
-  // Sony cameras may advertise infrequently and without a local name. Scan
-  // continuously until the camera is found to keep pairing/linking reliable.
-  params.itvl = 0x0010;   // 10ms scan interval
-  params.window = 0x0010; // 10ms scan window
+  // NimBLE uses 0.625 ms units. Keep scanning until a camera is found, with
+  // a 60% receive duty cycle while searching.
+  params.itvl = 0x0050;   // 50 ms scan interval
+  params.window = 0x0030; // 30 ms scan window
   params.filter_duplicates = 1;
   int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &params,
                         ble_client_gap_event_cb, NULL);
@@ -1623,7 +1623,9 @@ static void ble_on_sync(void) {
     return;
   }
   ble_start_scan();
+#if ALPHALOC_BLE_CONFIG
   ble_config_server_on_sync();
+#endif
 }
 
 static void ble_host_task(void *param) {
@@ -1701,7 +1703,9 @@ void ble_client_init(const app_config_t *cfg) {
   ble_svc_gap_init();
   ble_svc_gatt_init();
   ble_store_config_init();
+#if ALPHALOC_BLE_CONFIG
   ble_config_server_register((app_config_t *)cfg);
+#endif
 
   ble_svc_gap_device_name_set("AlphaLoc");
 

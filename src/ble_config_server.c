@@ -1,6 +1,7 @@
 #include "ble_config_server.h"
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,7 +37,49 @@ typedef enum {
 
 static app_config_t *s_cfg;
 static bool s_synced;
-static bool s_adv_requested;
+// The window task requests start/stop; only the host task changes advertising.
+static atomic_bool s_adv_requested = false;
+static struct ble_npl_callout s_adv_update_callout;
+static bool s_adv_update_initialized;
+static uint16_t s_config_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+
+static void update_advertising(struct ble_npl_event *event);
+
+static void schedule_advertising_update(void) {
+  if (!s_adv_update_initialized) {
+    ESP_LOGW(TAG, "Advertising update unavailable");
+    return;
+  }
+  int rc = ble_npl_callout_reset(&s_adv_update_callout,
+                                ble_npl_time_ms_to_ticks32(1));
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Advertising update scheduling failed: %d", rc);
+  }
+}
+
+static int config_gap_event_cb(struct ble_gap_event *event, void *arg) {
+  switch (event->type) {
+  case BLE_GAP_EVENT_CONNECT:
+    if (event->connect.status == 0) {
+      s_config_conn_handle = event->connect.conn_handle;
+      ESP_LOGI(TAG, "Config client connected");
+    } else {
+      ESP_LOGW(TAG, "Config client connect failed: %d", event->connect.status);
+      schedule_advertising_update();
+    }
+    return 0;
+  case BLE_GAP_EVENT_DISCONNECT:
+    if (event->disconnect.conn.conn_handle == s_config_conn_handle) {
+      s_config_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+      ESP_LOGI(TAG, "Config client disconnected");
+      schedule_advertising_update();
+    }
+    return 0;
+  default:
+    // Preserve existing pairing/passkey handling for the config client.
+    return ble_client_gap_event_cb(event, arg);
+  }
+}
 
 static const ble_uuid128_t k_svc_uuid =
     BLE_UUID128_INIT(0xB1, 0xF0, 0xB4, 0xD5, 0x79, 0x7B, 0x5A, 0x9E,
@@ -335,20 +378,44 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
 
 void ble_config_server_register(app_config_t *cfg) {
   s_cfg = cfg;
-  ble_gatts_count_cfg(gatt_svcs);
-  ble_gatts_add_svcs(gatt_svcs);
+  int rc = ble_gatts_count_cfg(gatt_svcs);
+  if (rc == 0) {
+    rc = ble_gatts_add_svcs(gatt_svcs);
+  }
+  if (rc != 0) {
+    ESP_LOGE(TAG, "Config service registration failed: %d", rc);
+    return;
+  }
+  rc = ble_npl_callout_init(&s_adv_update_callout,
+                            nimble_port_get_dflt_eventq(),
+                            update_advertising, NULL);
+  if (rc == 0) {
+    s_adv_update_initialized = true;
+  } else {
+    ESP_LOGE(TAG, "Advertising update initialization failed: %d", rc);
+  }
 }
 
 void ble_config_server_on_sync(void) {
   s_synced = true;
-  if (s_adv_requested) {
-    ble_config_server_start();
-  }
+  update_advertising(NULL);
 }
 
-void ble_config_server_start(void) {
-  s_adv_requested = true;
-  if (!s_synced) {
+static void update_advertising(struct ble_npl_event *event) {
+  (void)event;
+  if (!s_adv_update_initialized || !s_synced) {
+    return;
+  }
+  if (!atomic_load(&s_adv_requested)) {
+    if (ble_gap_adv_active()) {
+      int rc = ble_gap_adv_stop();
+      if (rc != 0) {
+        ESP_LOGW(TAG, "Adv stop failed: %d", rc);
+      }
+    }
+    return;
+  }
+  if (s_config_conn_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active()) {
     return;
   }
 
@@ -379,7 +446,7 @@ void ble_config_server_start(void) {
     return;
   }
   rc = ble_gap_adv_start(addr_type, NULL, BLE_HS_FOREVER, &adv_params,
-                         ble_client_gap_event_cb, NULL);
+                         config_gap_event_cb, NULL);
   if (rc != 0) {
     ESP_LOGW(TAG, "Adv start failed: %d", rc);
   } else {
@@ -387,13 +454,13 @@ void ble_config_server_start(void) {
   }
 }
 
+void ble_config_server_start(void) {
+  atomic_store(&s_adv_requested, true);
+  schedule_advertising_update();
+}
+
 void ble_config_server_stop(void) {
-  s_adv_requested = false;
-  if (s_synced) {
-    int rc = ble_gap_adv_stop();
-    if (rc != 0) {
-      ESP_LOGW(TAG, "Adv stop failed: %d", rc);
-    }
-  }
+  atomic_store(&s_adv_requested, false);
+  schedule_advertising_update();
   ESP_LOGI(TAG, "BLE config stopped");
 }

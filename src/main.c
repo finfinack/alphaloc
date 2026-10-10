@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <string.h>
 
 #include "ble_client.h"
@@ -60,7 +61,7 @@
 
 static const char *TAG = "main";
 static app_config_t s_cfg;
-static int64_t s_config_window_end_time_us = 0;
+static atomic_bool s_config_window_active = false;
 
 static bool get_location_for_send(gps_fix_t *out_fix) {
   gps_fix_t fix;
@@ -123,8 +124,7 @@ static void config_window_task(void *arg) {
 #if ALPHALOC_WIFI_WEB
   wifi_web_start(cfg);
 #endif
-  s_config_window_end_time_us =
-      esp_timer_get_time() + ((int64_t)cfg_snapshot.config_window_s * 1000000LL);
+  atomic_store(&s_config_window_active, true);
   vTaskDelay(pdMS_TO_TICKS(cfg_snapshot.config_window_s * 1000ULL));
 #if ALPHALOC_BLE_CONFIG
   ble_config_server_stop();
@@ -132,6 +132,7 @@ static void config_window_task(void *arg) {
 #if ALPHALOC_WIFI_WEB
   wifi_web_stop();
 #endif
+  atomic_store(&s_config_window_active, false);
   vTaskDelete(NULL);
 }
 
@@ -209,10 +210,7 @@ static void status_led_task(void *arg) {
 
     // Wi-Fi status: blue if web server/AP active.
 #if ALPHALOC_WIFI_WEB
-    int64_t now = esp_timer_get_time();
-    bool window_active =
-        (s_config_window_end_time_us == 0 || now < s_config_window_end_time_us);
-    if (window_active) {
+    if (atomic_load(&s_config_window_active)) {
       neopixel_set_rgb(0, 0, 255);
       vTaskDelay(on_ms);
       neopixel_set_rgb(0, 0, 0);

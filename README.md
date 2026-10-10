@@ -17,7 +17,7 @@ The project is set up for **PlatformIO** and currently supports:
 | Board | Environment | Pinout |
 |-------|-------------|--------|
 | [**DFRobot Beetle ESP32-C6**](https://wiki.dfrobot.com/SKU_DFR1117_Beetle_ESP32_C6) | `esp32c6` | GPS TX: 5, GPS RX: 4, NeoPixel: 6 |
-| [**Adafruit Feather ESP32-S3**](https://learn.adafruit.com/adafruit-esp32-s3-feather/overview)| `esp32s3` | GPS TX: 38, GPS RX: 39, NeoPixel: 6 |
+| [**Adafruit Feather ESP32-S3**](https://learn.adafruit.com/adafruit-esp32-s3-feather/overview)| `esp32s3` | GPS TX: 39, GPS RX: 38, NeoPixel: 6 |
 
 You can easily adapt it to other ESP32 boards by modifying `platformio.ini`.
 
@@ -99,6 +99,10 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
 > **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to device settings including WiFi passwords. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
 On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`).
+
+BLE configuration uses a separate connection from the camera. After a config
+client disconnects, AlphaLoc advertises again while the configuration window
+remains open.
 
 <img width="300" height="450" alt="web" src="https://github.com/user-attachments/assets/bd50c0e7-f0e7-41f6-8e6a-0d7c2ba5bdf6" />
 
@@ -312,7 +316,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
-| `DALPHALOC_FACTORY_RESET` | If set to `1`, wipes NVS settings on boot. Dangerous. | Undefined |
+| `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. | Undefined |
 
 Battery monitoring is optional: USB-powered operation continues without a
 battery. Unavailable readings show **Battery: n/a** in the web UI and skip the

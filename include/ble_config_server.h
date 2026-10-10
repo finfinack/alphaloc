@@ -5,6 +5,8 @@
 
 void ble_config_server_register(app_config_t *cfg);
 void ble_config_server_on_sync(void);
+// Request advertising changes on the host task. Only start opens the window;
+// disconnects resume advertising without reopening a window closed by stop.
 void ble_config_server_start(void);
 void ble_config_server_stop(void);
 
