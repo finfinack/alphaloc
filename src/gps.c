@@ -526,6 +526,11 @@ bool gps_get_latest(gps_fix_t *out_fix) {
     return false;
   }
   *out_fix = s_latest_fix;
+#if ALPHALOC_FAKE_GPS
+  // Simulate a continuously available fix without changing its test date/time.
+  out_fix->last_fix_time_us = esp_timer_get_time();
+  out_fix->last_update_time_us = out_fix->last_fix_time_us;
+#endif
   xSemaphoreGive(s_fix_mutex);
   return true;
 }

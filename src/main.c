@@ -58,15 +58,6 @@
 #define ALPHALOC_LIGHT_SLEEP 0
 #endif
 
-#define FAKE_LAT_DEG 48.137154
-#define FAKE_LON_DEG 11.576124
-#define FAKE_YEAR 2024
-#define FAKE_MONTH 1
-#define FAKE_DAY 1
-#define FAKE_HOUR 12
-#define FAKE_MINUTE 0
-#define FAKE_SECOND 0
-
 static const char *TAG = "main";
 static app_config_t s_cfg;
 static int64_t s_config_window_end_time_us = 0;
@@ -77,25 +68,7 @@ static bool get_location_for_send(gps_fix_t *out_fix) {
     *out_fix = fix;
     return true;
   }
-#if ALPHALOC_FAKE_GPS
-  memset(&fix, 0, sizeof(fix));
-  fix.lat_deg = FAKE_LAT_DEG;
-  fix.lon_deg = FAKE_LON_DEG;
-  fix.valid = true;
-  fix.time_valid = true;
-  fix.year = FAKE_YEAR;
-  fix.month = FAKE_MONTH;
-  fix.day = FAKE_DAY;
-  fix.hour = FAKE_HOUR;
-  fix.minute = FAKE_MINUTE;
-  fix.second = FAKE_SECOND;
-  fix.last_fix_time_us = esp_timer_get_time();
-  fix.last_update_time_us = fix.last_fix_time_us;
-  *out_fix = fix;
-  return true;
-#else
   return false;
-#endif
 }
 
 static void focus_update_cb(void *ctx) {
