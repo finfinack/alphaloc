@@ -175,6 +175,12 @@ void neopixel_set_rgb(uint8_t r, uint8_t g, uint8_t b) {
   };
   tx_cfg.flags.eot_level = 0;
   tx_cfg.flags.queue_nonblocking = 0;
-  ESP_ERROR_CHECK(rmt_transmit(s_tx_chan, s_led_encoder, grb, sizeof(grb), &tx_cfg));
-  ESP_ERROR_CHECK(rmt_tx_wait_all_done(s_tx_chan, 20));
+  // A status LED failure must not abort the device; skip this update instead.
+  esp_err_t err = rmt_transmit(s_tx_chan, s_led_encoder, grb, sizeof(grb), &tx_cfg);
+  if (err == ESP_OK) {
+    err = rmt_tx_wait_all_done(s_tx_chan, 20);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "LED update failed: %s", esp_err_to_name(err));
+  }
 }

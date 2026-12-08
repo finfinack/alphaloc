@@ -128,18 +128,49 @@ static bool parse_time_hms(const char *value, uint8_t *hour, uint8_t *minute,
   return true;
 }
 
+// month must be 1..12.
+static int days_in_month(int year, int month) {
+  static const uint8_t days[] = {31, 28, 31, 30, 31, 30,
+                                 31, 31, 30, 31, 30, 31};
+  bool leap = ((year % 4) == 0 && ((year % 100) != 0 || (year % 400) == 0));
+  if (month == 2 && leap) {
+    return 29;
+  }
+  return days[month - 1];
+}
+
 static bool date_valid(int year, int month, int day) {
-  static const uint8_t days_in_month[] = {31, 28, 31, 30, 31, 30,
-                                          31, 31, 30, 31, 30, 31};
   if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1) {
     return false;
   }
-  int max_day = days_in_month[month - 1];
-  bool leap = ((year % 4) == 0 && ((year % 100) != 0 || (year % 400) == 0));
-  if (month == 2 && leap) {
-    max_day = 29;
+  return day <= days_in_month(year, month);
+}
+
+void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds) {
+  if (!fix || !fix->time_valid || seconds == 0 ||
+      !date_valid(fix->year, fix->month, fix->day)) {
+    return;
   }
-  return day <= max_day;
+  // Normalizes a leap second (ss == 60) into the next minute.
+  uint32_t sod = (uint32_t)fix->hour * 3600u + (uint32_t)fix->minute * 60u +
+                 fix->second + seconds;
+  uint32_t days = sod / 86400u;
+  sod %= 86400u;
+  fix->hour = (uint8_t)(sod / 3600u);
+  fix->minute = (uint8_t)((sod / 60u) % 60u);
+  fix->second = (uint8_t)(sod % 60u);
+  for (; days > 0; --days) {
+    if (fix->day < days_in_month(fix->year, fix->month)) {
+      fix->day++;
+    } else if (fix->month < 12) {
+      fix->day = 1;
+      fix->month++;
+    } else {
+      fix->day = 1;
+      fix->month = 1;
+      fix->year++;
+    }
+  }
 }
 
 static int split_csv(char *buf, const char *fields[], int max_fields) {

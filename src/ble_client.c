@@ -100,6 +100,9 @@ static int64_t s_last_loc_enable_attempt_us;
 static int64_t s_last_dd21_attempt_us;
 static int64_t s_last_security_attempt_us;
 static int64_t s_last_disc_attempt_us;
+// Disconnect and rescan if a camera link stays incomplete this long.
+#define CAMERA_SETUP_TIMEOUT_US (60LL * 1000000LL)
+static int64_t s_setup_deadline_us;
 typedef enum {
   DSC_NONE = 0,
   DSC_FF02,
@@ -698,6 +701,17 @@ static void schedule_dsc_retry(void) {
   }
 }
 
+// The focus callback sends the current fix immediately.
+static void run_focus_callback(void) {
+  portENTER_CRITICAL(&s_client_lock);
+  ble_focus_cb_t cb = s_focus_cb;
+  void *ctx = s_focus_ctx;
+  portEXIT_CRITICAL(&s_client_lock);
+  if (cb) {
+    cb(ctx);
+  }
+}
+
 static int dd31_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
@@ -717,6 +731,9 @@ static int dd31_write_cb(uint16_t conn_handle,
   s_location_enabled = true;
   publish_camera_status(false);
   ESP_LOGI(TAG, "Location updates enabled");
+  // Don't wait for the next publisher tick: photos taken right after power-on
+  // should already be tagged.
+  run_focus_callback();
   return 0;
 }
 
@@ -869,7 +886,17 @@ static void camera_setup_retry_cb(struct ble_npl_event *event) {
   if (s_encrypted && s_location_enabled && s_dd21_ready &&
       location_characteristics_discovered() && !s_discovery_in_progress &&
       !s_dsc_in_progress && !s_dsc_pending_ff02) {
+    s_setup_deadline_us = 0;
     return;
+  }
+  // Without a deadline a camera that never pairs or lacks the location
+  // service would hold the link forever and block scanning for others.
+  int64_t now = esp_timer_get_time();
+  if (s_setup_deadline_us == 0) {
+    s_setup_deadline_us = now + CAMERA_SETUP_TIMEOUT_US;
+  } else if (now > s_setup_deadline_us && !s_discovery_reconnect_pending) {
+    ESP_LOGW(TAG, "Camera setup timed out; disconnecting");
+    reconnect_camera_discovery();
   }
   schedule_camera_setup_retry();
 }
@@ -1266,10 +1293,14 @@ static bool send_location_on_host(const gps_fix_t *fix) {
     VLOGW("Skip location send: GPS fix expired");
     return false;
   }
+  // A retained position keeps its last fix time; send the current time instead
+  // so a camera using it for clock correction is not set back.
+  gps_fix_t current = *fix;
+  gps_fix_advance_time(&current, (uint32_t)(age_us / 1000000LL));
   uint8_t payload[95];
   size_t payload_len = 0;
-  if (!build_location_payload(fix, s_require_tz_dst, tz_off_min, dst_off_min,
-                              payload, &payload_len)) {
+  if (!build_location_payload(&current, s_require_tz_dst, tz_off_min,
+                              dst_off_min, payload, &payload_len)) {
     ESP_LOGW(TAG, "Location payload unavailable");
     return false;
   }
@@ -1465,6 +1496,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       s_last_chr_interest = 0;
       s_last_security_attempt_us = 0;
       s_last_disc_attempt_us = 0;
+      s_setup_deadline_us = 0;
       s_ff02_cccd_deferred = false;
       s_ff02_cccd_sent = false;
       s_bonded_camera = false;
@@ -1504,13 +1536,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
           memcmp(event->notify_rx.om->om_data, focus_msg, sizeof(focus_msg)) ==
               0) {
         ESP_LOGI(TAG, "Focus acquired notification");
-        portENTER_CRITICAL(&s_client_lock);
-        ble_focus_cb_t cb = s_focus_cb;
-        void *ctx = s_focus_ctx;
-        portEXIT_CRITICAL(&s_client_lock);
-        if (cb) {
-          cb(ctx);
-        }
+        run_focus_callback();
       }
     }
     return 0;
@@ -1666,6 +1692,7 @@ void ble_client_init(const app_config_t *cfg) {
   s_last_chr_interest = 0;
   s_last_security_attempt_us = 0;
   s_last_disc_attempt_us = 0;
+  s_setup_deadline_us = 0;
   s_ff02_cccd_deferred = false;
   s_ff02_cccd_sent = false;
   s_retried_disc_after_enc = false;

@@ -43,5 +43,8 @@ typedef struct {
 void gps_init(const gps_config_t *cfg);
 bool gps_get_latest(gps_fix_t *out_fix);
 bool gps_get_status(gps_status_t *out_status);
+// Advance the fix's UTC date/time by elapsed seconds, e.g. when resending a
+// retained position. No-op without a valid date/time.
+void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds);
 
 #endif

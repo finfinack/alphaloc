@@ -269,7 +269,7 @@ Once services and characteristics are resolved:
 
 - **Camera Name Prefix**: Limits connection to cameras starting with this name (Default: "SonyA7").
 - **Timezone/DST**: Offset in minutes for timestamp correction.
-- **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Values below 5 seconds are clamped to 5. Reused locations retain their last fix date/time; the GPS LED reports the current lock status.
+- **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Values below 5 seconds are clamped to 5. Reused locations are sent with their fix date/time advanced by the time elapsed since the fix; the GPS LED reports the current lock status.
 
 ## Building
 
