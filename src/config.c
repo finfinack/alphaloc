@@ -76,8 +76,7 @@ void config_set_defaults(app_config_t *cfg)
                          sizeof(cfg->camera_name_prefix),
                          ALPHALOC_DEFAULT_CAMERA_NAME_PREFIX);
 #else
-  config_set_str_default(cfg->camera_name_prefix,
-                         sizeof(cfg->camera_name_prefix), "SonyA7");
+  cfg->camera_name_prefix[0] = '\0';
 #endif
 
 #ifdef ALPHALOC_DEFAULT_CAMERA_MAC_PREFIX

@@ -110,7 +110,7 @@ remains open.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| **Camera Name Prefix** | Filter which cameras to connect to. Empty removes the name filter. | `SonyA7` |
+| **Camera Name Prefix** | Filter which new cameras to connect to. Cameras that are already paired always connect. Empty removes the name filter. | (Empty) |
 | **Camera MAC Prefix** | Connect only to a specific MAC address prefix. Empty matches any. | (Empty) |
 | **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). | `60` |
 | **DST Offset** | Daylight Savings Time offset in minutes. | `60` |
@@ -190,6 +190,15 @@ AlphaLoc acts as a BLE client to Sony cameras
 - **Optional name prefix filter**: `camera_name_prefix` (if set)
 - **Optional MAC prefix filter**: `camera_mac_prefix` (if set)
 
+Paired cameras connect as soon as they are seen, whatever their name. The MAC
+filter applies to all cameras. If a camera is already paired, AlphaLoc looks for
+it for 10 seconds before trying an unpaired one. An unpaired camera that does not
+complete pairing is ignored for 1, then 5, then 15 minutes (15 seconds if nothing
+is paired yet).
+
+AlphaLoc scans 60% of the time for the first 10 minutes after power-on or a lost
+camera, then 30% of the time until it finds one.
+
 ### Services and Identifiers
 
 AlphaLoc looks for two Sony services (UUIDs are built from 16-bit IDs using the Sony base UUID):
@@ -267,7 +276,7 @@ Once services and characteristics are resolved:
 
 ## Configuration Options
 
-- **Camera Name Prefix**: Limits connection to cameras starting with this name (Default: "SonyA7").
+- **Camera Name Prefix**: Limits connection to new cameras whose name starts with this text (Default: empty, any camera). Already paired cameras always connect.
 - **Timezone/DST**: Offset in minutes for timestamp correction.
 - **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Values below 5 seconds are clamped to 5. Reused locations are sent with their fix date/time advanced by the time elapsed since the fix; the GPS LED reports the current lock status.
 

@@ -85,6 +85,38 @@ static bool s_require_tz_dst;
 static int16_t s_tz_off_min;
 static int16_t s_dst_off_min;
 static bool s_connecting_camera;
+// Restart a scan that failed to start or a connection attempt NimBLE dropped
+// without an event. A link being set up is resolved by the controller within
+// 40 s, so a longer idle time means the attempt is gone.
+#define SCAN_CHECK_INTERVAL_MS 10000
+#define CONNECT_IDLE_CHECKS_MAX 6
+static struct ble_npl_callout s_scan_check_callout;
+static bool s_scan_check_initialized;
+static uint8_t s_connect_idle_checks;
+
+// Each scan round clears the controller's duplicate filter, so devices that
+// were passed over are reported again and judged anew.
+#define SCAN_ROUND_MS 10000
+// Scan at the full rate this long after boot or a lost camera.
+#define SCAN_FAST_PERIOD_US (10LL * 60LL * 1000000LL)
+static int64_t s_search_started_us;
+
+// Paired cameras get this head start before an unpaired one is tried.
+#define PAIRED_HEAD_START_US (10LL * 1000000LL)
+// The name may arrive in another packet; wait for it before ignoring the filter.
+#define CAMERA_NAME_WAIT_US (5LL * 1000000LL)
+#define SEEN_DEVICES_MAX 16
+typedef struct {
+  ble_addr_t addr;
+  int64_t first_seen_us;
+  int64_t last_seen_us; // 0 marks a free entry.
+  int64_t ignore_until_us;
+  uint8_t failed_attempts;
+  bool is_camera;
+  char name[CONFIG_STR_MAX_32];
+} seen_device_t;
+static seen_device_t s_seen_devices[SEEN_DEVICES_MAX];
+static ble_addr_t s_camera_addr;
 static uint8_t s_dd21_retry;
 static bool s_location_enabled;
 static bool s_loc_enable_in_flight;
@@ -161,6 +193,7 @@ static void publish_camera_status(bool invalidate_location) {
 }
 
 static void ble_start_scan(void);
+static void start_scan_round(void);
 static void schedule_dsc_retry(void);
 static void try_start_ff02_dsc(uint16_t conn_handle);
 static void try_start_pending_dsc(uint16_t conn_handle);
@@ -186,19 +219,31 @@ typedef struct {
 } cccd_ctx_t;
 
 static cccd_ctx_t s_cccd_ff02_ctx = {"FF02", 0, 0};
+static int load_bonded_peers(ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)]) {
+  int num = 0;
+  if (ble_store_util_bonded_peers(peers, &num,
+                                  MYNEWT_VAL(BLE_STORE_MAX_BONDS)) != 0) {
+    return 0;
+  }
+  return num;
+}
+
+static bool has_bonded_peer(void) {
+  ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+  return load_bonded_peers(peers) > 0;
+}
+
 static bool peer_is_bonded(const ble_addr_t *addr) {
   if (!addr) {
     return false;
   }
   ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
-  int num = 0;
-  if (ble_store_util_bonded_peers(peers, &num,
-                                  MYNEWT_VAL(BLE_STORE_MAX_BONDS)) != 0) {
-    return false;
-  }
+  int num = load_bonded_peers(peers);
   for (int i = 0; i < num; ++i) {
+    // Resolved addresses are reported as identity types (2/3), which differ
+    // from the stored public/random types (0/1) only in the upper bit.
     if (memcmp(peers[i].val, addr->val, sizeof(addr->val)) == 0 &&
-        peers[i].type == addr->type) {
+        (peers[i].type & 1) == (addr->type & 1)) {
       return true;
     }
   }
@@ -286,21 +331,6 @@ static bool str_prefix_match(const char *value, const char *prefix) {
   return strncasecmp(value, prefix, prefix_len) == 0;
 }
 
-static bool name_prefix_match(const struct ble_hs_adv_fields *fields,
-                              const char *prefix) {
-  if (prefix == NULL || prefix[0] == '\0') {
-    return true;
-  }
-  if (fields->name == NULL || fields->name_len == 0) {
-    return false;
-  }
-  size_t prefix_len = strlen(prefix);
-  if (fields->name_len < prefix_len) {
-    return false;
-  }
-  return strncasecmp((const char *)fields->name, prefix, prefix_len) == 0;
-}
-
 static void log_mfg_data(const uint8_t *data, uint8_t len) {
   if (!ALPHALOC_VERBOSE) {
     return;
@@ -336,13 +366,7 @@ static void make_sony_uuid(uint16_t first, uint16_t second,
   memcpy(out->value, bytes, sizeof(bytes));
 }
 
-static bool is_sony_camera_adv(const struct ble_gap_disc_desc *desc,
-                               const struct ble_hs_adv_fields *fields) {
-  app_config_t cfg;
-  if (!config_get_snapshot(s_cfg, &cfg)) {
-    cfg = *s_cfg;
-    config_validate(&cfg);
-  }
+static bool has_sony_mfg_data(const struct ble_hs_adv_fields *fields) {
   if (fields->mfg_data_len < sizeof(SONY_MFG_PREFIX)) {
     return false;
   }
@@ -350,32 +374,119 @@ static bool is_sony_camera_adv(const struct ble_gap_disc_desc *desc,
       (uint16_t)fields->mfg_data[1] << 8 | fields->mfg_data[0];
   uint16_t product_id =
       (uint16_t)fields->mfg_data[3] << 8 | fields->mfg_data[2];
-  if (company_id != 0x012D || product_id != 0x0003) {
+  return company_id == 0x012D && product_id == 0x0003;
+}
+
+// Returns the entry for this address, replacing the least recently seen device
+// when full. Other devices are replaced before cameras.
+static seen_device_t *remember_device(const ble_addr_t *addr, int64_t now) {
+  seen_device_t *slot = &s_seen_devices[0];
+  for (size_t i = 0; i < SEEN_DEVICES_MAX; ++i) {
+    seen_device_t *dev = &s_seen_devices[i];
+    if (dev->last_seen_us != 0 && addr_equal(&dev->addr, addr)) {
+      dev->last_seen_us = now;
+      return dev;
+    }
+    if (dev->is_camera != slot->is_camera
+            ? slot->is_camera
+            : dev->last_seen_us < slot->last_seen_us) {
+      slot = dev;
+    }
+  }
+  memset(slot, 0, sizeof(*slot));
+  slot->addr = *addr;
+  slot->first_seen_us = now;
+  slot->last_seen_us = now;
+  return slot;
+}
+
+static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
+                                  const struct ble_hs_adv_fields *fields) {
+  bool is_camera = has_sony_mfg_data(fields);
+  bool has_name = fields->name != NULL && fields->name_len > 0;
+  if (!is_camera && !has_name) {
     return false;
   }
-  log_mfg_data(fields->mfg_data, fields->mfg_data_len);
+  // The name and the manufacturer data may arrive in separate packets.
+  int64_t now = esp_timer_get_time();
+  seen_device_t *dev = remember_device(&desc->addr, now);
+  if (has_name) {
+    size_t len = fields->name_len < sizeof(dev->name) - 1
+                     ? fields->name_len
+                     : sizeof(dev->name) - 1;
+    memcpy(dev->name, fields->name, len);
+    dev->name[len] = '\0';
+  }
+  if (is_camera) {
+    dev->is_camera = true;
+    log_mfg_data(fields->mfg_data, fields->mfg_data_len);
+  }
+  if (!dev->is_camera) {
+    return false;
+  }
 
+  app_config_t cfg;
+  if (!config_get_snapshot(s_cfg, &cfg)) {
+    cfg = *s_cfg;
+    config_validate(&cfg);
+  }
   char addr_str[18];
   addr_to_str(&desc->addr, addr_str, sizeof(addr_str));
-
   if (!str_prefix_match(addr_str, cfg.camera_mac_prefix)) {
     VLOGI("ADV ignored: mac %s != %s", addr_str, cfg.camera_mac_prefix);
     return false;
   }
+  if (peer_is_bonded(&desc->addr)) {
+    VLOGI("ADV matched paired camera: %s", addr_str);
+    return true;
+  }
 
   if (cfg.camera_name_prefix[0] != '\0') {
-    if (!name_prefix_match(fields, cfg.camera_name_prefix)) {
-      if (fields->name == NULL || fields->name_len == 0) {
-        VLOGI("ADV matched Sony camera without local name: %s", addr_str);
-        return true;
+    if (dev->name[0] == '\0') {
+      if (now - dev->first_seen_us < CAMERA_NAME_WAIT_US) {
+        VLOGI("ADV deferred: no name yet from %s", addr_str);
+        return false;
       }
+    } else if (!str_prefix_match(dev->name, cfg.camera_name_prefix)) {
       VLOGI("ADV ignored: name does not match %s", cfg.camera_name_prefix);
       return false;
     }
   }
-
+  if (now < dev->ignore_until_us) {
+    VLOGI("ADV ignored: %s failed recently", addr_str);
+    return false;
+  }
+  if (now - s_search_started_us < PAIRED_HEAD_START_US && has_bonded_peer()) {
+    VLOGI("ADV deferred: looking for a paired camera before %s", addr_str);
+    return false;
+  }
   VLOGI("ADV matched Sony camera: %s", addr_str);
   return true;
+}
+
+// Keeps a camera that does not pair from blocking the others. Paired cameras
+// are never ignored.
+static void ignore_unpaired_camera(const ble_addr_t *peer_id_addr) {
+  if (s_bonded_camera || peer_is_bonded(&s_camera_addr) ||
+      peer_is_bonded(peer_id_addr)) {
+    return;
+  }
+  static const uint16_t delays_s[] = {60, 300, 900};
+  const uint8_t last = sizeof(delays_s) / sizeof(delays_s[0]) - 1;
+  int64_t now = esp_timer_get_time();
+  seen_device_t *dev = remember_device(&s_camera_addr, now);
+  dev->is_camera = true;
+  // Keep first-time pairing responsive: without a paired camera, only leave
+  // enough time to try another one.
+  uint16_t delay_s = 15;
+  if (has_bonded_peer()) {
+    delay_s = delays_s[dev->failed_attempts];
+    if (dev->failed_attempts < last) {
+      dev->failed_attempts++;
+    }
+  }
+  dev->ignore_until_us = now + delay_s * 1000000LL;
+  ESP_LOGI(TAG, "Camera did not pair; ignoring it for %u s", delay_s);
 }
 
 static int gatt_disc_chrs_cb(uint16_t conn_handle,
@@ -1415,7 +1526,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
                                 event->disc.length_data) != 0) {
       return 0;
     }
-    if (!is_sony_camera_adv(&event->disc, &fields)) {
+    if (!should_connect_camera(&event->disc, &fields)) {
       return 0;
     }
     int rc = ble_gap_disc_cancel();
@@ -1423,6 +1534,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       VLOGW("Scan cancel failed: %d", rc);
     }
     s_connecting_camera = true;
+    s_connect_idle_checks = 0;
+    s_camera_addr = event->disc.addr;
     rc = ble_gap_connect(s_own_addr_type, &event->disc.addr, 30000, NULL,
                          ble_client_gap_event_cb, NULL);
     if (rc != 0) {
@@ -1434,6 +1547,12 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     VLOGI("Connecting to Sony camera");
     return 0;
   }
+  case BLE_GAP_EVENT_DISC_COMPLETE:
+    if (!s_connecting_camera &&
+        s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+      start_scan_round();
+    }
+    return 0;
   case BLE_GAP_EVENT_CONNECT: {
     if (event->connect.status == 0) {
       if (s_connecting_camera) {
@@ -1458,6 +1577,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       }
     } else {
       ESP_LOGW(TAG, "Connect failed: %d", event->connect.status);
+      ignore_unpaired_camera(NULL);
       s_connecting_camera = false;
       ble_start_scan();
     }
@@ -1466,6 +1586,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
   case BLE_GAP_EVENT_DISCONNECT: {
     if (event->disconnect.conn.conn_handle == s_handles.conn_handle) {
       ESP_LOGI(TAG, "Camera disconnected");
+      ignore_unpaired_camera(&event->disconnect.conn.peer_id_addr);
       if (s_dsc_retry_initialized) {
         ble_npl_callout_stop(&s_dsc_retry_callout);
       }
@@ -1503,6 +1624,14 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       s_rebond_attempted = false;
       s_retried_disc_after_enc = false;
       publish_camera_status(true);
+      ble_start_scan();
+    } else if (s_connecting_camera) {
+      // NimBLE reports CONNECT only after its initial exchange. A link lost
+      // before that ends here with a handle that was never stored.
+      ESP_LOGW(TAG, "Camera link lost while connecting: %d",
+               event->disconnect.reason);
+      ignore_unpaired_camera(&event->disconnect.conn.peer_id_addr);
+      s_connecting_camera = false;
       ble_start_scan();
     } else {
       ESP_LOGI(TAG, "Config client disconnected");
@@ -1625,24 +1754,63 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
   }
 }
 
-static void ble_start_scan(void) {
+static void start_scan_round(void) {
+  bool fast =
+      esp_timer_get_time() - s_search_started_us < SCAN_FAST_PERIOD_US;
   struct ble_gap_disc_params params = {0};
   params.passive = 0;
-  // NimBLE uses 0.625 ms units. Keep scanning until a camera is found, with
-  // a 60% receive duty cycle while searching.
-  params.itvl = 0x0050;   // 50 ms scan interval
-  params.window = 0x0030; // 30 ms scan window
+  // NimBLE uses 0.625 ms units: listen 30 ms of every 50 ms (60%) at first,
+  // then 30 ms of every 100 ms (30%) to save power.
+  params.itvl = fast ? 0x0050 : 0x00A0;
+  params.window = 0x0030;
   params.filter_duplicates = 1;
-  int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &params,
+  int rc = ble_gap_disc(s_own_addr_type, SCAN_ROUND_MS, &params,
                         ble_client_gap_event_cb, NULL);
   if (rc != 0) {
     ESP_LOGW(TAG, "BLE scan start failed: %d", rc);
+  }
+}
+
+static void ble_start_scan(void) {
+  s_search_started_us = esp_timer_get_time();
+  ESP_LOGI(TAG, "BLE scanning");
+  start_scan_round();
+}
+
+static void schedule_scan_check(void) {
+  if (!s_scan_check_initialized) {
     return;
   }
-  ESP_LOGI(TAG, "BLE scanning");
+  int rc = ble_npl_callout_reset(
+      &s_scan_check_callout, ble_npl_time_ms_to_ticks32(SCAN_CHECK_INTERVAL_MS));
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Scan check scheduling failed: %d", rc);
+  }
+}
+
+static void scan_check_cb(struct ble_npl_event *event) {
+  (void)event;
+  if (!client_active()) {
+    return;
+  }
+  schedule_scan_check();
+  if (s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE ||
+      ble_gap_disc_active() || ble_gap_conn_active()) {
+    s_connect_idle_checks = 0;
+    return;
+  }
+  if (s_connecting_camera &&
+      ++s_connect_idle_checks < CONNECT_IDLE_CHECKS_MAX) {
+    return;
+  }
+  ESP_LOGW(TAG, "No scan or camera connection active; restarting scan");
+  s_connect_idle_checks = 0;
+  s_connecting_camera = false;
+  ble_start_scan();
 }
 
 static void ble_on_sync(void) {
+  schedule_scan_check();
   int rc = ble_hs_id_infer_auto(0, &s_own_addr_type);
   if (rc != 0) {
     ESP_LOGW(TAG, "Address type infer failed: %d", rc);
@@ -1674,6 +1842,8 @@ void ble_client_init(const app_config_t *cfg) {
   s_tz_off_min = cfg ? cfg->tz_offset_min : 0;
   s_dst_off_min = cfg ? cfg->dst_offset_min : 0;
   s_connecting_camera = false;
+  s_connect_idle_checks = 0;
+  memset(s_seen_devices, 0, sizeof(s_seen_devices));
   s_dd21_retry = 0;
   s_location_enabled = false;
   s_loc_enable_in_flight = false;
@@ -1719,6 +1889,16 @@ void ble_client_init(const app_config_t *cfg) {
       s_setup_retry_initialized = true;
     } else {
       ESP_LOGE(TAG, "Camera setup retry initialization failed: %d", rc);
+    }
+  }
+  if (!s_scan_check_initialized) {
+    int rc = ble_npl_callout_init(&s_scan_check_callout,
+                                 nimble_port_get_dflt_eventq(), scan_check_cb,
+                                 NULL);
+    if (rc == 0) {
+      s_scan_check_initialized = true;
+    } else {
+      ESP_LOGE(TAG, "Scan check initialization failed: %d", rc);
     }
   }
   portENTER_CRITICAL(&s_client_lock);
@@ -1782,6 +1962,9 @@ void ble_client_deinit(void) {
   }
   if (s_setup_retry_initialized) {
     ble_npl_callout_stop(&s_setup_retry_callout);
+  }
+  if (s_scan_check_initialized) {
+    ble_npl_callout_stop(&s_scan_check_callout);
   }
   if (s_dsc_retry_initialized) {
     ble_npl_callout_stop(&s_dsc_retry_callout);
