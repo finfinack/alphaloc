@@ -335,10 +335,17 @@ static esp_err_t handle_root(httpd_req_t *req) {
   }
   bool cam_connected = ble_client_is_connected();
   bool cam_bonded = ble_client_is_bonded();
-  const char *cam_dot_class =
-      cam_connected ? (cam_bonded ? "dot-green" : "dot-blue") : "dot-red";
+  bool cam_accepting = ble_client_is_accepting_location();
+  const char *cam_dot_class = "dot-red";
+  if (cam_connected) {
+    cam_dot_class = !cam_bonded      ? "dot-blue"
+                    : !cam_accepting ? "dot-yellow"
+                                     : "dot-green";
+  }
   const char *cam_conn_str = cam_connected ? "connected" : "disconnected";
-  const char *cam_bond_str = cam_bonded ? "bonded" : "not bonded";
+  const char *cam_bond_str = !cam_bonded      ? "not bonded"
+                             : !cam_accepting ? "bonded, location not accepted"
+                                              : "bonded";
   const char *gps_dot_class = gps_status.has_lock ? "dot-green" : "dot-red";
   const char *gps_lock_str = gps_status.has_lock ? "lock" : "no lock";
 #if ALPHALOC_BATTERY_MONITOR

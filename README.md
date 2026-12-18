@@ -71,7 +71,8 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
 **Sequence:** [Camera Status] -> [GPS Status] -> [Battery Status] -> [WiFi Status] -> [Sleep]
 
 1.  **First Flash: Camera Connection**
-    *   🟢 **Green**: Connected to camera and bonded.
+    *   🟢 **Green**: Connected to camera, bonded, and location is on.
+    *   🟡 **Yellow**: Connected and bonded, but the camera does not accept locations. Normal for a few seconds after connecting. If it stays yellow, check that **Location Info. Link Set.** is on and that no phone is sending locations to the camera.
     *   🔵 **Blue**: Connected to camera but not bonded yet.
     *   🔴 **Red**: Not connected.
 2.  **Second Flash: GPS Fix**
@@ -223,6 +224,7 @@ Within those services, AlphaLoc searches for:
 **Location Service (DD00)**
 
 - `0xDD21`: Flags read to determine if TZ/DST are required
+- `0xDD01`: Status notifications; reports location linking switched on or off
 - `0xDD30`: Lock location (0x00 - Off, 0x01 - On)
 - `0xDD31`: Enable location updates (0x00 - Off, 0x01 - On)
 - `0xDD11`: Location write characteristic; used for sending GPS payloads
@@ -271,7 +273,11 @@ ADV (Sony) --> connect
 
 Once services and characteristics are resolved:
 - Builds a Sony-compatible location payload
-- Writes to `DD11`
+- Writes to `DD11` and checks the camera's answer. After three rejected writes in
+  a row, or an explicit refusal, location is enabled again (`DD30`, `DD31`). If
+  the camera refuses, AlphaLoc stays connected and asks again every 10 seconds.
+- Subscribes to `DD01` after the first accepted write, to learn when location
+  linking is switched on or off on the camera
 - Enables FF02 notifications after first location write (if required)
 
 ## Configuration Options

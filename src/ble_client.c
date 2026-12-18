@@ -47,6 +47,9 @@ typedef struct {
   uint16_t loc_svc_end;
   uint16_t rem_svc_start;
   uint16_t rem_svc_end;
+  uint16_t chr_dd01;
+  uint16_t end_dd01;
+  uint16_t cccd_dd01;
   uint16_t chr_dd11;
   uint16_t chr_dd21;
   uint16_t chr_dd30;
@@ -129,6 +132,20 @@ static bool s_remote_disc_started;
 static bool s_dsc_pending_ff02;
 static bool s_dsc_in_progress;
 static int64_t s_last_loc_enable_attempt_us;
+
+// Reported camera answers to location requests: location linking is off in the
+// camera menu, or another device holds the location lock.
+#define ATT_ERR_LOCATION_LINK_OFF 0x9D
+#define ATT_ERR_LOCATION_LOCKED 0x9F
+#define LOCATION_RETRY_US (3LL * 1000000LL)
+// While refused, stay connected and ask again at this interval.
+#define LOCATION_REFUSED_RETRY_US (10LL * 1000000LL)
+#define LOCATION_WRITE_FAILURES_MAX 3
+static struct {
+  uint8_t write_failures; // In a row, at most LOCATION_WRITE_FAILURES_MAX.
+  bool refused;
+  bool dd01_started;
+} s_location_state;
 static int64_t s_last_dd21_attempt_us;
 static int64_t s_last_security_attempt_us;
 static int64_t s_last_disc_attempt_us;
@@ -161,6 +178,7 @@ static struct {
   bool connected;
   bool bonded;
   bool ready;
+  bool accepting;
   bool pending;
   bool wakeup_pending;
   gps_fix_t fix;
@@ -186,6 +204,9 @@ static void publish_camera_status(bool invalidate_location) {
                    s_encrypted && s_location_enabled &&
                    !s_discovery_reconnect_pending && s_handles.chr_dd11 != 0 &&
                    (s_handles.chr_dd21 == 0 || s_dd21_ready);
+  s_client.accepting =
+      s_client.ready &&
+      s_location_state.write_failures < LOCATION_WRITE_FAILURES_MAX;
   if (invalidate_location) {
     s_client.pending = false;
   }
@@ -307,6 +328,7 @@ static void reset_camera_setup_state(void) {
   s_ff02_cccd_deferred = false;
   s_ff02_cccd_sent = false;
   s_retried_disc_after_enc = false;
+  memset(&s_location_state, 0, sizeof(s_location_state));
   s_last_disc_attempt_us = 0;
   s_last_dd21_attempt_us = 0;
   s_last_loc_enable_attempt_us = 0;
@@ -823,6 +845,31 @@ static void run_focus_callback(void) {
   }
 }
 
+static bool location_refused(int status) {
+  return status == BLE_HS_ATT_ERR(ATT_ERR_LOCATION_LINK_OFF) ||
+         status == BLE_HS_ATT_ERR(ATT_ERR_LOCATION_LOCKED);
+}
+
+// Stops sending until the setup retry has enabled location again.
+static void suspend_location(bool refused) {
+  s_location_enabled = false;
+  s_location_state.refused = refused;
+  s_last_loc_enable_attempt_us = esp_timer_get_time();
+  publish_camera_status(true);
+  schedule_camera_setup_retry();
+}
+
+static void location_enable_failed(const char *label, int status) {
+  s_loc_enable_in_flight = false;
+  s_last_loc_enable_attempt_us = esp_timer_get_time();
+  s_location_state.refused = location_refused(status);
+  ESP_LOGW(TAG, "%s write failed: status=%d encrypted=%d%s", label, status,
+           s_encrypted,
+           s_location_state.refused
+               ? "; location linking is off or used by another device"
+               : "");
+}
+
 static int dd31_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
@@ -832,13 +879,12 @@ static int dd31_write_cb(uint16_t conn_handle,
       (uintptr_t)arg != s_loc_enable_generation) {
     return 0;
   }
-  s_loc_enable_in_flight = false;
   if (error->status != 0 || !s_encrypted) {
-    s_last_loc_enable_attempt_us = esp_timer_get_time();
-    ESP_LOGW(TAG, "DD31 write failed: status=%d encrypted=%d", error->status,
-             s_encrypted);
+    location_enable_failed("DD31", error->status);
     return 0;
   }
+  s_loc_enable_in_flight = false;
+  s_location_state.refused = false;
   s_location_enabled = true;
   publish_camera_status(false);
   ESP_LOGI(TAG, "Location updates enabled");
@@ -858,10 +904,7 @@ static int dd30_write_cb(uint16_t conn_handle,
     return 0;
   }
   if (error->status != 0 || !s_encrypted) {
-    s_loc_enable_in_flight = false;
-    s_last_loc_enable_attempt_us = esp_timer_get_time();
-    ESP_LOGW(TAG, "DD30 write failed: status=%d encrypted=%d", error->status,
-             s_encrypted);
+    location_enable_failed("DD30", error->status);
     return 0;
   }
   uint8_t on = 0x01;
@@ -969,7 +1012,9 @@ static void retry_camera_setup(void) {
     return;
   }
 
-  if (!s_location_enabled && now - s_last_loc_enable_attempt_us > 3000000) {
+  int64_t retry_us = s_location_state.refused ? LOCATION_REFUSED_RETRY_US
+                                              : LOCATION_RETRY_US;
+  if (!s_location_enabled && now - s_last_loc_enable_attempt_us > retry_us) {
     s_last_loc_enable_attempt_us = now;
     ESP_LOGI(TAG, "Retrying location enable");
     enable_location_updates(s_handles.conn_handle);
@@ -996,8 +1041,16 @@ static void camera_setup_retry_cb(struct ble_npl_event *event) {
   retry_camera_setup();
   if (s_encrypted && s_location_enabled && s_dd21_ready &&
       location_characteristics_discovered() && !s_discovery_in_progress &&
-      !s_dsc_in_progress && !s_dsc_pending_ff02) {
+      !s_dsc_in_progress && !s_dsc_pending_ff02 &&
+      s_location_state.write_failures == 0) {
     s_setup_deadline_us = 0;
+    return;
+  }
+  // The camera works but does not want locations now. Reconnecting would not
+  // help, so keep the link and wait.
+  if (s_location_state.refused) {
+    s_setup_deadline_us = 0;
+    schedule_camera_setup_retry();
     return;
   }
   // Without a deadline a camera that never pairs or lacks the location
@@ -1180,8 +1233,16 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
       s_handles.end_ff02 = (uint16_t)(chr->def_handle - 1);
       s_last_chr_interest = 0;
     }
+    if (s_handles.chr_dd01 != 0 && s_handles.end_dd01 == 0 &&
+        chr->def_handle > s_handles.chr_dd01) {
+      s_handles.end_dd01 = (uint16_t)(chr->def_handle - 1);
+    }
     if (s_disc_state == DISC_LOC_CHR || s_disc_state == DISC_ALL_CHR) {
-      if (uuid_matches(&chr->uuid, 0xDD11, 0xDD00) ||
+      if (uuid_matches(&chr->uuid, 0xDD01, 0xDD00) ||
+          uuid16_matches(&chr->uuid, 0xDD01)) {
+        s_handles.chr_dd01 = chr->val_handle;
+        VLOGI("Found DD01 handle=%u", chr->val_handle);
+      } else if (uuid_matches(&chr->uuid, 0xDD11, 0xDD00) ||
           uuid16_matches(&chr->uuid, 0xDD11)) {
         s_handles.chr_dd11 = chr->val_handle;
         VLOGI("Found DD11 handle=%u", chr->val_handle);
@@ -1366,6 +1427,118 @@ static bool build_location_payload(const gps_fix_t *fix, bool require_tz_dst,
   return true;
 }
 
+static int dd01_cccd_write_cb(uint16_t conn_handle,
+                              const struct ble_gatt_error *error,
+                              struct ble_gatt_attr *attr, void *arg) {
+  (void)conn_handle;
+  (void)attr;
+  (void)arg;
+  if (error->status != 0) {
+    ESP_LOGW(TAG, "DD01 CCCD write failed: %d", error->status);
+  } else {
+    ESP_LOGI(TAG, "DD01 notifications enabled");
+  }
+  return 0;
+}
+
+static int dd01_dsc_cb(uint16_t conn_handle,
+                       const struct ble_gatt_error *error,
+                       uint16_t chr_val_handle,
+                       const struct ble_gatt_dsc *dsc, void *arg) {
+  (void)arg;
+  if (!client_active() || conn_handle != s_handles.conn_handle ||
+      chr_val_handle != s_handles.chr_dd01) {
+    return 0;
+  }
+  if (error->status == 0 && dsc != NULL) {
+    if (dsc->uuid.u.type == BLE_UUID_TYPE_16 &&
+        dsc->uuid.u16.value == BLE_GATT_DSC_CLT_CFG_UUID16) {
+      s_handles.cccd_dd01 = dsc->handle;
+    }
+    return 0;
+  }
+  if (error->status != BLE_HS_EDONE || s_handles.cccd_dd01 == 0) {
+    ESP_LOGW(TAG, "DD01 CCCD not found: %d", error->status);
+    return 0;
+  }
+  uint8_t val_le[2] = {0x01, 0x00};
+  int rc = ble_gattc_write_flat(conn_handle, s_handles.cccd_dd01, val_le,
+                                sizeof(val_le), dd01_cccd_write_cb, NULL);
+  if (rc != 0) {
+    ESP_LOGW(TAG, "DD01 CCCD write start failed: %d", rc);
+  }
+  return 0;
+}
+
+// DD01 reports location linking being switched on or off on the camera. It is
+// optional, so this is tried once per connection and failures are only logged.
+static void subscribe_dd01(void) {
+  if (s_location_state.dd01_started || s_handles.chr_dd01 == 0 ||
+      s_discovery_in_progress || s_dsc_in_progress) {
+    return;
+  }
+  s_location_state.dd01_started = true;
+  uint16_t end = s_handles.end_dd01 ? s_handles.end_dd01
+                                    : s_handles.loc_svc_end;
+  if (end <= s_handles.chr_dd01) {
+    ESP_LOGW(TAG, "DD01 has no descriptor range");
+    return;
+  }
+  int rc = ble_gattc_disc_all_dscs(s_handles.conn_handle, s_handles.chr_dd01,
+                                   end, dd01_dsc_cb, NULL);
+  if (rc != 0) {
+    ESP_LOGW(TAG, "DD01 descriptor discovery start failed: %d", rc);
+  }
+}
+
+static void handle_dd01_notification(const struct os_mbuf *om) {
+  static const uint8_t prefix[] = {0x03, 0x01, 0x02};
+  if (om->om_len != sizeof(prefix) + 1 ||
+      memcmp(om->om_data, prefix, sizeof(prefix)) != 0) {
+    return;
+  }
+  if (om->om_data[3] == 0x00) {
+    ESP_LOGW(TAG, "Location linking switched off on the camera");
+    suspend_location(true);
+  } else if (om->om_data[3] == 0x01) {
+    ESP_LOGI(TAG, "Location linking switched on on the camera");
+    enable_location_updates(s_handles.conn_handle);
+  }
+}
+
+static int location_write_cb(uint16_t conn_handle,
+                             const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg) {
+  (void)attr;
+  // After a disconnect or a new enable attempt this answer no longer counts.
+  if (!client_active() || conn_handle != s_handles.conn_handle ||
+      !s_location_enabled || (uintptr_t)arg != s_loc_enable_generation ||
+      error->status == BLE_HS_ENOTCONN) {
+    return 0;
+  }
+  if (error->status == 0) {
+    if (s_location_state.write_failures != 0) {
+      ESP_LOGI(TAG, "Camera accepts locations again");
+      s_location_state.write_failures = 0;
+      publish_camera_status(false);
+    }
+    subscribe_dd01();
+    return 0;
+  }
+  bool refused = location_refused(error->status);
+  if (refused) {
+    s_location_state.write_failures = LOCATION_WRITE_FAILURES_MAX;
+  } else if (s_location_state.write_failures < LOCATION_WRITE_FAILURES_MAX) {
+    s_location_state.write_failures++;
+  }
+  ESP_LOGW(TAG, "Camera rejected location: status=%d failures=%u",
+           error->status, s_location_state.write_failures);
+  if (s_location_state.write_failures >= LOCATION_WRITE_FAILURES_MAX) {
+    suspend_location(refused);
+  }
+  return 0;
+}
+
 static bool send_location_on_host(const gps_fix_t *fix) {
   if (!client_active() || !s_encrypted || s_discovery_reconnect_pending) {
     return false;
@@ -1428,10 +1601,12 @@ static bool send_location_on_host(const gps_fix_t *fix) {
       return false;
     }
     rc = ble_gattc_write_long(s_handles.conn_handle, s_handles.chr_dd11, 0, om,
-                              NULL, NULL);
+                              location_write_cb,
+                              (void *)(uintptr_t)s_loc_enable_generation);
   } else {
     rc = ble_gattc_write_flat(s_handles.conn_handle, s_handles.chr_dd11,
-                              payload, payload_len, NULL, NULL);
+                              payload, payload_len, location_write_cb,
+                              (void *)(uintptr_t)s_loc_enable_generation);
   }
 #if ALPHALOC_VERBOSE
   if (!s_payload_logged) {
@@ -1440,7 +1615,7 @@ static bool send_location_on_host(const gps_fix_t *fix) {
     ESP_LOG_BUFFER_HEX(TAG, payload, payload_len);
   }
 #endif
-  VLOGI("Location write %s (%u bytes)", rc == 0 ? "ok" : "failed",
+  VLOGI("Location write %s (%u bytes)", rc == 0 ? "started" : "failed",
         (unsigned)payload_len);
   if (rc != 0) {
     ESP_LOGW(TAG, "Location write start failed: %d", rc);
@@ -1513,6 +1688,13 @@ bool ble_client_is_bonded(void) {
   bool bonded = s_client.bonded;
   portEXIT_CRITICAL(&s_client_lock);
   return bonded;
+}
+
+bool ble_client_is_accepting_location(void) {
+  portENTER_CRITICAL(&s_client_lock);
+  bool accepting = s_client.accepting;
+  portEXIT_CRITICAL(&s_client_lock);
+  return accepting;
 }
 
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
@@ -1623,6 +1805,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       s_bonded_camera = false;
       s_rebond_attempted = false;
       s_retried_disc_after_enc = false;
+      memset(&s_location_state, 0, sizeof(s_location_state));
       publish_camera_status(true);
       ble_start_scan();
     } else if (s_connecting_camera) {
@@ -1657,6 +1840,11 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       if (!s_discovery_reconnect_pending) {
         reconnect_camera_discovery();
       }
+      return 0;
+    }
+    if (s_handles.chr_dd01 != 0 &&
+        event->notify_rx.attr_handle == s_handles.chr_dd01) {
+      handle_dd01_notification(event->notify_rx.om);
       return 0;
     }
     if (event->notify_rx.attr_handle == s_handles.chr_ff02) {
@@ -1866,6 +2054,7 @@ void ble_client_init(const app_config_t *cfg) {
   s_ff02_cccd_deferred = false;
   s_ff02_cccd_sent = false;
   s_retried_disc_after_enc = false;
+  memset(&s_location_state, 0, sizeof(s_location_state));
 #if ALPHALOC_VERBOSE
   s_payload_logged = false;
 #endif
@@ -1954,6 +2143,7 @@ void ble_client_deinit(void) {
   s_client.connected = false;
   s_client.bonded = false;
   s_client.ready = false;
+  s_client.accepting = false;
   s_client.pending = false;
   portEXIT_CRITICAL(&s_client_lock);
   // Keep the callout allocated while the NimBLE host and its queue are alive.

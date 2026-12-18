@@ -160,12 +160,16 @@ static void status_led_task(void *arg) {
   while (true) {
     TickType_t cycle_start = xTaskGetTickCount();
 
-    // Camera status: green if connected and bonded, blue if connected only, red
-    // if not connected.
+    // Camera status: green if it accepts locations, yellow if bonded but not
+    // accepting them, blue if connected only, red if not connected.
     bool camera_connected = ble_client_is_connected();
     bool camera_bonded = ble_client_is_bonded();
     if (camera_connected && camera_bonded) {
-      neopixel_set_rgb(0, 255, 0);
+      if (ble_client_is_accepting_location()) {
+        neopixel_set_rgb(0, 255, 0);
+      } else {
+        neopixel_set_rgb(255, 180, 0);
+      }
     } else if (camera_connected) {
       neopixel_set_rgb(0, 0, 255);
     } else {
