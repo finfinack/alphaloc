@@ -57,6 +57,7 @@ typedef struct {
   uint16_t chr_ff02;
   uint16_t end_ff02;
   uint16_t cccd_ff02;
+  bool loc_chrs_complete; // The location characteristics were fully listed.
 } ble_handles_t;
 
 typedef enum {
@@ -664,9 +665,10 @@ static int dd21_read_cb(uint16_t conn_handle,
     return 0;
   }
 
+  // Only byte 4 is used, so a longer reply is fine.
   uint8_t buf[7] = {0};
   int rc = ble_hs_mbuf_to_flat(attr->om, buf, sizeof(buf), NULL);
-  if (rc != 0) {
+  if (rc != 0 && rc != BLE_HS_EMSGSIZE) {
     ESP_LOGW(TAG, "DD21 read decode failed: %d", rc);
     return 0;
   }
@@ -870,6 +872,17 @@ static void location_enable_failed(const char *label, int status) {
                : "");
 }
 
+static void location_updates_enabled(void) {
+  s_loc_enable_in_flight = false;
+  s_location_state.refused = false;
+  s_location_enabled = true;
+  publish_camera_status(false);
+  ESP_LOGI(TAG, "Location updates enabled");
+  // Don't wait for the next publisher tick: photos taken right after power-on
+  // should already be tagged.
+  run_focus_callback();
+}
+
 static int dd31_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
@@ -883,14 +896,7 @@ static int dd31_write_cb(uint16_t conn_handle,
     location_enable_failed("DD31", error->status);
     return 0;
   }
-  s_loc_enable_in_flight = false;
-  s_location_state.refused = false;
-  s_location_enabled = true;
-  publish_camera_status(false);
-  ESP_LOGI(TAG, "Location updates enabled");
-  // Don't wait for the next publisher tick: photos taken right after power-on
-  // should already be tagged.
-  run_focus_callback();
+  location_updates_enabled();
   return 0;
 }
 
@@ -919,6 +925,13 @@ static int dd30_write_cb(uint16_t conn_handle,
   return 0;
 }
 
+// Older camera firmware has neither DD30 nor DD31 and takes locations without
+// them. Trust that only after a complete listing without errors.
+static bool location_lock_absent(void) {
+  return s_handles.loc_chrs_complete && s_handles.chr_dd30 == 0 &&
+         s_handles.chr_dd31 == 0;
+}
+
 static void enable_location_updates(uint16_t conn_handle) {
   if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
       conn_handle != s_handles.conn_handle || s_loc_enable_in_flight ||
@@ -940,6 +953,12 @@ static void enable_location_updates(uint16_t conn_handle) {
     VLOGI("Deferring DD30/DD31 writes until encrypted and DD21 read");
     return;
   }
+  if (location_lock_absent()) {
+    ESP_LOGI(TAG, "Camera has no DD30/DD31; skipping unlock");
+    s_loc_enable_generation++;
+    location_updates_enabled();
+    return;
+  }
   if (s_handles.chr_dd30 == 0 || s_handles.chr_dd31 == 0) {
     return;
   }
@@ -959,7 +978,8 @@ static void enable_location_updates(uint16_t conn_handle) {
 
 static bool location_characteristics_discovered(void) {
   return s_handles.chr_dd11 != 0 && s_handles.chr_dd21 != 0 &&
-         s_handles.chr_dd30 != 0 && s_handles.chr_dd31 != 0;
+         ((s_handles.chr_dd30 != 0 && s_handles.chr_dd31 != 0) ||
+          location_lock_absent());
 }
 
 static void retry_camera_setup(void) {
@@ -1277,6 +1297,9 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
           s_handles.rem_svc_end ? s_handles.rem_svc_end : 0xFFFF;
     }
     s_last_chr_interest = 0;
+    if (s_disc_state == DISC_LOC_CHR || s_disc_state == DISC_ALL_CHR) {
+      s_handles.loc_chrs_complete = true;
+    }
     if (s_disc_state == DISC_LOC_CHR) {
       if (s_handles.chr_dd11 == 0) {
         VLOGI("DD11 not found in service range, scanning all characteristics");

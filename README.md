@@ -227,6 +227,9 @@ Within those services, AlphaLoc searches for:
 - `0xDD01`: Status notifications; reports location linking switched on or off
 - `0xDD30`: Lock location (0x00 - Off, 0x01 - On)
 - `0xDD31`: Enable location updates (0x00 - Off, 0x01 - On)
+
+  `0xDD30` and `0xDD31` do not exist in older camera firmware. If both are
+  missing, AlphaLoc sends locations without them.
 - `0xDD11`: Location write characteristic; used for sending GPS payloads
 
 Data is a 95 byte buffer
