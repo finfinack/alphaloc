@@ -532,6 +532,9 @@ void gps_init(const gps_config_t *cfg) {
       .parity = UART_PARITY_DISABLE,
       .stop_bits = UART_STOP_BITS_1,
       .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+      // The default clock can change with CPU frequency scaling, which would
+      // change the baud rate. The crystal does not.
+      .source_clk = UART_SCLK_XTAL,
   };
 
   ESP_ERROR_CHECK(

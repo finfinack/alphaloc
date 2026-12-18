@@ -161,7 +161,6 @@ void neopixel_init(int gpio_pin, uint8_t brightness) {
 
   ESP_ERROR_CHECK(rmt_new_tx_channel(&tx_config, &s_tx_chan));
   ESP_ERROR_CHECK(rmt_new_led_strip_encoder(tx_config.resolution_hz, &s_led_encoder));
-  ESP_ERROR_CHECK(rmt_enable(s_tx_chan));
 }
 
 void neopixel_set_rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -176,9 +175,18 @@ void neopixel_set_rgb(uint8_t r, uint8_t g, uint8_t b) {
   tx_cfg.flags.eot_level = 0;
   tx_cfg.flags.queue_nonblocking = 0;
   // A status LED failure must not abort the device; skip this update instead.
-  esp_err_t err = rmt_transmit(s_tx_chan, s_led_encoder, grb, sizeof(grb), &tx_cfg);
+  // An enabled channel keeps the CPU at full speed, so enable it only while
+  // sending. The LED holds its color in between.
+  esp_err_t err = rmt_enable(s_tx_chan);
   if (err == ESP_OK) {
-    err = rmt_tx_wait_all_done(s_tx_chan, 20);
+    err = rmt_transmit(s_tx_chan, s_led_encoder, grb, sizeof(grb), &tx_cfg);
+    if (err == ESP_OK) {
+      err = rmt_tx_wait_all_done(s_tx_chan, 20);
+    }
+    esp_err_t disable_err = rmt_disable(s_tx_chan);
+    if (err == ESP_OK) {
+      err = disable_err;
+    }
   }
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "LED update failed: %s", esp_err_to_name(err));
