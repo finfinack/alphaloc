@@ -117,12 +117,12 @@ remains open.
 | **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). Only used with manual offsets. | `60` |
 | **DST Offset** | Daylight Savings Time offset in minutes. Only used with manual offsets. | `0` |
 | **WiFi SSID/Pass** | Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
-| **AP SSID/Pass** | Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / `alphaloc1234` |
+| **AP SSID/Pass** | Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. Minimum 5 seconds. | `300` |
 
-In the web interface, clearing a camera prefix removes that filter. Clearing
-the WiFi password saves an empty password for an open network. Empty WiFi
-and AP SSIDs keep their existing names.
+In the web interface, clearing a camera prefix removes that filter. Empty WiFi
+and AP SSIDs keep their existing names. Saved passwords are never shown: an empty
+password field keeps the current one, and the checkbox below it removes it.
 
 When updating from a version without the time zone setting, saved TZ and DST
 offsets other than `60`/`60` (the old default) are kept as manual offsets.
@@ -139,8 +139,16 @@ AlphaLoc tries to connect to the configured WiFi as a client:
 If it can't connect to the WiFi, it starts an access point itself:
 
 - **SSID**: `AlphaLoc`
-- **Password**: `alphaloc1234`
+- **Password**: generated on first boot, see below
 - **IP**: `192.168.4.1` (direct link to webserver: http://192.168.4.1/)
+
+The generated password is printed on the serial console each time the access
+point starts, about 15 seconds after power-on when no WiFi is found. Connect USB
+and run `pio device monitor` to read it, then set your own in the web page. To
+skip this step, set `ALPHALOC_DEFAULT_AP_PASS` at build time (see below).
+
+Earlier versions used the public password `alphaloc1234`. Devices still using it
+switch to a generated one, unless the build sets `ALPHALOC_DEFAULT_AP_PASS`.
 
 To enable this, set the build flag (`ALPHALOC_WIFI_WEB=1` in `platformio.ini`).
 

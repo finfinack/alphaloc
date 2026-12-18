@@ -30,6 +30,8 @@ void config_validate(app_config_t *cfg);
 bool config_load(app_config_t *cfg);
 bool config_save(const app_config_t *cfg);
 bool config_apply(app_config_t *cfg, const app_config_t *new_cfg);
+// True while the hotspot uses the password generated for this device.
+bool config_ap_pass_is_generated(const app_config_t *cfg);
 bool config_get_snapshot(const app_config_t *cfg, app_config_t *out);
 
 #endif

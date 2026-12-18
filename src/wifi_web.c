@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "ble_client.h"
 #include "esp_err.h"
@@ -136,6 +137,11 @@ static bool start_softap(void) {
   }
   s_ap_active = true;
   ESP_LOGI(TAG, "Started AP fallback: ssid=%s", cfg.ap_ssid);
+  if (config_ap_pass_is_generated(&cfg)) {
+    // Not a log message: release builds drop those, and this is the only way to
+    // learn the password of a new device.
+    printf("Hotspot \"%s\" password: %s\n", cfg.ap_ssid, cfg.ap_pass);
+  }
   return true;
 }
 
@@ -277,6 +283,48 @@ static form_result_t form_get(const char *body, const char *key, char *out,
     p = amp + 1;
   }
   return FORM_MISSING;
+}
+
+// Reads a password field and its "no password" checkbox. The page never shows
+// saved passwords, so an empty field keeps the current one.
+static bool form_get_password(const char *body, const char *key,
+                              const char *clear_key, char *pass,
+                              size_t pass_len) {
+  char value[CONFIG_STR_MAX_64];
+  char clear[4];
+  form_result_t result = form_get(body, key, value, sizeof(value));
+  form_result_t clear_result = form_get(body, clear_key, clear, sizeof(clear));
+  if (result == FORM_INVALID || clear_result == FORM_INVALID) {
+    return false;
+  }
+  if (clear_result == FORM_PRESENT) {
+    if (value[0] != '\0') {
+      return false;
+    }
+    pass[0] = '\0';
+  } else if (value[0] != '\0') {
+    strncpy(pass, value, pass_len - 1);
+    pass[pass_len - 1] = '\0';
+  }
+  return true;
+}
+
+// Browsers name the page that submitted a form in the Origin header. Reject
+// forms on other websites; clients that are not browsers may omit the header.
+static bool is_same_origin(httpd_req_t *req) {
+  static const char k_scheme[] = "http://";
+  char origin[128];
+  esp_err_t err =
+      httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
+  if (err == ESP_ERR_NOT_FOUND) {
+    return true;
+  }
+  char host[128];
+  return err == ESP_OK &&
+         httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) ==
+             ESP_OK &&
+         strncasecmp(origin, k_scheme, strlen(k_scheme)) == 0 &&
+         strcasecmp(origin + strlen(k_scheme), host) == 0;
 }
 
 static void html_escape_attr(char *dst, size_t dst_len, const char *src) {
@@ -445,15 +493,13 @@ static esp_err_t handle_root(httpd_req_t *req) {
   char camera_name[CONFIG_STR_MAX_32 * 6];
   char camera_mac[CONFIG_STR_MAX_18 * 6];
   char wifi_ssid[CONFIG_STR_MAX_32 * 6];
-  char wifi_pass[CONFIG_STR_MAX_64 * 6];
   char ap_ssid[CONFIG_STR_MAX_32 * 6];
-  char ap_pass[CONFIG_STR_MAX_64 * 6];
   html_escape_attr(camera_name, sizeof(camera_name), cfg.camera_name_prefix);
   html_escape_attr(camera_mac, sizeof(camera_mac), cfg.camera_mac_prefix);
   html_escape_attr(wifi_ssid, sizeof(wifi_ssid), cfg.wifi_ssid);
-  html_escape_attr(wifi_pass, sizeof(wifi_pass), cfg.wifi_pass);
   html_escape_attr(ap_ssid, sizeof(ap_ssid), cfg.ap_ssid);
-  html_escape_attr(ap_pass, sizeof(ap_pass), cfg.ap_pass);
+  const char *wifi_pass_hint = cfg.wifi_pass[0] ? "Unchanged" : "None";
+  const char *ap_pass_hint = cfg.ap_pass[0] ? "Unchanged" : "None";
   char *zone_options = render_zone_options(cfg.tz_rule);
   if (!zone_options) {
     free(page);
@@ -475,7 +521,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
       ".dot-green{background:#2e9a44;}.dot-red{background:#d9534f;}.dot-blue{background:#2f6fdb;}"
       ".dot-yellow{background:#f0b429;}.dot-gray{background:#9aa3af;}"
       "label{display:block;margin:12px 0 "
-      "4px;}input,select{width:100%%;padding:8px;margin-bottom:8px;}button{"
+      "4px;}input,select{width:100%%;padding:8px;margin-bottom:8px;}"
+      "input[type=checkbox]{width:auto;margin:0 6px 0 0;}button{"
       "padding:10px 14px;}</style>"
       "</head><body><h2>AlphaLoc Config</h2>"
       "<div class=\"statusbar\">"
@@ -499,9 +546,15 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "<label>Manual DST offset (minutes, only with Manual offsets)</label>"
       "<input name=\"dst\" value=\"%d\">"
       "<label>WiFi SSID (STA)</label><input name=\"wifi_ssid\" value=\"%s\">"
-      "<label>WiFi pass (STA)</label><input name=\"wifi_pass\" value=\"%s\">"
+      "<label>New WiFi pass (STA)</label><input name=\"wifi_pass\" "
+      "autocomplete=\"off\" placeholder=\"%s\">"
+      "<label><input type=\"checkbox\" name=\"wifi_pass_clear\" value=\"1\">"
+      "No WiFi pass (open network)</label>"
       "<label>AP SSID</label><input name=\"ap_ssid\" value=\"%s\">"
-      "<label>AP pass</label><input name=\"ap_pass\" value=\"%s\">"
+      "<label>New AP pass (at least 8 characters)</label>"
+      "<input name=\"ap_pass\" autocomplete=\"off\" placeholder=\"%s\">"
+      "<label><input type=\"checkbox\" name=\"ap_pass_clear\" value=\"1\">"
+      "No AP pass (anyone nearby can join)</label>"
       "<label>Max GPS age (seconds)</label><input name=\"max_age_s\" "
       "value=\"%u\">"
       "<button type=\"submit\">Save</button>"
@@ -515,7 +568,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
 #endif
       camera_name, camera_mac, zone_options, (int)cfg.tz_offset_min,
       (int)cfg.dst_offset_min,
-      wifi_ssid, wifi_pass, ap_ssid, ap_pass, (unsigned)cfg.max_gps_age_s);
+      wifi_ssid, wifi_pass_hint, ap_ssid, ap_pass_hint,
+      (unsigned)cfg.max_gps_age_s);
   free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);
@@ -530,6 +584,10 @@ static esp_err_t handle_root(httpd_req_t *req) {
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
+  if (!is_same_origin(req)) {
+    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                               "Request from another website");
+  }
   // Maximum-length strings and normal numeric fields fit when percent-encoded.
   char body[1024];
   if (req->content_len >= sizeof(body)) {
@@ -621,14 +679,10 @@ static esp_err_t handle_save(httpd_req_t *req) {
     next.wifi_ssid[sizeof(next.wifi_ssid) - 1] = '\0';
   }
 
-  result = form_get(body, "wifi_pass", value, sizeof(next.wifi_pass));
-  if (result == FORM_INVALID) {
+  if (!form_get_password(body, "wifi_pass", "wifi_pass_clear", next.wifi_pass,
+                         sizeof(next.wifi_pass))) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                "Invalid WiFi password field");
-  }
-  if (result == FORM_PRESENT) {
-    strncpy(next.wifi_pass, value, sizeof(next.wifi_pass) - 1);
-    next.wifi_pass[sizeof(next.wifi_pass) - 1] = '\0';
   }
 
   result = form_get(body, "ap_ssid", value, sizeof(next.ap_ssid));
@@ -640,14 +694,12 @@ static esp_err_t handle_save(httpd_req_t *req) {
     next.ap_ssid[sizeof(next.ap_ssid) - 1] = '\0';
   }
 
-  result = form_get(body, "ap_pass", value, sizeof(next.ap_pass));
-  if (result == FORM_INVALID) {
+  // WPA2 needs 8 characters; config_validate() would replace a shorter one.
+  if (!form_get_password(body, "ap_pass", "ap_pass_clear", next.ap_pass,
+                         sizeof(next.ap_pass)) ||
+      (next.ap_pass[0] != '\0' && strlen(next.ap_pass) < 8)) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                "Invalid AP password field");
-  }
-  if (result == FORM_PRESENT) {
-    strncpy(next.ap_pass, value, sizeof(next.ap_pass) - 1);
-    next.ap_pass[sizeof(next.ap_pass) - 1] = '\0';
   }
 
   result = form_get(body, "max_age_s", value, sizeof(value));

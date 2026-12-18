@@ -2,7 +2,9 @@
 
 #include <string.h>
 
+#include "bootloader_random.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
@@ -22,6 +24,14 @@
 
 static const char *TAG = "config";
 static SemaphoreHandle_t s_config_mutex = NULL;
+
+#ifndef ALPHALOC_DEFAULT_AP_PASS
+// Default of earlier versions. It is public, so it is no longer accepted.
+#define OLD_DEFAULT_AP_PASS "alphaloc1234"
+#define GENERATED_AP_PASS_LEN 12
+// Default hotspot password of this device, set once by config_load().
+static char s_generated_ap_pass[GENERATED_AP_PASS_LEN + 1];
+#endif
 
 static void config_ensure_mutex(void)
 {
@@ -101,7 +111,8 @@ void config_set_defaults(app_config_t *cfg)
   config_set_str_default(cfg->ap_pass, sizeof(cfg->ap_pass),
                          ALPHALOC_DEFAULT_AP_PASS);
 #else
-  config_set_str_default(cfg->ap_pass, sizeof(cfg->ap_pass), "alphaloc1234");
+  config_set_str_default(cfg->ap_pass, sizeof(cfg->ap_pass),
+                         s_generated_ap_pass);
 #endif
 
 #ifdef ALPHALOC_DEFAULT_WIFI_SSID
@@ -200,8 +211,55 @@ static void config_read_str(nvs_handle_t nvs, const char *key, char *out,
   }
 }
 
+#ifndef ALPHALOC_DEFAULT_AP_PASS
+// Must run before Bluetooth and WiFi start, see bootloader_random_enable().
+static void load_generated_ap_pass(void)
+{
+  nvs_handle_t nvs;
+  esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+  bool opened = err == ESP_OK;
+  if (opened)
+  {
+    config_read_str(nvs, "ap_gen", s_generated_ap_pass,
+                    sizeof(s_generated_ap_pass));
+    s_generated_ap_pass[GENERATED_AP_PASS_LEN] = '\0';
+  }
+  if (strlen(s_generated_ap_pass) != GENERATED_AP_PASS_LEN)
+  {
+    // 32 characters that are hard to confuse, so every byte maps evenly.
+    static const char k_chars[] = "abcdefghijkmnpqrstuvwxyz23456789";
+    uint8_t random[GENERATED_AP_PASS_LEN];
+    bootloader_random_enable();
+    esp_fill_random(random, sizeof(random));
+    bootloader_random_disable();
+    for (size_t i = 0; i < sizeof(random); ++i)
+    {
+      s_generated_ap_pass[i] = k_chars[random[i] % 32];
+    }
+    s_generated_ap_pass[GENERATED_AP_PASS_LEN] = '\0';
+    if (opened)
+    {
+      err = nvs_set_str(nvs, "ap_gen", s_generated_ap_pass);
+      if (err == ESP_OK) err = nvs_commit(nvs);
+    }
+    if (err != ESP_OK)
+    {
+      ESP_LOGW(TAG, "Hotspot password not saved, it will change on restart: %s",
+               esp_err_to_name(err));
+    }
+  }
+  if (opened)
+  {
+    nvs_close(nvs);
+  }
+}
+#endif
+
 bool config_load(app_config_t *cfg)
 {
+#ifndef ALPHALOC_DEFAULT_AP_PASS
+  load_generated_ap_pass();
+#endif
   config_set_defaults(cfg);
   config_ensure_mutex();
 
@@ -257,6 +315,13 @@ bool config_load(app_config_t *cfg)
   config_read_str(nvs, "wifi_pass", cfg->wifi_pass, sizeof(cfg->wifi_pass));
   config_read_str(nvs, "ap_ssid", cfg->ap_ssid, sizeof(cfg->ap_ssid));
   config_read_str(nvs, "ap_pass", cfg->ap_pass, sizeof(cfg->ap_pass));
+#ifndef ALPHALOC_DEFAULT_AP_PASS
+  if (strcmp(cfg->ap_pass, OLD_DEFAULT_AP_PASS) == 0)
+  {
+    config_set_str_default(cfg->ap_pass, sizeof(cfg->ap_pass),
+                           s_generated_ap_pass);
+  }
+#endif
 
   nvs_close(nvs);
   config_validate(cfg);
@@ -348,6 +413,16 @@ bool config_apply(app_config_t *cfg, const app_config_t *new_cfg)
     xSemaphoreGive(s_config_mutex);
   }
   return ok;
+}
+
+bool config_ap_pass_is_generated(const app_config_t *cfg)
+{
+#ifdef ALPHALOC_DEFAULT_AP_PASS
+  (void)cfg;
+  return false;
+#else
+  return strcmp(cfg->ap_pass, s_generated_ap_pass) == 0;
+#endif
 }
 
 bool config_get_snapshot(const app_config_t *cfg, app_config_t *out)
