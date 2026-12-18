@@ -248,7 +248,8 @@ Within those services, AlphaLoc searches for:
   missing, AlphaLoc sends locations without them.
 - `0xDD11`: Location write characteristic; used for sending GPS payloads
 
-Data is a 95 byte buffer
+Data is a 95 byte buffer. If the `0xDD21` flag does not ask for TZ/DST, it is 91 bytes
+without the fields marked `*`, and the length is `0x59`.
 
 | Offset    | Description                                                  | Remark                                           |
 |-----------|--------------------------------------------------------------|--------------------------------------------------|

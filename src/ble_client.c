@@ -713,12 +713,14 @@ static int dd21_read_cb(uint16_t conn_handle,
 
   // Only byte 4 is used, so a longer reply is fine.
   uint8_t buf[7] = {0};
-  int rc = ble_hs_mbuf_to_flat(attr->om, buf, sizeof(buf), NULL);
+  uint16_t len = 0;
+  int rc = ble_hs_mbuf_to_flat(attr->om, buf, sizeof(buf), &len);
   if (rc != 0 && rc != BLE_HS_EMSGSIZE) {
     ESP_LOGW(TAG, "DD21 read decode failed: %d", rc);
     return 0;
   }
-  s_require_tz_dst = (buf[4] & 0x02) != 0;
+  // Include the offsets if the reply is too short to contain the flag.
+  s_require_tz_dst = len < 5 || (buf[4] & 0x02) != 0;
   s_dd21_ready = true;
   ESP_LOGI(TAG, "DD21 flag byte=0x%02X require_tz_dst=%d", buf[4],
            s_require_tz_dst);
@@ -1437,7 +1439,7 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
   return error->status;
 }
 
-static bool build_location_payload(const gps_fix_t *fix, bool require_tz_dst,
+static bool build_location_payload(const gps_fix_t *fix, bool send_tz_dst,
                                    int16_t tz_off_min, int16_t dst_off_min,
                                    uint8_t *out, size_t *out_len) {
   // Cameras may set their clock from this, so never send a made-up time.
@@ -1445,8 +1447,6 @@ static bool build_location_payload(const gps_fix_t *fix, bool require_tz_dst,
     return false;
   }
 
-  const bool send_tz_dst =
-      require_tz_dst || (tz_off_min != 0 || dst_off_min != 0);
   const size_t total_len = send_tz_dst ? 95 : 91;
 
   int32_t lat_scaled = (int32_t)llround(fix->lat_deg * 1e7);
