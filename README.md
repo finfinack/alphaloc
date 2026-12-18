@@ -113,8 +113,9 @@ remains open.
 |-----------|-------------|---------|
 | **Camera Name Prefix** | Filter which new cameras to connect to. Cameras that are already paired always connect. Empty removes the name filter. | (Empty) |
 | **Camera MAC Prefix** | Connect only to a specific MAC address prefix. Empty matches any. | (Empty) |
-| **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). | `60` |
-| **DST Offset** | Daylight Savings Time offset in minutes. | `60` |
+| **Time Zone** | Your time zone. Daylight saving is applied automatically. Choose "Manual offsets" to use the two values below instead. | Central Europe |
+| **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). Only used with manual offsets. | `60` |
+| **DST Offset** | Daylight Savings Time offset in minutes. Only used with manual offsets. | `0` |
 | **WiFi SSID/Pass** | Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
 | **AP SSID/Pass** | Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / `alphaloc1234` |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. Minimum 5 seconds. | `300` |
@@ -122,6 +123,10 @@ remains open.
 In the web interface, clearing a camera prefix removes that filter. Clearing
 the WiFi password saves an empty password for an open network. Empty WiFi
 and AP SSIDs keep their existing names.
+
+When updating from a version without the time zone setting, saved TZ and DST
+offsets other than `60`/`60` (the old default) are kept as manual offsets.
+Select your time zone once to get automatic daylight saving.
 
 #### Method A: WiFi Web Interface
 
@@ -149,8 +154,8 @@ You can use a generic BLE app (like nRF Connect) to write to the configuration s
 | ------------------- | --------------------- | --- | --------------- | ----------- |
 | Camera Name Prefix  | `...02007EA1`         | R/W | String          | Camera name identifier |
 | Camera MAC Prefix   | `...03007EA1`         | R/W | String          | MAC address filter |
-| Timezone Offset     | `...04007EA1`         | R/W | String (Int)    | Minutes from UTC |
-| DST Offset          | `...05007EA1`         | R/W | String (Int)    | Daylight Savings offset (minutes) |
+| Timezone Offset     | `...04007EA1`         | R/W | String (Int)    | Minutes from UTC. Writing switches to manual offsets |
+| DST Offset          | `...05007EA1`         | R/W | String (Int)    | Daylight Savings offset (minutes). Writing switches to manual offsets |
 | Wifi SSID           | `...07007EA1`         | R/W | String          | Station SSID |
 | Wifi Password       | `...08007EA1`         | R/W | String          | Station Password |
 | AP SSID             | `...09007EA1`         | R/W | String          | Access Point SSID |
@@ -286,7 +291,7 @@ Once services and characteristics are resolved:
 ## Configuration Options
 
 - **Camera Name Prefix**: Limits connection to new cameras whose name starts with this text (Default: empty, any camera). Already paired cameras always connect.
-- **Timezone/DST**: Offset in minutes for timestamp correction.
+- **Time Zone**: Used with GPS time to send the camera the current UTC and daylight saving offsets. Fixed offsets in minutes can be set instead.
 - **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Values below 5 seconds are clamped to 5. Reused locations are sent with their fix date/time advanced by the time elapsed since the fix; the GPS LED reports the current lock status.
 
 ## Building

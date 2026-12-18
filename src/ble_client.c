@@ -19,6 +19,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "store/config/ble_store_config.h"
+#include "timezone.h"
 
 static const char *TAG = "ble_client";
 
@@ -1604,6 +1605,12 @@ static bool send_location_on_host(const gps_fix_t *fix) {
   // so a camera using it for clock correction is not set back.
   gps_fix_t current = *fix;
   gps_fix_advance_time(&current, (uint32_t)(age_us / 1000000LL));
+  if (cfg.tz_rule[0] != '\0' &&
+      !timezone_get_offsets(cfg.tz_rule, current.year, current.month,
+                            current.day, current.hour, current.minute,
+                            &tz_off_min, &dst_off_min)) {
+    ESP_LOGW(TAG, "Time zone rule failed; using manual offsets");
+  }
   uint8_t payload[95];
   size_t payload_len = 0;
   if (!build_location_payload(&current, s_require_tz_dst, tz_off_min,

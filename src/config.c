@@ -7,6 +7,7 @@
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "timezone.h"
 
 #define NVS_NAMESPACE "alphaloc"
 #define GPS_INTERVAL_MIN_MS 1000U
@@ -17,6 +18,7 @@
 #define TZ_OFFSET_MIN_MIN -1440
 #define TZ_OFFSET_MAX_MIN 1440
 #define BLE_PASSKEY_MAX 999999U
+#define DEFAULT_TZ_RULE "CET-1CEST,M3.5.0,M10.5.0/3"
 
 static const char *TAG = "config";
 static SemaphoreHandle_t s_config_mutex = NULL;
@@ -69,8 +71,9 @@ void config_set_defaults(app_config_t *cfg)
   cfg->max_gps_age_s = 300;
   cfg->config_window_s = 300;
   cfg->ble_passkey = 123456;
+  config_set_str_default(cfg->tz_rule, sizeof(cfg->tz_rule), DEFAULT_TZ_RULE);
   cfg->tz_offset_min = 60;
-  cfg->dst_offset_min = 60;
+  cfg->dst_offset_min = 0;
 #ifdef ALPHALOC_DEFAULT_CAMERA_NAME_PREFIX
   config_set_str_default(cfg->camera_name_prefix,
                          sizeof(cfg->camera_name_prefix),
@@ -158,6 +161,12 @@ void config_validate(app_config_t *cfg)
     cfg->dst_offset_min = defaults.dst_offset_min;
   }
 
+  config_terminate_str(cfg->tz_rule, sizeof(cfg->tz_rule));
+  if (cfg->tz_rule[0] != '\0' && !timezone_rule_valid(cfg->tz_rule))
+  {
+    ESP_LOGW(TAG, "Ignoring invalid time zone rule");
+    cfg->tz_rule[0] = '\0';
+  }
   config_terminate_str(cfg->camera_name_prefix,
                        sizeof(cfg->camera_name_prefix));
   config_terminate_str(cfg->camera_mac_prefix, sizeof(cfg->camera_mac_prefix));
@@ -209,6 +218,7 @@ bool config_load(app_config_t *cfg)
   nvs_get_u32(nvs, "max_age_s", &cfg->max_gps_age_s);
   nvs_get_u32(nvs, "cfg_win_s", &cfg->config_window_s);
   nvs_get_u32(nvs, "ble_pass", &cfg->ble_passkey);
+  bool offsets_saved = false;
   int16_t tz = cfg->tz_offset_min;
   int16_t dst = cfg->dst_offset_min;
   uint16_t old_tz = 0;
@@ -216,10 +226,12 @@ bool config_load(app_config_t *cfg)
   if (nvs_get_i16(nvs, "tz_off", &tz) == ESP_OK)
   {
     cfg->tz_offset_min = tz;
+    offsets_saved = true;
   }
   else if (nvs_get_u16(nvs, "tz_off", &old_tz) == ESP_OK)
   {
     cfg->tz_offset_min = (int16_t)old_tz;
+    offsets_saved = true;
   }
   if (nvs_get_i16(nvs, "dst_off", &dst) == ESP_OK)
   {
@@ -229,6 +241,13 @@ bool config_load(app_config_t *cfg)
   {
     cfg->dst_offset_min = (int16_t)old_dst;
   }
+  // Settings saved before time zone rules existed have offsets only. Keep them,
+  // except for the old default, which is Central European summer time.
+  if (offsets_saved && (cfg->tz_offset_min != 60 || cfg->dst_offset_min != 60))
+  {
+    cfg->tz_rule[0] = '\0';
+  }
+  config_read_str(nvs, "tz_rule", cfg->tz_rule, sizeof(cfg->tz_rule));
 
   config_read_str(nvs, "cam_name", cfg->camera_name_prefix,
                   sizeof(cfg->camera_name_prefix));
@@ -258,6 +277,7 @@ static bool config_save_unlocked(const app_config_t *cfg)
   if (err == ESP_OK) err = nvs_set_u32(nvs, "max_age_s", cfg->max_gps_age_s);
   if (err == ESP_OK) err = nvs_set_u32(nvs, "cfg_win_s", cfg->config_window_s);
   if (err == ESP_OK) err = nvs_set_u32(nvs, "ble_pass", cfg->ble_passkey);
+  if (err == ESP_OK) err = nvs_set_str(nvs, "tz_rule", cfg->tz_rule);
   if (err == ESP_OK) err = nvs_set_i16(nvs, "tz_off", cfg->tz_offset_min);
   if (err == ESP_OK) err = nvs_set_i16(nvs, "dst_off", cfg->dst_offset_min);
   if (err == ESP_OK) err = nvs_set_str(nvs, "cam_name", cfg->camera_name_prefix);

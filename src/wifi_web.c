@@ -14,6 +14,7 @@
 #include "esp_wifi.h"
 #include "esp_timer.h"
 #include "gps.h"
+#include "timezone.h"
 
 #ifndef ALPHALOC_BATTERY_MONITOR
 #define ALPHALOC_BATTERY_MONITOR 0
@@ -316,13 +317,89 @@ static void html_escape_attr(char *dst, size_t dst_len, const char *src) {
   dst[di] = '\0';
 }
 
+// Zones offered in the web page. Other places can use manual offsets.
+static const struct {
+  const char *name;
+  const char *rule;
+} k_zones[] = {
+    {"Central Europe (Zurich, Berlin, Paris)", "CET-1CEST,M3.5.0,M10.5.0/3"},
+    {"UK, Ireland, Portugal", "GMT0BST,M3.5.0/1,M10.5.0"},
+    {"Eastern Europe (Athens, Helsinki, Kyiv)", "EET-2EEST,M3.5.0/3,M10.5.0/4"},
+    {"UTC, Iceland", "UTC0"},
+    {"Turkey, Moscow, East Africa", "<+03>-3"},
+    {"Israel", "IST-2IDT,M3.4.4/26,M10.5.0"},
+    {"South Africa", "SAST-2"},
+    {"Dubai", "<+04>-4"},
+    {"India", "IST-5:30"},
+    {"Nepal", "<+0545>-5:45"},
+    {"Thailand, Vietnam", "<+07>-7"},
+    {"China, Singapore, Perth", "<+08>-8"},
+    {"Japan, Korea", "JST-9"},
+    {"Adelaide", "ACST-9:30ACDT,M10.1.0,M4.1.0/3"},
+    {"Brisbane", "AEST-10"},
+    {"Sydney, Melbourne", "AEST-10AEDT,M10.1.0,M4.1.0/3"},
+    {"New Zealand", "NZST-12NZDT,M9.5.0,M4.1.0/3"},
+    {"Newfoundland", "NST3:30NDT,M3.2.0,M11.1.0"},
+    {"Atlantic Canada", "AST4ADT,M3.2.0,M11.1.0"},
+    {"US Eastern, Ontario, Quebec", "EST5EDT,M3.2.0,M11.1.0"},
+    {"US Central", "CST6CDT,M3.2.0,M11.1.0"},
+    {"US Mountain", "MST7MDT,M3.2.0,M11.1.0"},
+    {"Arizona, British Columbia", "MST7"},
+    {"US Pacific", "PST8PDT,M3.2.0,M11.1.0"},
+    {"Alaska", "AKST9AKDT,M3.2.0,M11.1.0"},
+    {"Hawaii", "HST10"},
+    {"Mexico City, Alberta", "CST6"},
+    {"Colombia, Peru, Manitoba", "EST5"},
+    {"Eastern Brazil, Argentina", "<-03>3"},
+    {"Chile", "<-04>4<-03>,M9.1.6/24,M4.1.6/24"},
+};
+
+// Returns malloc'ed <option> elements with the current rule selected, or NULL.
+static char *render_zone_options(const char *current) {
+  const size_t len = 4096;
+  char *out = malloc(len);
+  if (!out) {
+    return NULL;
+  }
+  const size_t count = sizeof(k_zones) / sizeof(k_zones[0]);
+  bool listed = current[0] == '\0';
+  int written =
+      snprintf(out, len, "<option value=\"\"%s>Manual offsets</option>",
+               listed ? " selected" : "");
+  // One extra round keeps a saved rule that is not in the list.
+  for (size_t i = 0; i <= count; ++i) {
+    if (written < 0 || (size_t)written >= len) {
+      free(out);
+      return NULL;
+    }
+    if (i == count && listed) {
+      break;
+    }
+    const char *rule = i < count ? k_zones[i].rule : current;
+    bool selected = i < count ? strcmp(rule, current) == 0 : true;
+    listed = listed || selected;
+    char value[CONFIG_STR_MAX_64 * 6];
+    html_escape_attr(value, sizeof(value), rule);
+    int n = snprintf(out + written, len - (size_t)written,
+                     "<option value=\"%s\"%s>%s</option>", value,
+                     selected ? " selected" : "",
+                     i < count ? k_zones[i].name : value);
+    written = n < 0 ? n : written + n;
+  }
+  if (written < 0 || (size_t)written >= len) {
+    free(out);
+    return NULL;
+  }
+  return out;
+}
+
 static esp_err_t handle_root(httpd_req_t *req) {
   app_config_t cfg;
   if (!config_get_snapshot(s_cfg, &cfg)) {
     cfg = *s_cfg;
     config_validate(&cfg);
   }
-  const size_t page_len = 6144;
+  const size_t page_len = 10240;
   char *page = malloc(page_len);
   if (!page) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -377,6 +454,12 @@ static esp_err_t handle_root(httpd_req_t *req) {
   html_escape_attr(wifi_pass, sizeof(wifi_pass), cfg.wifi_pass);
   html_escape_attr(ap_ssid, sizeof(ap_ssid), cfg.ap_ssid);
   html_escape_attr(ap_pass, sizeof(ap_pass), cfg.ap_pass);
+  char *zone_options = render_zone_options(cfg.tz_rule);
+  if (!zone_options) {
+    free(page);
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "No memory");
+  }
   int written = snprintf(
       page, page_len,
       "<!doctype html><html><head><meta charset=\"utf-8\">"
@@ -409,8 +492,12 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "<form method=\"POST\" action=\"/save\">"
       "<label>Camera name prefix</label><input name=\"cam_name\" value=\"%s\">"
       "<label>Camera MAC prefix</label><input name=\"cam_mac\" value=\"%s\">"
-      "<label>TZ offset (minutes)</label><input name=\"tz\" value=\"%d\">"
-      "<label>DST offset (minutes)</label><input name=\"dst\" value=\"%d\">"
+      "<label>Time zone (daylight saving is automatic)</label>"
+      "<select name=\"tz_rule\">%s</select>"
+      "<label>Manual TZ offset (minutes, only with Manual offsets)</label>"
+      "<input name=\"tz\" value=\"%d\">"
+      "<label>Manual DST offset (minutes, only with Manual offsets)</label>"
+      "<input name=\"dst\" value=\"%d\">"
       "<label>WiFi SSID (STA)</label><input name=\"wifi_ssid\" value=\"%s\">"
       "<label>WiFi pass (STA)</label><input name=\"wifi_pass\" value=\"%s\">"
       "<label>AP SSID</label><input name=\"ap_ssid\" value=\"%s\">"
@@ -426,8 +513,10 @@ static esp_err_t handle_root(httpd_req_t *req) {
 #if ALPHALOC_BATTERY_MONITOR
       bat_dot_class, bat_text,
 #endif
-      camera_name, camera_mac, (int)cfg.tz_offset_min, (int)cfg.dst_offset_min,
+      camera_name, camera_mac, zone_options, (int)cfg.tz_offset_min,
+      (int)cfg.dst_offset_min,
       wifi_ssid, wifi_pass, ap_ssid, ap_pass, (unsigned)cfg.max_gps_age_s);
+  free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -488,6 +577,18 @@ static esp_err_t handle_save(httpd_req_t *req) {
   if (result == FORM_PRESENT) {
     strncpy(next.camera_mac_prefix, value, sizeof(next.camera_mac_prefix) - 1);
     next.camera_mac_prefix[sizeof(next.camera_mac_prefix) - 1] = '\0';
+  }
+
+  result = form_get(body, "tz_rule", value, sizeof(next.tz_rule));
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT && value[0] != '\0' &&
+       !timezone_rule_valid(value))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid time zone field");
+  }
+  if (result == FORM_PRESENT) {
+    strncpy(next.tz_rule, value, sizeof(next.tz_rule) - 1);
+    next.tz_rule[sizeof(next.tz_rule) - 1] = '\0';
   }
 
   result = form_get(body, "tz", value, sizeof(value));

@@ -263,6 +263,7 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
           return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         }
         cfg.tz_offset_min = tz;
+        cfg.tz_rule[0] = '\0'; // Offsets only apply without a time zone rule.
         break;
       }
       case FIELD_DST_OFF: {
@@ -271,6 +272,7 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
           return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         }
         cfg.dst_offset_min = dst;
+        cfg.tz_rule[0] = '\0';
         break;
       }
       case FIELD_WIFI_SSID:
