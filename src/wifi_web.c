@@ -46,6 +46,9 @@ static const char *constellation_to_str(gps_constellation_t mask) {
   if (mask == GPS_CONSTELLATION_GLONASS) {
     return "glonass";
   }
+  if (mask == GPS_CONSTELLATION_GALILEO) {
+    return "galileo";
+  }
   return "none";
 }
 static bool s_started;

@@ -1440,7 +1440,8 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
 static bool build_location_payload(const gps_fix_t *fix, bool require_tz_dst,
                                    int16_t tz_off_min, int16_t dst_off_min,
                                    uint8_t *out, size_t *out_len) {
-  if (!fix || !fix->valid || fix->year == 0) {
+  // Cameras may set their clock from this, so never send a made-up time.
+  if (!fix || !fix->valid || !fix->time_valid || fix->year == 0) {
     return false;
   }
 

@@ -21,6 +21,12 @@
 // A weak fix replaces a good position only after this time. Keep it short: when
 // moving, an old position is soon worse than a weak fix.
 #define GOOD_FIX_HOLD_US 10000000LL
+// GPS counts weeks modulo 1024. Older receivers can report a date 1024 weeks in
+// the past. Dates before the first plausible year are moved forward, which is
+// right until August 2045.
+#define GPS_ROLLOVER_DAYS (1024 * 7)
+#define FIRST_PLAUSIBLE_YEAR 2026
+#define LAST_PLAUSIBLE_YEAR 2045
 
 static const char *TAG = "gps";
 
@@ -153,6 +159,35 @@ static bool date_valid(int year, int month, int day) {
   return day <= days_in_month(year, month);
 }
 
+static void add_days(gps_fix_t *fix, uint32_t days) {
+  for (; days > 0; --days) {
+    if (fix->day < days_in_month(fix->year, fix->month)) {
+      fix->day++;
+    } else if (fix->month < 12) {
+      fix->day = 1;
+      fix->month++;
+    } else {
+      fix->day = 1;
+      fix->month = 1;
+      fix->year++;
+    }
+  }
+}
+
+// Leaves the fix unchanged if the date is not plausible.
+static bool set_date(gps_fix_t *fix, int year, int month, int day) {
+  if (!date_valid(year, month, day) || year > LAST_PLAUSIBLE_YEAR) {
+    return false;
+  }
+  fix->year = (uint16_t)year;
+  fix->month = (uint8_t)month;
+  fix->day = (uint8_t)day;
+  while (fix->year < FIRST_PLAUSIBLE_YEAR) {
+    add_days(fix, GPS_ROLLOVER_DAYS);
+  }
+  return true;
+}
+
 void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds) {
   if (!fix || !fix->time_valid || seconds == 0 ||
       !date_valid(fix->year, fix->month, fix->day)) {
@@ -166,18 +201,7 @@ void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds) {
   fix->hour = (uint8_t)(sod / 3600u);
   fix->minute = (uint8_t)((sod / 60u) % 60u);
   fix->second = (uint8_t)(sod % 60u);
-  for (; days > 0; --days) {
-    if (fix->day < days_in_month(fix->year, fix->month)) {
-      fix->day++;
-    } else if (fix->month < 12) {
-      fix->day = 1;
-      fix->month++;
-    } else {
-      fix->day = 1;
-      fix->month = 1;
-      fix->year++;
-    }
-  }
+  add_days(fix, days);
 }
 
 static int split_csv(char *buf, const char *fields[], int max_fields) {
@@ -193,6 +217,13 @@ static int split_csv(char *buf, const char *fields[], int max_fields) {
     p = comma + 1;
   }
   return count;
+}
+
+// Compares the sentence type and accepts any talker, such as GP, GL, GA or GN.
+// Proprietary sentences start with P and are not standard types.
+static bool is_sentence(const char *line, const char *type) {
+  return line[0] == '$' && line[1] != 'P' && strncmp(line + 3, type, 3) == 0 &&
+         line[6] == ',';
 }
 
 static void update_status_gga(const char *line) {
@@ -222,9 +253,13 @@ static void update_status_gga(const char *line) {
     s_status.weak_fix = sats < GOOD_FIX_MIN_SATELLITES ||
                         (hdop_known && !(hdop <= WEAK_FIX_HDOP));
     s_status.satellites = (uint8_t)sats;
-    if (strncmp(line, "$GPGGA", 6) == 0) {
+    if (strncmp(line, "$GP", 3) == 0) {
       s_status.constellations = GPS_CONSTELLATION_GPS;
-    } else if (strncmp(line, "$GNGGA", 6) == 0) {
+    } else if (strncmp(line, "$GL", 3) == 0) {
+      s_status.constellations = GPS_CONSTELLATION_GLONASS;
+    } else if (strncmp(line, "$GA", 3) == 0) {
+      s_status.constellations = GPS_CONSTELLATION_GALILEO;
+    } else if (strncmp(line, "$GN", 3) == 0) {
       s_status.constellations =
           (GPS_CONSTELLATION_GPS | GPS_CONSTELLATION_GLONASS);
     }
@@ -313,11 +348,8 @@ static bool parse_rmc(const char *line, gps_fix_t *out) {
   if (fields[9][0] != '\0') {
     int dd = 0, mm = 0, yy = 0;
     char extra = '\0';
-    if (sscanf(fields[9], "%2d%2d%2d%c", &dd, &mm, &yy, &extra) == 3 &&
-        date_valid(2000 + yy, mm, dd)) {
-      out->day = (uint8_t)dd;
-      out->month = (uint8_t)mm;
-      out->year = (uint16_t)(2000 + yy);
+    if (sscanf(fields[9], "%2d%2d%2d%c", &dd, &mm, &yy, &extra) == 3) {
+      set_date(out, 2000 + yy, mm, dd);
     }
   }
   out->time_valid = time_ok;
@@ -430,10 +462,7 @@ static bool parse_zda(const char *line, gps_fix_t *out, bool *time_ok,
     if (parse_int_range(fields[2], 1, 31, &dd) &&
         parse_int_range(fields[3], 1, 12, &mm) &&
         parse_int_range(fields[4], 2000, 2099, &yyyy) &&
-        date_valid(yyyy, mm, dd)) {
-      out->day = (uint8_t)dd;
-      out->month = (uint8_t)mm;
-      out->year = (uint16_t)yyyy;
+        set_date(out, yyyy, mm, dd)) {
       *date_ok = true;
     }
   }
@@ -477,20 +506,17 @@ static void gps_task(void *arg) {
         // Validate minimum NMEA sentence length before parsing
         if (line_len >= 10 && nmea_checksum_valid(line_buf)) {
           NMEALOGI("NMEA: %s", line_buf);
-          if (strncmp(line_buf, "$GPGGA", 6) == 0 ||
-              strncmp(line_buf, "$GNGGA", 6) == 0) {
+          if (is_sentence(line_buf, "GGA")) {
             update_status_gga(line_buf);
           }
           gps_fix_t fix = {0};
-          if (strncmp(line_buf, "$GPRMC", 6) == 0 ||
-              strncmp(line_buf, "$GNRMC", 6) == 0) {
+          if (is_sentence(line_buf, "RMC")) {
             if (parse_rmc(line_buf, &fix)) {
               update_fix(&fix, true);
             } else {
               update_fix(&fix, false);
             }
-          } else if (strncmp(line_buf, "$GPZDA", 6) == 0 ||
-                     strncmp(line_buf, "$GNZDA", 6) == 0) {
+          } else if (is_sentence(line_buf, "ZDA")) {
             bool time_ok = false;
             bool date_ok = false;
             if (parse_zda(line_buf, &fix, &time_ok, &date_ok)) {

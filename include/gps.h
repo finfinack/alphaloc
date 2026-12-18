@@ -24,6 +24,7 @@ typedef enum {
   GPS_CONSTELLATION_NONE = 0,
   GPS_CONSTELLATION_GPS = 1 << 0,
   GPS_CONSTELLATION_GLONASS = 1 << 1,
+  GPS_CONSTELLATION_GALILEO = 1 << 2,
 } gps_constellation_t;
 
 typedef struct {
