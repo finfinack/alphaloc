@@ -12,14 +12,10 @@
 #include "timezone.h"
 
 #define NVS_NAMESPACE "alphaloc"
-#define GPS_INTERVAL_MIN_MS 1000U
-#define GPS_INTERVAL_MAX_MS 60000U
 #define MAX_GPS_AGE_MIN_S 5U
 #define MAX_GPS_AGE_MAX_S 86400U
-#define CONFIG_WINDOW_MAX_S 3600U
 #define TZ_OFFSET_MIN_MIN -1440
 #define TZ_OFFSET_MAX_MIN 1440
-#define BLE_PASSKEY_MAX 999999U
 #define DEFAULT_TZ_RULE "CET-1CEST,M3.5.0,M10.5.0/3"
 
 static const char *TAG = "config";
@@ -80,7 +76,6 @@ void config_set_defaults(app_config_t *cfg)
   cfg->gps_interval_ms = 5000;
   cfg->max_gps_age_s = 300;
   cfg->config_window_s = 300;
-  cfg->ble_passkey = 123456;
   config_set_str_default(cfg->tz_rule, sizeof(cfg->tz_rule), DEFAULT_TZ_RULE);
   cfg->tz_offset_min = 60;
   cfg->dst_offset_min = 0;
@@ -156,10 +151,6 @@ void config_validate(app_config_t *cfg)
   if (cfg->config_window_s > CONFIG_WINDOW_MAX_S)
   {
     cfg->config_window_s = defaults.config_window_s;
-  }
-  if (cfg->ble_passkey > BLE_PASSKEY_MAX)
-  {
-    cfg->ble_passkey = defaults.ble_passkey;
   }
   if (cfg->tz_offset_min < TZ_OFFSET_MIN_MIN ||
       cfg->tz_offset_min > TZ_OFFSET_MAX_MIN)
@@ -275,7 +266,6 @@ bool config_load(app_config_t *cfg)
   nvs_get_u32(nvs, "gps_int_ms", &cfg->gps_interval_ms);
   nvs_get_u32(nvs, "max_age_s", &cfg->max_gps_age_s);
   nvs_get_u32(nvs, "cfg_win_s", &cfg->config_window_s);
-  nvs_get_u32(nvs, "ble_pass", &cfg->ble_passkey);
   bool offsets_saved = false;
   int16_t tz = cfg->tz_offset_min;
   int16_t dst = cfg->dst_offset_min;
@@ -341,7 +331,6 @@ static bool config_save_unlocked(const app_config_t *cfg)
   err = nvs_set_u32(nvs, "gps_int_ms", cfg->gps_interval_ms);
   if (err == ESP_OK) err = nvs_set_u32(nvs, "max_age_s", cfg->max_gps_age_s);
   if (err == ESP_OK) err = nvs_set_u32(nvs, "cfg_win_s", cfg->config_window_s);
-  if (err == ESP_OK) err = nvs_set_u32(nvs, "ble_pass", cfg->ble_passkey);
   if (err == ESP_OK) err = nvs_set_str(nvs, "tz_rule", cfg->tz_rule);
   if (err == ESP_OK) err = nvs_set_i16(nvs, "tz_off", cfg->tz_offset_min);
   if (err == ESP_OK) err = nvs_set_i16(nvs, "dst_off", cfg->dst_offset_min);

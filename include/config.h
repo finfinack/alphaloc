@@ -8,6 +8,10 @@
 #define CONFIG_STR_MAX_64 64
 #define CONFIG_STR_MAX_18 18
 
+#define GPS_INTERVAL_MIN_MS 1000U
+#define GPS_INTERVAL_MAX_MS 60000U
+#define CONFIG_WINDOW_MAX_S 3600U
+
 typedef struct
 {
   uint32_t gps_interval_ms;
@@ -15,7 +19,6 @@ typedef struct
   uint32_t config_window_s;
   char camera_name_prefix[CONFIG_STR_MAX_32];
   char camera_mac_prefix[CONFIG_STR_MAX_18];
-  uint32_t ble_passkey;
   char tz_rule[CONFIG_STR_MAX_64]; // See timezone.h; empty uses the offsets.
   int16_t tz_offset_min;
   int16_t dst_offset_min;

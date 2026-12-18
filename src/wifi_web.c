@@ -21,6 +21,10 @@
 #define ALPHALOC_BATTERY_MONITOR 0
 #endif
 
+// A shorter window could close before anyone can connect, and without a window
+// the setting could not be changed back.
+#define CONFIG_WINDOW_MIN_S 60U
+
 #if ALPHALOC_BATTERY_MONITOR
 #include "battery.h"
 #endif
@@ -201,13 +205,14 @@ static bool parse_i16_range(const char *value, int16_t min, int16_t max,
   return true;
 }
 
-static bool parse_u32_range(const char *value, uint32_t max, uint32_t *out) {
+static bool parse_u32_range(const char *value, uint32_t min, uint32_t max,
+                            uint32_t *out) {
   if (!value || value[0] == '\0') {
     return false;
   }
   char *end = NULL;
   unsigned long v = strtoul(value, &end, 10);
-  if (end == value || *end != '\0' || v > max) {
+  if (end == value || *end != '\0' || v < min || v > max) {
     return false;
   }
   *out = (uint32_t)v;
@@ -561,9 +566,14 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "No AP pass (anyone nearby can join)</label>"
       "<label>Max GPS age (seconds)</label><input name=\"max_age_s\" "
       "value=\"%u\">"
+      "<label>Send interval (seconds, %u to %u)</label>"
+      "<input name=\"interval_s\" value=\"%u\">"
+      "<label>Config window after power-on (seconds, %u to %u)</label>"
+      "<input name=\"cfg_win_s\" value=\"%u\">"
       "<button type=\"submit\">Save</button>"
       "</form>"
-      "<p>Reboot the device after saving to apply network changes.</p>"
+      "<p>Reboot the device after saving to apply network and "
+      "config window changes.</p>"
       "</body></html>",
       gps_dot_class, gps_lock_str, (unsigned)gps_status.satellites,
       gps_const_str, cam_dot_class, cam_conn_str, cam_bond_str,
@@ -573,7 +583,9 @@ static esp_err_t handle_root(httpd_req_t *req) {
       camera_name, camera_mac, zone_options, (int)cfg.tz_offset_min,
       (int)cfg.dst_offset_min,
       wifi_ssid, wifi_pass_hint, ap_ssid, ap_pass_hint,
-      (unsigned)cfg.max_gps_age_s);
+      (unsigned)cfg.max_gps_age_s, GPS_INTERVAL_MIN_MS / 1000,
+      GPS_INTERVAL_MAX_MS / 1000, (unsigned)(cfg.gps_interval_ms / 1000),
+      CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S, (unsigned)cfg.config_window_s);
   free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);
@@ -709,7 +721,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
   result = form_get(body, "max_age_s", value, sizeof(value));
   uint32_t max_age = 0;
   if (result == FORM_INVALID ||
-      (result == FORM_PRESENT && !parse_u32_range(value, 86400, &max_age))) {
+      (result == FORM_PRESENT && !parse_u32_range(value, 0, 86400, &max_age))) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                "Invalid max GPS age field");
   }
@@ -717,12 +729,39 @@ static esp_err_t handle_save(httpd_req_t *req) {
     next.max_gps_age_s = max_age;
   }
 
+  result = form_get(body, "interval_s", value, sizeof(value));
+  uint32_t interval = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT &&
+       !parse_u32_range(value, GPS_INTERVAL_MIN_MS / 1000,
+                        GPS_INTERVAL_MAX_MS / 1000, &interval))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid send interval field");
+  }
+  if (result == FORM_PRESENT) {
+    next.gps_interval_ms = interval * 1000;
+  }
+
+  result = form_get(body, "cfg_win_s", value, sizeof(value));
+  uint32_t window = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT &&
+       !parse_u32_range(value, CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S,
+                        &window))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid config window field");
+  }
+  if (result == FORM_PRESENT) {
+    next.config_window_s = window;
+  }
+
   if (!config_apply(s_cfg, &next)) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                "Save failed");
   }
   httpd_resp_set_type(req, "text/plain");
-  return httpd_resp_sendstr(req, "Saved. Reboot to apply WiFi changes.\n");
+  return httpd_resp_sendstr(req, "Saved. Reboot to apply WiFi and config window "
+                                 "changes.\n");
 }
 
 void wifi_web_start(app_config_t *cfg) {

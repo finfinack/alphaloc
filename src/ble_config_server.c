@@ -76,7 +76,7 @@ static int config_gap_event_cb(struct ble_gap_event *event, void *arg) {
     }
     return 0;
   default:
-    // Preserve existing pairing/passkey handling for the config client.
+    // Preserve existing pairing handling for the config client.
     return ble_client_gap_event_cb(event, arg);
   }
 }

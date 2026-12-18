@@ -1933,20 +1933,6 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     }
     return 0;
   }
-  case BLE_GAP_EVENT_PASSKEY_ACTION: {
-    struct ble_sm_io pkey = {0};
-    pkey.action = event->passkey.params.action;
-    if (pkey.action == BLE_SM_IOACT_DISP || pkey.action == BLE_SM_IOACT_INPUT) {
-      app_config_t cfg;
-      pkey.passkey = 0;
-      if (config_get_snapshot(s_cfg, &cfg)) {
-        pkey.passkey = cfg.ble_passkey;
-      }
-      ble_sm_inject_io(event->passkey.conn_handle, &pkey);
-      ESP_LOGI(TAG, "Passkey used for pairing");
-    }
-    return 0;
-  }
   case BLE_GAP_EVENT_REPEAT_PAIRING: {
     struct ble_gap_conn_desc desc;
     if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {

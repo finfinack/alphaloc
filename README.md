@@ -120,6 +120,8 @@ remains open.
 | **WiFi SSID/Pass** | Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
 | **AP SSID/Pass** | Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. Minimum 5 seconds. | `300` |
+| **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
+| **Config Window** | How long (seconds) settings can be changed after power-on, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
 
 In the web interface, clearing a camera prefix removes that filter. Empty WiFi
 and AP SSIDs keep their existing names. Saved passwords are never shown: an empty
