@@ -272,7 +272,7 @@ Data is a 95 byte buffer
 ### Connection/Discovery Flow (simplified)
 
 ```
-ADV (Sony) --> connect
+ADV (Sony) --> connect --> encrypt --> request larger MTU
   |
   +--> discover DD00 (Location Service)
   |      +--> find DD11, DD21, DD30, DD31

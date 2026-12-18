@@ -63,6 +63,7 @@ typedef struct {
 
 typedef enum {
   DISC_NONE = 0,
+  DISC_MTU,
   DISC_LOC_SVC,
   DISC_ALL_SVC,
   DISC_LOC_CHR,
@@ -171,6 +172,8 @@ static bool s_payload_logged;
 static bool s_bonded_camera;
 static bool s_rebond_attempted;
 static bool s_retried_disc_after_enc;
+// A camera never answered the MTU request, so stop asking until restart.
+static bool s_mtu_unanswered;
 
 // The status/mailbox and focus callback pair are protected by this lock.
 // Camera/GATT state belongs to the NimBLE host task after initialization.
@@ -598,6 +601,48 @@ static void start_location_service_discovery(uint16_t conn_handle) {
       ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb,
                                 (void *)(uintptr_t)s_discovery_generation);
   discovery_started(rc);
+}
+
+static int mtu_exchanged_cb(uint16_t conn_handle,
+                            const struct ble_gatt_error *error, uint16_t mtu,
+                            void *arg) {
+  if (!discovery_callback_current(conn_handle, arg)) {
+    return 0;
+  }
+  if (error->status == BLE_HS_ETIMEOUT) {
+    ESP_LOGW(TAG, "MTU exchange timed out; reconnecting without it");
+    s_mtu_unanswered = true;
+    reconnect_camera_discovery();
+    return 0;
+  }
+  if (error->status == 0) {
+    ESP_LOGI(TAG, "MTU %u", mtu);
+  } else {
+    ESP_LOGW(TAG, "MTU exchange failed: %d", error->status);
+  }
+  finish_discovery();
+  start_location_service_discovery(conn_handle);
+  return 0;
+}
+
+// Asks for a larger MTU, so that a location fits in one write, then starts
+// discovery. Without it, locations are sent as long writes.
+static void start_camera_discovery(uint16_t conn_handle) {
+  if (s_mtu_unanswered) {
+    start_location_service_discovery(conn_handle);
+    return;
+  }
+  if (!begin_discovery(conn_handle, DISC_MTU)) {
+    return;
+  }
+  int rc = ble_gattc_exchange_mtu(conn_handle, mtu_exchanged_cb,
+                                  (void *)(uintptr_t)s_discovery_generation);
+  if (rc != 0) {
+    // BLE_HS_EALREADY: the camera has already asked.
+    VLOGI("MTU exchange not started: %d", rc);
+    finish_discovery();
+    start_location_service_discovery(conn_handle);
+  }
 }
 
 static void start_remote_service_discovery(uint16_t conn_handle) {
@@ -1951,7 +1996,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         s_disc_state = DISC_NONE;
         s_remote_disc_started = false;
         s_last_disc_attempt_us = esp_timer_get_time();
-        start_location_service_discovery(s_handles.conn_handle);
+        start_camera_discovery(s_handles.conn_handle);
       }
     } else {
       s_bonded_camera = false;
