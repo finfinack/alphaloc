@@ -179,14 +179,19 @@ static void status_led_task(void *arg) {
     neopixel_set_rgb(0, 0, 0);
     vTaskDelay(off_ms);
 
-    // GPS status: green if currently locked, red if not. Fake GPS shows violet.
+    // GPS status: green if currently locked, yellow if the fix is weak, red if
+    // not locked. Fake GPS shows violet.
     gps_status_t gps_status;
     bool gps_ok = gps_get_status(&gps_status) && gps_status.has_lock;
     if (gps_ok) {
 #if ALPHALOC_FAKE_GPS
       neopixel_set_rgb(128, 0, 255);
 #else
-      neopixel_set_rgb(0, 255, 0);
+      if (gps_status.weak_fix) {
+        neopixel_set_rgb(255, 180, 0);
+      } else {
+        neopixel_set_rgb(0, 255, 0);
+      }
 #endif
     } else {
       neopixel_set_rgb(255, 0, 0);

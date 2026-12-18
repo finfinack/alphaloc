@@ -28,6 +28,7 @@ typedef enum {
 
 typedef struct {
   bool has_lock;
+  bool weak_fix; // With has_lock: the position may be far off.
   uint8_t satellites;
   gps_constellation_t constellations;
 } gps_status_t;

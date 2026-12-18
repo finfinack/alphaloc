@@ -15,6 +15,12 @@
 
 #define GPS_UART_BUF_SIZE 2048
 #define GPS_LINE_MAX 128
+// A fix is weak above this HDOP or with fewer than 4 satellites (2D only).
+#define WEAK_FIX_HDOP 5.0
+#define GOOD_FIX_MIN_SATELLITES 4
+// A weak fix replaces a good position only after this time. Keep it short: when
+// moving, an old position is soon worse than a weak fix.
+#define GOOD_FIX_HOLD_US 10000000LL
 
 static const char *TAG = "gps";
 
@@ -56,6 +62,7 @@ static SemaphoreHandle_t s_fix_mutex;
 static gps_config_t s_cfg;
 static gps_status_t s_status;
 static int64_t s_last_no_fix_log_us;
+static int64_t s_last_good_fix_us;
 
 static int hex_value(char c) {
   if (c >= '0' && c <= '9') {
@@ -206,8 +213,14 @@ static void update_status_gga(const char *line) {
       !parse_int_range(fields[7], 0, 64, &sats)) {
     return;
   }
+  char *end = NULL;
+  double hdop = strtod(fields[8], &end);
+  bool hdop_known = end != fields[8] && *end == '\0';
   if (xSemaphoreTake(s_fix_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    s_status.has_lock = (fix_quality > 0);
+    // Quality 6 is estimated, see parse_rmc().
+    s_status.has_lock = (fix_quality > 0 && fix_quality != 6);
+    s_status.weak_fix = sats < GOOD_FIX_MIN_SATELLITES ||
+                        (hdop_known && !(hdop <= WEAK_FIX_HDOP));
     s_status.satellites = (uint8_t)sats;
     if (strncmp(line, "$GPGGA", 6) == 0) {
       s_status.constellations = GPS_CONSTELLATION_GPS;
@@ -277,6 +290,11 @@ static bool parse_rmc(const char *line, gps_fix_t *out) {
   if (fields[2][0] != 'A') {
     return false;
   }
+  // Mode (NMEA 2.3 and later): E is extrapolated without satellites, N is no
+  // fix. The last real position is kept instead.
+  if (field_count > 12 && (fields[12][0] == 'E' || fields[12][0] == 'N')) {
+    return false;
+  }
 
   out->time_valid = false;
   out->year = 0;
@@ -325,9 +343,17 @@ static void update_fix(const gps_fix_t *fix, bool has_fix) {
     if (has_fix) {
       const bool date_present =
           (fix->year != 0 && fix->month != 0 && fix->day != 0);
-      s_latest_fix.lat_deg = fix->lat_deg;
-      s_latest_fix.lon_deg = fix->lon_deg;
-      s_latest_fix.altitude_m = fix->altitude_m;
+      const bool keep_position =
+          s_status.weak_fix && s_last_good_fix_us != 0 &&
+          fix->last_fix_time_us - s_last_good_fix_us < GOOD_FIX_HOLD_US;
+      if (!keep_position) {
+        s_latest_fix.lat_deg = fix->lat_deg;
+        s_latest_fix.lon_deg = fix->lon_deg;
+        s_latest_fix.altitude_m = fix->altitude_m;
+      }
+      if (!s_status.weak_fix) {
+        s_last_good_fix_us = fix->last_fix_time_us;
+      }
       s_latest_fix.valid = true;
       s_latest_fix.last_fix_time_us = fix->last_fix_time_us;
       if (fix->time_valid) {
@@ -501,6 +527,7 @@ void gps_init(const gps_config_t *cfg) {
   memset(&s_latest_fix, 0, sizeof(s_latest_fix));
   memset(&s_status, 0, sizeof(s_status));
   s_last_no_fix_log_us = 0;
+  s_last_good_fix_us = 0;
 
 #if ALPHALOC_FAKE_GPS
   if (xSemaphoreTake(s_fix_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {

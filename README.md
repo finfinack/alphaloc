@@ -76,7 +76,8 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
     *   🔵 **Blue**: Connected to camera but not bonded yet.
     *   🔴 **Red**: Not connected.
 2.  **Second Flash: GPS Fix**
-    *   🟢 **Green**: Valid 3D GPS Fix acquired.
+    *   🟢 **Green**: Good GPS fix.
+    *   🟡 **Yellow**: Weak GPS fix (HDOP above 5 or fewer than 4 satellites). It is still sent, but can be off by tens of meters or more.
     *   🟣 **Violet**: *Fake* GPS fix (injected when `ALPHALOC_FAKE_GPS=1`).
     *   🔴 **Red**: No fix (searching for satellites).
 3.  **Third Flash: Battery Level (Optional)**

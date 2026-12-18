@@ -471,8 +471,12 @@ static esp_err_t handle_root(httpd_req_t *req) {
   const char *cam_bond_str = !cam_bonded      ? "not bonded"
                              : !cam_accepting ? "bonded, location not accepted"
                                               : "bonded";
-  const char *gps_dot_class = gps_status.has_lock ? "dot-green" : "dot-red";
-  const char *gps_lock_str = gps_status.has_lock ? "lock" : "no lock";
+  const char *gps_dot_class = !gps_status.has_lock  ? "dot-red"
+                              : gps_status.weak_fix ? "dot-yellow"
+                                                    : "dot-green";
+  const char *gps_lock_str = !gps_status.has_lock  ? "no lock"
+                             : gps_status.weak_fix ? "weak fix"
+                                                   : "lock";
 #if ALPHALOC_BATTERY_MONITOR
   battery_status_t bat = {0};
   bool bat_ok = battery_get_status(&bat) && bat.valid;
