@@ -37,21 +37,21 @@ static app_config_t *s_cfg;
 static esp_netif_t *s_netif = NULL;
 static esp_netif_t *s_netif_sta = NULL;
 static esp_netif_t *s_netif_ap = NULL;
-static const char *constellation_to_str(gps_constellation_t mask) {
-  if (mask == (GPS_CONSTELLATION_GPS | GPS_CONSTELLATION_GLONASS)) {
-    return "gps+glonass";
+
+static void constellation_to_str(gps_constellation_t mask, char *out,
+                                 size_t out_len) {
+  snprintf(out, out_len, "%s%s%s%s",
+           (mask & GPS_CONSTELLATION_GPS) ? "+gps" : "",
+           (mask & GPS_CONSTELLATION_GLONASS) ? "+glonass" : "",
+           (mask & GPS_CONSTELLATION_GALILEO) ? "+galileo" : "",
+           (mask & GPS_CONSTELLATION_BEIDOU) ? "+beidou" : "");
+  if (out[0] == '\0') {
+    snprintf(out, out_len, "none");
+  } else {
+    memmove(out, out + 1, strlen(out)); // Drop the first '+'.
   }
-  if (mask == GPS_CONSTELLATION_GPS) {
-    return "gps";
-  }
-  if (mask == GPS_CONSTELLATION_GLONASS) {
-    return "glonass";
-  }
-  if (mask == GPS_CONSTELLATION_GALILEO) {
-    return "galileo";
-  }
-  return "none";
 }
+
 static bool s_started;
 static bool s_wifi_handlers_registered = false;
 static int64_t s_sta_start_us = 0;
@@ -463,9 +463,10 @@ static esp_err_t handle_root(httpd_req_t *req) {
                                "No memory");
   }
   gps_status_t gps_status = {0};
-  const char *gps_const_str = "n/a";
+  char gps_const_str[32] = "n/a";
   if (gps_get_status(&gps_status)) {
-    gps_const_str = constellation_to_str(gps_status.constellations);
+    constellation_to_str(gps_status.constellations, gps_const_str,
+                         sizeof(gps_const_str));
   }
   bool cam_connected = ble_client_is_connected();
   bool cam_bonded = ble_client_is_bonded();

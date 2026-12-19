@@ -204,7 +204,7 @@ You can use a generic BLE app (like nRF Connect) to write to the configuration s
 | Max GPS Age         | `...0B007EA1`         | R/W | String (Int)    | Max age of GPS lock in seconds |
 | GPS Lock            | `...0C007EA1`         | R   | String (0/1)    | 1 when GPS lock is valid |
 | GPS Satellites      | `...0D007EA1`         | R   | String (Int)    | Satellites in view (from GGA) |
-| GPS Constellations  | `...0E007EA1`         | R   | String (Int)    | Bitmask: 1=GPS, 2=GLONASS, 4=Galileo |
+| GPS Constellations  | `...0E007EA1`         | R   | String (Int)    | Systems used for the position. Bitmask: 1=GPS, 2=GLONASS, 4=Galileo, 8=BeiDou |
 | Camera Connected    | `...0F007EA1`         | R   | String (0/1)    | BLE camera link active |
 | Camera Bonded       | `...10007EA1`         | R   | String (0/1)    | Link bonded (after pairing) |
 

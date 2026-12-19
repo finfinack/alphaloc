@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nmea_gsa.h"
 
 #define GPS_UART_BUF_SIZE 2048
 #define GPS_LINE_MAX 128
@@ -69,6 +70,10 @@ static gps_config_t s_cfg;
 static gps_status_t s_status;
 static int64_t s_last_no_fix_log_us;
 static int64_t s_last_good_fix_us;
+// Used only by gps_task. Systems from the GSA sentences since the last GGA.
+static gps_constellation_t s_gsa_constellations;
+static bool s_gsa_pending;
+static bool s_gsa_supported;
 
 static int hex_value(char c) {
   if (c >= '0' && c <= '9') {
@@ -226,6 +231,12 @@ static bool is_sentence(const char *line, const char *type) {
          line[6] == ',';
 }
 
+static void collect_gsa(const char *line) {
+  s_gsa_constellations |= nmea_gsa_constellations(line);
+  s_gsa_pending = true;
+  s_gsa_supported = true;
+}
+
 static void update_status_gga(const char *line) {
   // GGA fields: 6=fix quality, 7=satellites, 8=HDOP
   char buf[GPS_LINE_MAX];
@@ -253,13 +264,21 @@ static void update_status_gga(const char *line) {
     s_status.weak_fix = sats < GOOD_FIX_MIN_SATELLITES ||
                         (hdop_known && !(hdop <= WEAK_FIX_HDOP));
     s_status.satellites = (uint8_t)sats;
-    if (strncmp(line, "$GP", 3) == 0) {
+    if (s_gsa_supported) {
+      // GGA comes once per position, so all GSA sentences of the last one are in.
+      if (s_gsa_pending) {
+        s_status.constellations = s_gsa_constellations;
+        s_gsa_constellations = GPS_CONSTELLATION_NONE;
+        s_gsa_pending = false;
+      }
+    } else if (strncmp(line, "$GP", 3) == 0) {
       s_status.constellations = GPS_CONSTELLATION_GPS;
     } else if (strncmp(line, "$GL", 3) == 0) {
       s_status.constellations = GPS_CONSTELLATION_GLONASS;
     } else if (strncmp(line, "$GA", 3) == 0) {
       s_status.constellations = GPS_CONSTELLATION_GALILEO;
     } else if (strncmp(line, "$GN", 3) == 0) {
+      // Several systems. Without GSA, assume the most common pair.
       s_status.constellations =
           (GPS_CONSTELLATION_GPS | GPS_CONSTELLATION_GLONASS);
     }
@@ -508,6 +527,8 @@ static void gps_task(void *arg) {
           NMEALOGI("NMEA: %s", line_buf);
           if (is_sentence(line_buf, "GGA")) {
             update_status_gga(line_buf);
+          } else if (is_sentence(line_buf, "GSA")) {
+            collect_gsa(line_buf);
           }
           gps_fix_t fix = {0};
           if (is_sentence(line_buf, "RMC")) {
