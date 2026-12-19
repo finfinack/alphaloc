@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "gps.h"
 #include "timezone.h"
+#include "web_logo.h"
 
 #ifndef ALPHALOC_BATTERY_MONITOR
 #define ALPHALOC_BATTERY_MONITOR 0
@@ -522,8 +523,10 @@ static esp_err_t handle_root(httpd_req_t *req) {
       page, page_len,
       "<!doctype html><html><head><meta charset=\"utf-8\">"
       "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-      "<title>AlphaLoc Config</title>"
+      "<title>AlphaLoc Config</title>" WEB_ICON
       "<style>body{font-family:Arial,sans-serif;margin:24px;max-width:560px;}"
+      "h2{margin:0 0 16px;font-size:20px;font-weight:400;color:#5a6068;}"
+      "h2 svg{margin:0 12px -9px 0;}"  // Lines up the logo and the text.
       ".statusbar{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;"
       "margin:10px 0 16px;padding:8px 10px;border:1px solid #ddd;border-radius:8px;"
       "background:#f6f8fb;font-size:14px;}"
@@ -536,7 +539,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "4px;}input,select{width:100%%;padding:8px;margin-bottom:8px;}"
       "input[type=checkbox]{width:auto;margin:0 6px 0 0;}button{"
       "padding:10px 14px;}</style>"
-      "</head><body><h2>AlphaLoc Config</h2>"
+      "</head><body><h2>" WEB_LOGO "Config</h2>"
       "<div class=\"statusbar\">"
       "<span class=\"statuslabel\">Status</span>"
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
