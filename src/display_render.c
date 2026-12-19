@@ -189,6 +189,30 @@ void display_render_status(const display_status_t *status, int dx, int dy,
   draw_text(frame, dx, 24 + dy, 1, line);
 }
 
+#elif ALPHALOC_DISPLAY_SSD1306
+
+#define ROW_HEIGHT 11
+#define RIGHT_COLUMN 66
+
+void display_render_status(const display_status_t *status, int dx, int dy,
+                           uint8_t frame[DISPLAY_FRAME_SIZE]) {
+  char line[LINE_SIZE];
+  memset(frame, 0, DISPLAY_FRAME_SIZE);
+
+  format_camera(status, line);
+  draw_text(frame, dx, dy, 1, line);
+  format_gps(status, line);
+  draw_text(frame, RIGHT_COLUMN + dx, dy, 1, line);
+  format_satellites(status, line);
+  draw_text(frame, dx, ROW_HEIGHT + dy, 1, line);
+  format_age(status, line);
+  draw_text(frame, RIGHT_COLUMN + dx, ROW_HEIGHT + dy, 1, line);
+  format_battery(status, line);
+  draw_text(frame, dx, 2 * ROW_HEIGHT + dy, 1, line);
+  format_wifi(status, line);
+  draw_text(frame, RIGHT_COLUMN + dx, 2 * ROW_HEIGHT + dy, 1, line);
+}
+
 #else
 
 #define ROW_HEIGHT 20

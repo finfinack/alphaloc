@@ -8,18 +8,29 @@
 #ifndef ALPHALOC_DISPLAY_SSD1315
 #define ALPHALOC_DISPLAY_SSD1315 0 // 64x32, one colour, I2C
 #endif
+#ifndef ALPHALOC_DISPLAY_SSD1306
+#define ALPHALOC_DISPLAY_SSD1306 0 // 128x32, one colour, I2C
+#endif
 #ifndef ALPHALOC_DISPLAY_SSD1351
 #define ALPHALOC_DISPLAY_SSD1351 0 // 128x128, RGB, SPI
 #endif
-#if ALPHALOC_DISPLAY_SSD1315 && ALPHALOC_DISPLAY_SSD1351
+#if ALPHALOC_DISPLAY_SSD1315 + ALPHALOC_DISPLAY_SSD1306 +                      \
+        ALPHALOC_DISPLAY_SSD1351 >                                             \
+    1
 #error "Enable only one display"
 #endif
-#define ALPHALOC_DISPLAY (ALPHALOC_DISPLAY_SSD1315 || ALPHALOC_DISPLAY_SSD1351)
+#define ALPHALOC_DISPLAY_I2C                                                   \
+  (ALPHALOC_DISPLAY_SSD1315 || ALPHALOC_DISPLAY_SSD1306)
+#define ALPHALOC_DISPLAY (ALPHALOC_DISPLAY_I2C || ALPHALOC_DISPLAY_SSD1351)
 
 #if ALPHALOC_DISPLAY_SSD1351
 #define DISPLAY_WIDTH 128
 #define DISPLAY_HEIGHT 128
 #define DISPLAY_BITS_PER_PIXEL 4
+#elif ALPHALOC_DISPLAY_SSD1306
+#define DISPLAY_WIDTH 128
+#define DISPLAY_HEIGHT 32
+#define DISPLAY_BITS_PER_PIXEL 1
 #else
 #define DISPLAY_WIDTH 64
 #define DISPLAY_HEIGHT 32
@@ -62,16 +73,16 @@ void display_show_boot(bool dot_on);
 // change and dim otherwise. The picture moves slightly to limit burn-in.
 void display_show_status(const display_status_t *status);
 
-// Draws the status lines, moved by dx and dy pixels, into a frame. The 64x32
-// frame has 1 bit per pixel in SSD1306 page order. The 128x128 frame has 4 bits
-// per pixel, left pixel in the high nibble, for display_status_palette.
+// Draws the status lines, moved by dx and dy pixels, into a frame. The
+// one-colour frames have 1 bit per pixel in SSD1306 page order. The RGB frame has
+// 4 bits per pixel, left pixel in the high nibble, for display_status_palette.
 void display_render_status(const display_status_t *status, int dx, int dy,
                            uint8_t frame[DISPLAY_FRAME_SIZE]);
 extern const uint16_t display_status_palette[16]; // RGB565
 
 // Implemented once per panel, in display_ssd*.c.
 bool display_panel_init(void); // Leaves the panel off.
-// The palette is RGB565 and ignored by the one-colour panel.
+// The palette is RGB565 and ignored by the one-colour panels.
 bool display_panel_draw(const uint8_t frame[DISPLAY_FRAME_SIZE],
                         const uint16_t palette[16]);
 bool display_panel_on(void);

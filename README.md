@@ -8,7 +8,7 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 - **BLE Connection**: Emulates a smartphone location provider for Sony cameras.
 - **Dual Configuration**: Configurable via a Web Interface (WiFi) or BLE characteristics.
 - **Status Indicators**: NeoPixel (RGB LED) feedback for Camera connection, GPS fix, Battery, and WiFi status.
-- **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED.
+- **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED, or an Adafruit OLED FeatherWing.
 - **Low Power**: Supports disabling external peripherals (like Stemma QT) to save power.
 
 ## Hardware Support
@@ -28,9 +28,13 @@ You can easily adapt it to other ESP32 boards by modifying `platformio.ini`.
 |---------|-------------|---------------------------|
 | [Waveshare 0.49" OLED](https://www.waveshare.com/wiki/0.49inch_OLED_Module), 64x32, SSD1315, I2C | `esp32s3-compact` | SDA: 3, SCL: 4 |
 | [Waveshare 1.5" RGB OLED](https://www.waveshare.com/wiki/1.5inch_RGB_OLED_Module), 128x128, SSD1351, SPI | `esp32s3-rgb` | DIN: 35, CLK: 36, CS: 10, DC: 11, RST: 12 |
+| [Adafruit FeatherWing OLED](https://learn.adafruit.com/adafruit-oled-featherwing), 128x32, SSD1306, I2C | `esp32s3-oledwing` | SDA: 3, SCL: 4 |
 
-Connect VCC to 3.3 V and GND to ground. The display drivers have not been tested
-on hardware yet.
+Do not press button B on a stacked OLED FeatherWing: it connects the status LED
+pin (6) to ground.
+
+Connect VCC to 3.3 V and GND to ground. Only the OLED FeatherWing has been
+tested on hardware so far.
 
 ### Parts List
 
@@ -362,7 +366,7 @@ The `platformio.ini` file defines several build environments for different purpo
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
     *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock.
 *   **`env:esp32s3-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
-*   **`env:esp32s3-compact`** and **`env:esp32s3-rgb`**: `esp32s3` with the 0.49" or the 1.5" RGB display. For another environment, add `${common.display_compact_build_flags}` or `${common.display_rgb_build_flags}` to its `build_flags`.
+*   **`env:esp32s3-compact`**, **`env:esp32s3-oledwing`** and **`env:esp32s3-rgb`**: `esp32s3` with the 0.49" display, the OLED FeatherWing or the 1.5" RGB display. For another environment, add the matching `${common.display_..._build_flags}` to its `build_flags`.
 
 ### Build Flags
 
@@ -380,11 +384,12 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_BATTERY_SCL_PIN` | I2C SCL pin for battery monitor. | (Board dependent) |
 | `ALPHALOC_BATTERY_I2C_POWER_PIN` | Optional power-enable pin for I2C battery monitor. | (Unset) |
 | `ALPHALOC_DISPLAY_SSD1315` | Enable the 64x32 display. Uses the I2C pins of the battery monitor, and keeps `ALPHALOC_BATTERY_I2C_POWER_PIN` on. | `0` |
-| `ALPHALOC_DISPLAY_I2C_ADDR` | I2C address of the 64x32 display. | `0x3C` |
-| `ALPHALOC_DISPLAY_COLUMN_OFFSET` | First column of the 64x32 display. Try `0` if the picture is cut off or shifted. | `32` |
+| `ALPHALOC_DISPLAY_SSD1306` | Enable the 128x32 display. Uses the I2C bus in the same way. | `0` |
+| `ALPHALOC_DISPLAY_I2C_ADDR` | I2C address of the 64x32 or 128x32 display. | `0x3C` |
+| `ALPHALOC_DISPLAY_COLUMN_OFFSET` | First column of the 64x32 or 128x32 display. On the 64x32 display, try `0` if the picture is cut off or shifted. | `32` (64x32), `0` (128x32) |
 | `ALPHALOC_DISPLAY_SSD1351` | Enable the 128x128 RGB display. | `0` |
 | `ALPHALOC_DISPLAY_MOSI_PIN`, `_SCK_PIN`, `_CS_PIN`, `_DC_PIN`, `_RST_PIN` | Pins of the RGB display. | (Board dependent) |
-| `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the 64x32 display. | `0` (`1` in `esp32s3-rgb`) |
+| `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the one-colour displays. | `0` (`1` in `esp32s3-rgb`) |
 | `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |

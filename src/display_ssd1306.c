@@ -1,9 +1,11 @@
-// Waveshare 0.49inch OLED Module: 64x32, one colour, I2C. The SSD1315 takes the
-// same commands as the SSD1306.
+// One-colour I2C displays with an SSD1306, or an SSD1315, which takes the same
+// commands:
+// - Waveshare 0.49inch OLED Module, 64x32 (SSD1315)
+// - Adafruit FeatherWing OLED, 128x32 (SSD1306)
 
 #include "display.h"
 
-#if ALPHALOC_DISPLAY_SSD1315
+#if ALPHALOC_DISPLAY_I2C
 
 #include "esp_lcd_io_i2c.h"
 #include "esp_lcd_panel_io.h"
@@ -13,25 +15,37 @@
 #ifndef ALPHALOC_DISPLAY_I2C_ADDR
 #define ALPHALOC_DISPLAY_I2C_ADDR 0x3C
 #endif
+#if ALPHALOC_DISPLAY_SSD1315
 // The 64 columns of the panel are in the middle of the controller's 128.
+#define DEFAULT_COLUMN_OFFSET 32
+#define ROW_WIRING 0x12
+#define PRECHARGE 0x22
+#define DESELECT_LEVEL 0x00
+#define CONTRAST_BRIGHT 0xCF
+#else
+#define DEFAULT_COLUMN_OFFSET 0
+#define ROW_WIRING 0x02
+#define PRECHARGE 0xF1
+#define DESELECT_LEVEL 0x40
+#define CONTRAST_BRIGHT 0x8F
+#endif
+#define CONTRAST_DIM 0x10
+
 #ifndef ALPHALOC_DISPLAY_COLUMN_OFFSET
-#define ALPHALOC_DISPLAY_COLUMN_OFFSET 32
+#define ALPHALOC_DISPLAY_COLUMN_OFFSET DEFAULT_COLUMN_OFFSET
 #endif
 // 0, or 2 for upside down.
 #ifndef ALPHALOC_DISPLAY_ROTATION
 #define ALPHALOC_DISPLAY_ROTATION 0
 #endif
 #if ALPHALOC_DISPLAY_ROTATION != 0 && ALPHALOC_DISPLAY_ROTATION != 2
-#error "The 64x32 display supports ALPHALOC_DISPLAY_ROTATION 0 and 2"
+#error "The one-colour displays support ALPHALOC_DISPLAY_ROTATION 0 and 2"
 #endif
 
 #define I2C_CLOCK_HZ 400000
 #define I2C_TIMEOUT_MS 100
 
-#define CONTRAST_BRIGHT 0xCF
-#define CONTRAST_DIM 0x10
-
-static const char *TAG = "ssd1315";
+static const char *TAG = "ssd1306";
 static esp_lcd_panel_io_handle_t s_io;
 
 bool display_panel_init(void) {
@@ -57,7 +71,7 @@ bool display_panel_init(void) {
   static const uint8_t init[] = {
       0xAE,       // Display off
       0xD5, 0x80, // Clock
-      0xA8, 0x1F, // 32 rows
+      0xA8, DISPLAY_HEIGHT - 1, // Rows
       0xD3, 0x00, // No row offset
       0x40,       // Start at row 0
       0x8D, 0x14, // Charge pump on
@@ -67,10 +81,10 @@ bool display_panel_init(void) {
 #else
       0xA0, 0xC0,
 #endif
-      0xDA, 0x12, // Row wiring
+      0xDA, ROW_WIRING,
       0x81, CONTRAST_BRIGHT,
-      0xD9, 0x22, // Pre-charge
-      0xDB, 0x00, // Deselect level
+      0xD9, PRECHARGE,
+      0xDB, DESELECT_LEVEL,
       0x2E,       // No scrolling
       0xA4, 0xA6, // Show memory, not inverted
   };

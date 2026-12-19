@@ -1,13 +1,12 @@
 #include "i2c_bus.h"
 
+#include "display.h"
+
 #ifndef ALPHALOC_BATTERY_MONITOR
 #define ALPHALOC_BATTERY_MONITOR 0
 #endif
-#ifndef ALPHALOC_DISPLAY_SSD1315
-#define ALPHALOC_DISPLAY_SSD1315 0
-#endif
 
-#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_SSD1315
+#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_I2C
 
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -28,7 +27,7 @@ static i2c_master_bus_handle_t s_bus;
 esp_err_t i2c_bus_set_power(bool on) {
 #ifdef ALPHALOC_BATTERY_I2C_POWER_PIN
   return gpio_set_level(ALPHALOC_BATTERY_I2C_POWER_PIN,
-                        on || ALPHALOC_DISPLAY_SSD1315);
+                        on || ALPHALOC_DISPLAY_I2C);
 #else
   (void)on;
   return ESP_OK;

@@ -1,6 +1,8 @@
 // Runs on the development machine, from the project root, once per display:
 //   cc -Wall -Iinclude -DALPHALOC_DISPLAY_SSD1315=1 src/display_render.c \
 //     test/host/test_display.c -o /tmp/display_test && /tmp/display_test
+//   cc -Wall -Iinclude -DALPHALOC_DISPLAY_SSD1306=1 src/display_render.c \
+//     test/host/test_display.c -o /tmp/display_test && /tmp/display_test
 //   cc -Wall -Iinclude -DALPHALOC_DISPLAY_SSD1351=1 src/display_render.c \
 //     test/host/test_display.c -o /tmp/display_test && /tmp/display_test
 //

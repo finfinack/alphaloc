@@ -6,7 +6,7 @@
 #include "driver/i2c_master.h"
 #include "esp_err.h"
 
-// The I2C bus shared by the battery gauge and the SSD1315 display. Uses the
+// The I2C bus shared by the battery gauge and the I2C displays. Uses the
 // ALPHALOC_BATTERY_* pins.
 
 // Call once, before the tasks that use the bus start.

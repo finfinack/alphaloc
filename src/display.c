@@ -62,7 +62,14 @@ void display_show_boot(bool dot_on) {
   }
   draw(boot_128x128, palette);
 #else
-  draw(dot_on ? boot_64x32_dot_on : boot_64x32_dot_off, NULL);
+  // The logo is 64 pixels wide; wider displays show it in the middle.
+  const uint8_t *logo = dot_on ? boot_64x32_dot_on : boot_64x32_dot_off;
+  memset(s_frame, 0, sizeof(s_frame));
+  for (int page = 0; page < DISPLAY_HEIGHT / 8; ++page) {
+    memcpy(&s_frame[page * DISPLAY_WIDTH + (DISPLAY_WIDTH - 64) / 2],
+           &logo[page * 64], 64);
+  }
+  draw(s_frame, NULL);
 #endif
 }
 

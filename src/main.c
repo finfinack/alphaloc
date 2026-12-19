@@ -29,7 +29,7 @@
 #include "battery.h"
 #endif
 
-#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_SSD1315
+#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_I2C
 #include "i2c_bus.h"
 #endif
 
@@ -395,7 +395,7 @@ void app_main(void) {
   ble_client_set_focus_callback(focus_update_cb, &s_cfg);
 
   BaseType_t ret;
-#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_SSD1315
+#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_I2C
   esp_err_t bus_err = i2c_bus_init();
   if (bus_err != ESP_OK) {
     ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(bus_err));
