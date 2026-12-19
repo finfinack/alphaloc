@@ -6,6 +6,7 @@
 #include "ble_config_server.h"
 #endif
 #include "config.h"
+#include "display.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_err.h"
@@ -26,6 +27,10 @@
 
 #if ALPHALOC_BATTERY_MONITOR
 #include "battery.h"
+#endif
+
+#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_SSD1315
+#include "i2c_bus.h"
 #endif
 
 #ifdef ALPHALOC_NEOPIXEL_PIN
@@ -235,6 +240,81 @@ static void status_led_task(void *arg) {
 }
 #endif
 
+#if ALPHALOC_DISPLAY
+static void fill_display_status(const app_config_t *cfg,
+                                display_status_t *status) {
+  memset(status, 0, sizeof(*status));
+
+  if (!ble_client_is_connected()) {
+    status->camera = DISPLAY_CAMERA_OFF;
+  } else if (!ble_client_is_bonded()) {
+    status->camera = DISPLAY_CAMERA_PAIR;
+  } else if (!ble_client_is_accepting_location()) {
+    status->camera = DISPLAY_CAMERA_WAIT;
+  } else {
+    status->camera = DISPLAY_CAMERA_OK;
+  }
+
+  gps_status_t gps_status;
+  if (gps_get_status(&gps_status)) {
+    status->satellites = gps_status.satellites;
+    if (gps_status.has_lock) {
+#if ALPHALOC_FAKE_GPS
+      status->gps = DISPLAY_GPS_FAKE;
+#else
+      status->gps = gps_status.weak_fix ? DISPLAY_GPS_WEAK : DISPLAY_GPS_OK;
+#endif
+    }
+  }
+
+  gps_fix_t fix;
+  if (get_location_for_send(&fix)) {
+    app_config_t cfg_snapshot;
+    if (!config_get_snapshot(cfg, &cfg_snapshot)) {
+      cfg_snapshot = *cfg;
+      config_validate(&cfg_snapshot);
+    }
+    int64_t age_us = esp_timer_get_time() - fix.last_fix_time_us;
+    status->position_known = true;
+    status->position_expired =
+        age_us > (int64_t)cfg_snapshot.max_gps_age_s * 1000000LL;
+    status->position_age_s = (uint32_t)(age_us / 1000000LL);
+  }
+
+#if ALPHALOC_BATTERY_MONITOR
+  battery_status_t bat = {0};
+  if (battery_get_status(&bat) && bat.valid) {
+    status->battery_known = true;
+    // A full gauge can report slightly more than 100%.
+    status->battery_percent =
+        bat.percent > 100.0f ? 100 : (uint8_t)bat.percent;
+  }
+#endif
+
+  status->wifi_on = atomic_load(&s_config_window_active);
+}
+
+static void display_task(void *arg) {
+  const app_config_t *cfg = (const app_config_t *)arg;
+  if (!display_init()) {
+    vTaskDelete(NULL);
+    return;
+  }
+  // The logo blinks for two seconds. Nothing waits for it.
+  for (int i = 1; i < 4; ++i) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    display_show_boot(i % 2 == 0);
+  }
+  vTaskDelay(pdMS_TO_TICKS(500));
+  while (true) {
+    display_status_t status;
+    fill_display_status(cfg, &status);
+    display_show_status(&status);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+#endif
+
 void app_main(void) {
   ESP_LOGI(TAG, "AlphaLoc starting");
 
@@ -315,6 +395,12 @@ void app_main(void) {
   ble_client_set_focus_callback(focus_update_cb, &s_cfg);
 
   BaseType_t ret;
+#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_SSD1315
+  esp_err_t bus_err = i2c_bus_init();
+  if (bus_err != ESP_OK) {
+    ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(bus_err));
+  }
+#endif
 #if ALPHALOC_BATTERY_MONITOR
   battery_init();
   ret = xTaskCreate(battery_task, "battery", 3072, NULL, 4, NULL);
@@ -339,6 +425,12 @@ void app_main(void) {
   ret = xTaskCreate(status_led_task, "status_led", 3072, &s_cfg, 1, NULL);
   if (ret != pdPASS) {
     ESP_LOGE(TAG, "Failed to create status_led_task");
+  }
+#endif
+#if ALPHALOC_DISPLAY
+  ret = xTaskCreate(display_task, "display", 4096, &s_cfg, 1, NULL);
+  if (ret != pdPASS) {
+    ESP_LOGE(TAG, "Failed to create display_task");
   }
 #endif
   ESP_LOGI(TAG, "AlphaLoc started");

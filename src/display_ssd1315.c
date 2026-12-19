@@ -1,0 +1,113 @@
+// Waveshare 0.49inch OLED Module: 64x32, one colour, I2C. The SSD1315 takes the
+// same commands as the SSD1306.
+
+#include "display.h"
+
+#if ALPHALOC_DISPLAY_SSD1315
+
+#include "esp_lcd_io_i2c.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_log.h"
+#include "i2c_bus.h"
+
+#ifndef ALPHALOC_DISPLAY_I2C_ADDR
+#define ALPHALOC_DISPLAY_I2C_ADDR 0x3C
+#endif
+// The 64 columns of the panel are in the middle of the controller's 128.
+#ifndef ALPHALOC_DISPLAY_COLUMN_OFFSET
+#define ALPHALOC_DISPLAY_COLUMN_OFFSET 32
+#endif
+// 0, or 2 for upside down.
+#ifndef ALPHALOC_DISPLAY_ROTATION
+#define ALPHALOC_DISPLAY_ROTATION 0
+#endif
+#if ALPHALOC_DISPLAY_ROTATION != 0 && ALPHALOC_DISPLAY_ROTATION != 2
+#error "The 64x32 display supports ALPHALOC_DISPLAY_ROTATION 0 and 2"
+#endif
+
+#define I2C_CLOCK_HZ 400000
+#define I2C_TIMEOUT_MS 100
+
+#define CONTRAST_BRIGHT 0xCF
+#define CONTRAST_DIM 0x10
+
+static const char *TAG = "ssd1315";
+static esp_lcd_panel_io_handle_t s_io;
+
+bool display_panel_init(void) {
+  i2c_master_bus_handle_t bus = i2c_bus_get();
+  if (bus == NULL) {
+    return false;
+  }
+  esp_lcd_panel_io_i2c_config_t io_cfg = {
+      .dev_addr = ALPHALOC_DISPLAY_I2C_ADDR,
+      .scl_speed_hz = I2C_CLOCK_HZ,
+      .control_phase_bytes = 1,
+      .dc_bit_offset = 6,
+      .lcd_cmd_bits = 8,
+      .lcd_param_bits = 8,
+      .transaction_timeout_ms = I2C_TIMEOUT_MS,
+  };
+  esp_err_t err = esp_lcd_new_panel_io_i2c(bus, &io_cfg, &s_io);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "I2C setup failed: %s", esp_err_to_name(err));
+    return false;
+  }
+
+  static const uint8_t init[] = {
+      0xAE,       // Display off
+      0xD5, 0x80, // Clock
+      0xA8, 0x1F, // 32 rows
+      0xD3, 0x00, // No row offset
+      0x40,       // Start at row 0
+      0x8D, 0x14, // Charge pump on
+      0x20, 0x00, // Write row by row
+#if ALPHALOC_DISPLAY_ROTATION == 0
+      0xA1, 0xC8, // Column and row direction
+#else
+      0xA0, 0xC0,
+#endif
+      0xDA, 0x12, // Row wiring
+      0x81, CONTRAST_BRIGHT,
+      0xD9, 0x22, // Pre-charge
+      0xDB, 0x00, // Deselect level
+      0x2E,       // No scrolling
+      0xA4, 0xA6, // Show memory, not inverted
+  };
+  // The controller accepts the whole sequence as one command transfer.
+  err = esp_lcd_panel_io_tx_param(s_io, init[0], init + 1, sizeof(init) - 1);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "No answer at address 0x%02x: %s", ALPHALOC_DISPLAY_I2C_ADDR,
+             esp_err_to_name(err));
+    esp_lcd_panel_io_del(s_io);
+    s_io = NULL;
+    return false;
+  }
+  return true;
+}
+
+bool display_panel_draw(const uint8_t frame[DISPLAY_FRAME_SIZE],
+                        const uint16_t palette[16]) {
+  (void)palette;
+  const uint8_t columns[] = {
+      ALPHALOC_DISPLAY_COLUMN_OFFSET,
+      ALPHALOC_DISPLAY_COLUMN_OFFSET + DISPLAY_WIDTH - 1};
+  const uint8_t pages[] = {0, DISPLAY_HEIGHT / 8 - 1};
+  return esp_lcd_panel_io_tx_param(s_io, 0x21, columns, sizeof(columns)) ==
+             ESP_OK &&
+         esp_lcd_panel_io_tx_param(s_io, 0x22, pages, sizeof(pages)) ==
+             ESP_OK &&
+         esp_lcd_panel_io_tx_color(s_io, -1, frame, DISPLAY_FRAME_SIZE) ==
+             ESP_OK;
+}
+
+bool display_panel_on(void) {
+  return esp_lcd_panel_io_tx_param(s_io, 0xAF, NULL, 0) == ESP_OK;
+}
+
+bool display_panel_set_dim(bool dim) {
+  const uint8_t contrast = dim ? CONTRAST_DIM : CONTRAST_BRIGHT;
+  return esp_lcd_panel_io_tx_param(s_io, 0x81, &contrast, 1) == ESP_OK;
+}
+
+#endif

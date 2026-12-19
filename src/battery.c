@@ -11,14 +11,13 @@
 
 #if ALPHALOC_BATTERY_MONITOR
 
-#include "driver/gpio.h"
-#include "driver/i2c.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "i2c_bus.h"
 
 static const char *TAG = "battery";
 
@@ -26,10 +25,8 @@ static battery_status_t s_status;
 static bool s_inited = false;
 static bool s_lc709203f_inited = false;
 static SemaphoreHandle_t s_status_mutex = NULL;
-static i2c_port_t s_port = I2C_NUM_0;
-#ifdef ALPHALOC_BATTERY_I2C_POWER_PIN
-static const int s_i2c_power_pin = ALPHALOC_BATTERY_I2C_POWER_PIN;
-#endif
+static i2c_master_dev_handle_t s_max17048;
+static i2c_master_dev_handle_t s_lc709203f;
 
 #define I2C_MASTER_FREQ_HZ 100000
 #define I2C_MASTER_TIMEOUT_MS 100
@@ -45,11 +42,10 @@ static const int s_i2c_power_pin = ALPHALOC_BATTERY_I2C_POWER_PIN;
 #error "ALPHALOC_LC709203F_APA must fit in one byte"
 #endif
 
-static bool i2c_read_reg16(uint8_t addr, uint8_t reg, uint16_t *out) {
+static bool max17048_read_reg16(uint8_t reg, uint16_t *out) {
   uint8_t data[2] = {0};
-  esp_err_t err = i2c_master_write_read_device(
-      s_port, addr, &reg, 1, data, sizeof(data),
-      pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS));
+  esp_err_t err = i2c_master_transmit_receive(
+      s_max17048, &reg, 1, data, sizeof(data), I2C_MASTER_TIMEOUT_MS);
   if (err != ESP_OK) {
     return false;
   }
@@ -60,10 +56,10 @@ static bool i2c_read_reg16(uint8_t addr, uint8_t reg, uint16_t *out) {
 static bool read_max17048(float *out_voltage, float *out_percent) {
   uint16_t vcell = 0;
   uint16_t soc = 0;
-  if (!i2c_read_reg16(MAX17048_ADDR, 0x02, &vcell)) {
+  if (!max17048_read_reg16(0x02, &vcell)) {
     return false;
   }
-  if (!i2c_read_reg16(MAX17048_ADDR, 0x04, &soc)) {
+  if (!max17048_read_reg16(0x04, &soc)) {
     return false;
   }
 
@@ -92,9 +88,8 @@ static uint8_t lc709203f_crc8(const uint8_t *data, size_t len) {
 static bool lc709203f_read_reg16(uint8_t reg, uint16_t *out) {
   uint8_t packet[6] = {LC709203F_ADDR << 1, reg,
                        (LC709203F_ADDR << 1) | 1, 0, 0, 0};
-  esp_err_t err = i2c_master_write_read_device(
-      s_port, LC709203F_ADDR, &reg, 1, packet + 3, 3,
-      pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS));
+  esp_err_t err = i2c_master_transmit_receive(
+      s_lc709203f, &reg, 1, packet + 3, 3, I2C_MASTER_TIMEOUT_MS);
   if (err != ESP_OK) {
     return false;
   }
@@ -110,9 +105,8 @@ static bool lc709203f_write_reg16(uint8_t reg, uint16_t value) {
   uint8_t packet[5] = {LC709203F_ADDR << 1, reg,
                        (uint8_t)value, (uint8_t)(value >> 8), 0};
   packet[4] = lc709203f_crc8(packet, 4);
-  return i2c_master_write_to_device(
-             s_port, LC709203F_ADDR, packet + 1, 4,
-             pdMS_TO_TICKS(I2C_MASTER_TIMEOUT_MS)) == ESP_OK;
+  return i2c_master_transmit(s_lc709203f, packet + 1, 4,
+                             I2C_MASTER_TIMEOUT_MS) == ESP_OK;
 }
 
 static bool init_lc709203f(void) {
@@ -180,6 +174,20 @@ static void update_status(battery_monitor_t monitor, float voltage,
   }
 }
 
+// Does nothing if an earlier attempt already added the device.
+static bool add_device(i2c_master_bus_handle_t bus, uint8_t addr,
+                       i2c_master_dev_handle_t *dev) {
+  if (*dev != NULL) {
+    return true;
+  }
+  i2c_device_config_t cfg = {
+      .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+      .device_address = addr,
+      .scl_speed_hz = I2C_MASTER_FREQ_HZ,
+  };
+  return i2c_master_bus_add_device(bus, &cfg, dev) == ESP_OK;
+}
+
 bool battery_init(void) {
   if (s_inited) {
     return true;
@@ -193,58 +201,10 @@ bool battery_init(void) {
     ESP_LOGW(TAG, "Battery status mutex allocation failed");
     return false;
   }
-  esp_err_t err;
-
-#ifndef ALPHALOC_BATTERY_I2C_PORT
-#define ALPHALOC_BATTERY_I2C_PORT 0
-#endif
-#ifndef ALPHALOC_BATTERY_SDA_PIN
-#error "ALPHALOC_BATTERY_SDA_PIN must be set via build_flags when battery monitor is enabled"
-#endif
-#ifndef ALPHALOC_BATTERY_SCL_PIN
-#error "ALPHALOC_BATTERY_SCL_PIN must be set via build_flags when battery monitor is enabled"
-#endif
-#ifdef ALPHALOC_BATTERY_I2C_POWER_PIN
-  gpio_config_t pwr_cfg = {
-      .pin_bit_mask = 1ULL << ALPHALOC_BATTERY_I2C_POWER_PIN,
-      .mode = GPIO_MODE_OUTPUT,
-      .pull_up_en = GPIO_PULLUP_DISABLE,
-      .pull_down_en = GPIO_PULLDOWN_DISABLE,
-      .intr_type = GPIO_INTR_DISABLE,
-  };
-  err = gpio_config(&pwr_cfg);
-  if (err == ESP_OK) {
-    err = gpio_set_level(s_i2c_power_pin, 0);
-  }
-  if (err != ESP_OK) {
-    ESP_LOGW(TAG, "Battery I2C power config failed: %s", esp_err_to_name(err));
-    vSemaphoreDelete(s_status_mutex);
-    s_status_mutex = NULL;
-    return false;
-  }
-#endif
-
-  s_port = (i2c_port_t)ALPHALOC_BATTERY_I2C_PORT;
-  i2c_config_t cfg = {
-      .mode = I2C_MODE_MASTER,
-      .sda_io_num = ALPHALOC_BATTERY_SDA_PIN,
-      .scl_io_num = ALPHALOC_BATTERY_SCL_PIN,
-      .sda_pullup_en = GPIO_PULLUP_ENABLE,
-      .scl_pullup_en = GPIO_PULLUP_ENABLE,
-      .master.clk_speed = I2C_MASTER_FREQ_HZ,
-  };
-  err = i2c_param_config(s_port, &cfg);
-  if (err != ESP_OK) {
-    ESP_LOGW(TAG, "I2C param config failed: %s", esp_err_to_name(err));
-    vSemaphoreDelete(s_status_mutex);
-    s_status_mutex = NULL;
-    return false;
-  }
-  err = i2c_driver_install(s_port, I2C_MODE_MASTER, 0, 0, 0);
-  if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-    ESP_LOGW(TAG, "I2C driver install failed: %s", esp_err_to_name(err));
-    vSemaphoreDelete(s_status_mutex);
-    s_status_mutex = NULL;
+  i2c_master_bus_handle_t bus = i2c_bus_get();
+  if (bus == NULL || !add_device(bus, MAX17048_ADDR, &s_max17048) ||
+      !add_device(bus, LC709203F_ADDR, &s_lc709203f)) {
+    ESP_LOGW(TAG, "Battery gauge setup failed");
     return false;
   }
 
@@ -258,7 +218,7 @@ bool battery_read_now(void) {
   }
 
 #ifdef ALPHALOC_BATTERY_I2C_POWER_PIN
-  esp_err_t err = gpio_set_level(s_i2c_power_pin, 1);
+  esp_err_t err = i2c_bus_set_power(true);
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "Battery I2C power enable failed: %s", esp_err_to_name(err));
     s_lc709203f_inited = false;
@@ -281,7 +241,7 @@ bool battery_read_now(void) {
   bool valid = monitor != BATTERY_MONITOR_NONE &&
                voltage >= 2.5f && voltage <= 4.5f;
 #ifdef ALPHALOC_BATTERY_I2C_POWER_PIN
-  err = gpio_set_level(s_i2c_power_pin, 0);
+  err = i2c_bus_set_power(false);
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "Battery I2C power disable failed: %s", esp_err_to_name(err));
     valid = false;

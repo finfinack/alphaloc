@@ -1,0 +1,80 @@
+#ifndef ALPHALOC_DISPLAY_H
+#define ALPHALOC_DISPLAY_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// Set one of these to 1 via build_flags to enable a display.
+#ifndef ALPHALOC_DISPLAY_SSD1315
+#define ALPHALOC_DISPLAY_SSD1315 0 // 64x32, one colour, I2C
+#endif
+#ifndef ALPHALOC_DISPLAY_SSD1351
+#define ALPHALOC_DISPLAY_SSD1351 0 // 128x128, RGB, SPI
+#endif
+#if ALPHALOC_DISPLAY_SSD1315 && ALPHALOC_DISPLAY_SSD1351
+#error "Enable only one display"
+#endif
+#define ALPHALOC_DISPLAY (ALPHALOC_DISPLAY_SSD1315 || ALPHALOC_DISPLAY_SSD1351)
+
+#if ALPHALOC_DISPLAY_SSD1351
+#define DISPLAY_WIDTH 128
+#define DISPLAY_HEIGHT 128
+#define DISPLAY_BITS_PER_PIXEL 4
+#else
+#define DISPLAY_WIDTH 64
+#define DISPLAY_HEIGHT 32
+#define DISPLAY_BITS_PER_PIXEL 1
+#endif
+#define DISPLAY_FRAME_SIZE                                                     \
+  (DISPLAY_WIDTH * DISPLAY_HEIGHT * DISPLAY_BITS_PER_PIXEL / 8)
+
+typedef enum {
+  DISPLAY_CAMERA_OFF = 0, // Not connected.
+  DISPLAY_CAMERA_PAIR,    // Connected but not bonded.
+  DISPLAY_CAMERA_WAIT,    // Bonded but not accepting locations.
+  DISPLAY_CAMERA_OK,
+} display_camera_t;
+
+typedef enum {
+  DISPLAY_GPS_NONE = 0,
+  DISPLAY_GPS_WEAK,
+  DISPLAY_GPS_OK,
+  DISPLAY_GPS_FAKE,
+} display_gps_t;
+
+typedef struct {
+  display_camera_t camera;
+  display_gps_t gps;
+  uint8_t satellites;
+  bool position_known;
+  bool position_expired; // Too old to be sent to the camera.
+  uint32_t position_age_s;
+  bool battery_known;
+  uint8_t battery_percent;
+  bool wifi_on;
+} display_status_t;
+
+// Returns false if the display does not respond. Call from the task that uses
+// the display.
+bool display_init(void);
+void display_show_boot(bool dot_on);
+// Call about once a second. The display is bright for a minute after a status
+// change and dim otherwise. The picture moves slightly to limit burn-in.
+void display_show_status(const display_status_t *status);
+
+// Draws the status lines, moved by dx and dy pixels, into a frame. The 64x32
+// frame has 1 bit per pixel in SSD1306 page order. The 128x128 frame has 4 bits
+// per pixel, left pixel in the high nibble, for display_status_palette.
+void display_render_status(const display_status_t *status, int dx, int dy,
+                           uint8_t frame[DISPLAY_FRAME_SIZE]);
+extern const uint16_t display_status_palette[16]; // RGB565
+
+// Implemented once per panel, in display_ssd*.c.
+bool display_panel_init(void); // Leaves the panel off.
+// The palette is RGB565 and ignored by the one-colour panel.
+bool display_panel_draw(const uint8_t frame[DISPLAY_FRAME_SIZE],
+                        const uint16_t palette[16]);
+bool display_panel_on(void);
+bool display_panel_set_dim(bool dim);
+
+#endif

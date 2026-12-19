@@ -8,6 +8,7 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 - **BLE Connection**: Emulates a smartphone location provider for Sony cameras.
 - **Dual Configuration**: Configurable via a Web Interface (WiFi) or BLE characteristics.
 - **Status Indicators**: NeoPixel (RGB LED) feedback for Camera connection, GPS fix, Battery, and WiFi status.
+- **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED.
 - **Low Power**: Supports disabling external peripherals (like Stemma QT) to save power.
 
 ## Hardware Support
@@ -20,6 +21,16 @@ The project is set up for **PlatformIO** and currently supports:
 | [**Adafruit Feather ESP32-S3**](https://learn.adafruit.com/adafruit-esp32-s3-feather/overview)| `esp32s3` | GPS TX: 39, GPS RX: 38, NeoPixel: 6 |
 
 You can easily adapt it to other ESP32 boards by modifying `platformio.ini`.
+
+### Displays (Optional)
+
+| Display | Environment | Wiring (Feather ESP32-S3) |
+|---------|-------------|---------------------------|
+| [Waveshare 0.49" OLED](https://www.waveshare.com/wiki/0.49inch_OLED_Module), 64x32, SSD1315, I2C | `esp32s3-compact` | SDA: 3, SCL: 4 |
+| [Waveshare 1.5" RGB OLED](https://www.waveshare.com/wiki/1.5inch_RGB_OLED_Module), 128x128, SSD1351, SPI | `esp32s3-rgb` | DIN: 35, CLK: 36, CS: 10, DC: 11, RST: 12 |
+
+Connect VCC to 3.3 V and GND to ground. The display drivers have not been tested
+on hardware yet.
 
 ### Parts List
 
@@ -96,7 +107,26 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
 *   🟢-🟢-🔴-⚫: Camera connected (bonded), GPS fixed, battery low, normal operation (config closed).
 *   🔵-🟣-🟢-⚫: Camera connected (not bonded yet), fake GPS fixed, battery good, normal operation (config closed).
 
-### 4. Configuration
+### 4. Display
+
+With a display, each line shows a label and its status:
+
+| Line | Meaning |
+|------|---------|
+| `CAM` | `OK`: accepts locations. `WAIT`: bonded, but does not accept locations. `PAIR`: connected, not bonded. `OFF`: not connected. |
+| `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
+| `SAT` | Satellites in use. |
+| `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). The dot is red once the position is too old to be sent (**Max GPS Age**). |
+| `BAT` | Battery level, or `--` without a reading. |
+| `WIFI` | `ON` while the settings can be changed. |
+
+The 0.49" display has room for four lines. It shows `AGE` instead of `SAT` while
+there is no fix, and `WIFI` instead of `BAT` while WiFi is on.
+
+The display is bright for one minute after a status change and dim otherwise. The
+picture moves by a few pixels over time to limit burn-in.
+
+### 5. Configuration
 
 > **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to device settings including WiFi passwords. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
@@ -332,6 +362,7 @@ The `platformio.ini` file defines several build environments for different purpo
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
     *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock.
 *   **`env:esp32s3-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
+*   **`env:esp32s3-compact`** and **`env:esp32s3-rgb`**: `esp32s3` with the 0.49" or the 1.5" RGB display. For another environment, add `${common.display_compact_build_flags}` or `${common.display_rgb_build_flags}` to its `build_flags`.
 
 ### Build Flags
 
@@ -348,9 +379,16 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_BATTERY_SDA_PIN` | I2C SDA pin for battery monitor. | (Board dependent) |
 | `ALPHALOC_BATTERY_SCL_PIN` | I2C SCL pin for battery monitor. | (Board dependent) |
 | `ALPHALOC_BATTERY_I2C_POWER_PIN` | Optional power-enable pin for I2C battery monitor. | (Unset) |
+| `ALPHALOC_DISPLAY_SSD1315` | Enable the 64x32 display. Uses the I2C pins of the battery monitor, and keeps `ALPHALOC_BATTERY_I2C_POWER_PIN` on. | `0` |
+| `ALPHALOC_DISPLAY_I2C_ADDR` | I2C address of the 64x32 display. | `0x3C` |
+| `ALPHALOC_DISPLAY_COLUMN_OFFSET` | First column of the 64x32 display. Try `0` if the picture is cut off or shifted. | `32` |
+| `ALPHALOC_DISPLAY_SSD1351` | Enable the 128x128 RGB display. | `0` |
+| `ALPHALOC_DISPLAY_MOSI_PIN`, `_SCK_PIN`, `_CS_PIN`, `_DC_PIN`, `_RST_PIN` | Pins of the RGB display. | (Board dependent) |
+| `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the 64x32 display. | `0` (`1` in `esp32s3-rgb`) |
 | `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
+| `GPS_UART_BAUD` | Baud rate of the GPS module. | `9600` |
 | `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. | Undefined |
 
 Battery monitoring is optional: USB-powered operation continues without a
