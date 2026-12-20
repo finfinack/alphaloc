@@ -38,17 +38,20 @@ class RetainedCase(Case):
             body = join(body, foot, fin)
         return join(body, box(WALL, y-END_GAP, BACK, 1.5, 3, z-BACK))
 
-    def mounts(self, body):
+    def board_mounts(self, body):
         # Short corner pads keep the soldered header rows off the floor.
         for x, y in S3_HOLES:
             body = join(body, cylinder(x, y, BACK, 4.6, BOARD_Z-BACK))
             body = body.cut(cylinder(x, y, 1, 1.7, BOARD_Z))
+        return body
+
+    def mounts(self, body):
         for x, y in self.pillars:
             start = WALL if x < self.width/2 else x
             body = join(body, box(start, y-.7, BACK, 5.25-WALL, 1.4, self.tray-BACK),
                         cylinder(x, y, BACK, 4.4, self.tray-BACK),
                         cylinder(x, y, self.tray, PIN, 1.5))
-        return self.radio_guides(body)
+        return self.radio_guides(self.board_mounts(body))
 
     def carrier(self):
         frame = super().carrier()

@@ -2,7 +2,8 @@
 from argparse import ArgumentParser
 
 from cases import (BACK, CABLE_Y, CABLE_Z, DISPLAY_Y, FACE, FIT, OUT, PATCH,
-                   PATCH_HEIGHT, V, WALL, Part, box, join, prism, write_plate)
+                   PATCH_HEIGHT, STACK, V, WALL, Part, box, join, prism, write_plate)
+from feather import FeatherMount
 from mounts import RADIO_HEIGHT, RADIO_LENGTH, RADIO_Y, RetainedCase, variants
 
 V3 = OUT / "v3"
@@ -14,6 +15,14 @@ FLANGE = 5.5  # distance from outside wall to inside face of keeper
 
 class PocketCase(RetainedCase):
     deep_snaps = True
+    board = FeatherMount()
+
+    def board_mounts(self, body):
+        # Narrow the foot of the rear left frame post beside the S3 clip.
+        # Keep its wall brace, then flare back out at 45° to the original seat.
+        profile = [(5.2, BACK), (7.6, BACK), (7.6, 11.4), (5.2, 9)]
+        relief = prism([V(x, 68.5, z) for x, z in profile], V(0, 5, 0))
+        return self.board.mounts(body.cut(relief))
 
     def radio_guides(self, body, start=RADIO_Y):
         """A continuous pocket, open over the solder joint and cable exit."""
@@ -96,6 +105,7 @@ class PocketCase(RetainedCase):
 
     def envelopes(self):
         parts = super().envelopes()
+        parts["Feathers"] = self.board.envelope(STACK)
         z = self.radio_floor
         parts["WiFi"] = box(WALL, RADIO_Y, z, STRIP, RADIO_LENGTH, RADIO_HEIGHT)
         parts["Feed"] = box(WALL+STRIP, RADIO_Y-8, z+2.3, 4, 20, RADIO_HEIGHT-2.3)
@@ -137,7 +147,8 @@ class PocketCase(RetainedCase):
         base, keeper = parts["Base"], parts["Keeper"]
         gauges = self.envelopes()
         self.check_release(parts, gauges)
-        for name in ("GPS", "Plug", "Feathers"):
+        self.board.check_seating(base, gauges, self.depth)
+        for name in ("GPS", "Plug"):
             b = gauges[name].optimalBoundingBox()
             path = box(b.XMin, b.YMin, b.ZMin, b.XLength, b.YLength, self.depth)
             if base.common(path).Volume > 1e-5:

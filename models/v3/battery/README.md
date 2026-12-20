@@ -6,8 +6,9 @@ window, an angled USB-C cable and a captive keeper. The GPS patch sits
 to the left and the Wi-Fi/BLE strip sits above the USB plug.
 
 **Already have the slide switch version?** Reprint only the base for the
-retaining lip. If upgrading from a battery case without the switch, also
-print the display frame. Reuse the lid and USB keeper in either case.
+screwless S3 mount and switch retaining lip. If upgrading from a battery
+case without the switch, also print the display frame. Reuse the lid and
+USB keeper in either case.
 
 ![Battery and switch installation with sections through the saddle and display frame](layout.png)
 
@@ -83,11 +84,17 @@ some standby drain in O.
 
 ## Assembly changes for this case
 
+Both battery lengths use the [screwless S3 mount](../README.md#screwless-s3-mount).
+To replace a matching v3 base with S3 screw holes, keep the lid, switch
+frame and keeper. The RGB display still needs its four spacer screws.
+
 1. Dry-fit everything unpowered with a dummy pack. Feed both ties through
    the saddles from the board side before installing the electronics. Leave
    the tails projecting up along the right wall. Keep the locks inboard.
-2. Fit the Feather stack with the USB plug already seated and the bank
-   disconnected. If the battery jack is hard to reach, prefit a short,
+2. Keep the pack and bank disconnected. Fit the USB plug to the Feather
+   first. Lower both onto the four short pins. Press the S3 edges until
+   all four hooks engage. Keep the JST lead and ties outside the hooks.
+   If the battery jack is hard to reach, prefit a short,
    polarity-checked JST-PH extension. Space above the USB boot for an inline
    connection is 22 × 8 × 6 mm. Check the actual connectors and wire bends.
    Slide the keeper down its rails with the semicircle over the cable.

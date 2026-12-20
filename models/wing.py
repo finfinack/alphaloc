@@ -1,8 +1,8 @@
 """USB-only FeatherWing stack. Run with FreeCAD's Python."""
-from cases import (BACK, BOARD_LENGTH, BOARD_WIDTH, BOARD_X, BOARD_Y, BOARD_Z,
-                   DISPLAY_Y, FACE, FIT, PATCH, PATCH_HEIGHT, V, WALL, Part, box,
-                   cylinder, join, rounded, write_plate)
-from mounts import RADIO_HEIGHT, RADIO_LENGTH, S3_HOLES
+from cases import (BACK, BOARD_Z, DISPLAY_Y, FACE, FIT, PATCH, PATCH_HEIGHT, V, WALL,
+                   Part, box, join, rounded, write_plate)
+from feather import FeatherMount
+from mounts import RADIO_HEIGHT, RADIO_LENGTH
 from pockets import PocketCase, STRIP, V3
 
 WIDTH = 39.5
@@ -19,7 +19,9 @@ RADIO_Y = 16
 # X3's origin is 2.667 mm from the edge. Its shell reaches 3.81 mm forward.
 PORT_Y = START + 2.667 - 3.81
 PORT_Z = BOARD_Z + 1.6 + 1.65
-SLIDE = 1.15  # lower the Feather behind the wall, then slide toward USB
+SLIDE = 1.15  # start behind the USB wall
+LIFT = 1.6    # slide above the locating pins, then seat the board
+MOUNT = FeatherMount(CX, START)
 
 
 class WingCase(PocketCase):
@@ -39,14 +41,7 @@ class WingCase(PocketCase):
         return None  # external cable plugs directly into the Feather
 
     def mounts(self, body):
-        for x, y in S3_HOLES:
-            x, y = x + CX-BOARD_X, y + START-BOARD_Y
-            pad = cylinder(x, y, BACK, 4.6, BOARD_Z-BACK)
-            if y > START+BOARD_LENGTH/2:
-                # Clear the last solder joint while the S3 slides into place.
-                pad = pad.cut(box(x-3, y-3, 0, 6, 1.6, BOARD_Z+1))
-            body = join(body, pad)
-            body = body.cut(cylinder(x, y, 1, 1.7, BOARD_Z))
+        body = MOUNT.mounts(body)
         return self.patch_guides(self.radio_guides(body, RADIO_Y))
 
     def end_relief(self):
@@ -61,15 +56,15 @@ class WingCase(PocketCase):
 
     def usb_bay(self, body):
         # Rounded end opening like v0, centred on the S3 rather than the OLED.
-        aperture = rounded(CX-6.5, PORT_Z-2.75, -WALL-1, 13, 5.5, WALL+2, 1.8)
+        # Extra space above the socket for the slide over the pins.
+        aperture = rounded(CX-6.5, PORT_Z-2.75, -WALL-1, 13, 6.5, WALL+2, 1.8)
         aperture.rotate(V(), V(1, 0, 0), 90)
         return body.cut(self.end_relief()).cut(aperture)
 
     def envelopes(self):
         z = self.radio_floor
         return {
-            "Feathers": box(CX-BOARD_WIDTH/2, START, BOARD_Z, BOARD_WIDTH,
-                            BOARD_LENGTH, STACK_HEIGHT+1),  # extra 1 mm for controls
+            "Feathers": MOUNT.envelope(STACK_HEIGHT+1),
             "Socket": box(CX-4.5, PORT_Y, PORT_Z-1.65, 9, START-PORT_Y, 3.3),
             "GPS": box(self.patch_x-PATCH/2, self.patch_y, self.patch_floor,
                        PATCH, PATCH_HEIGHT, PATCH),
@@ -81,29 +76,15 @@ class WingCase(PocketCase):
         base = parts["Base"]
         gauges = self.envelopes()
         self.check_release(parts, gauges)
-        # Include the socket's through-hole shell tabs below the PCB.
-        tabs = box(CX-5.5, START+.4, BOARD_Z-2.3, 11, 6.5+SLIDE, 2.3)
-        if base.common(tabs).Volume > 1e-5:
-            raise ValueError("Blocked USB-C solder tabs")
-        # Extend the solder envelopes back to the initial insertion position.
-        for x, count in ((CX-10.16, 12), (CX+10.16, 16)):
-            first = START + 44.45 - (count-1)*2.54
-            tails = box(x-1, first-1, BOARD_Z-2.3, 2, (count-1)*2.54+2+SLIDE, 2.3)
-            if base.common(tails).Volume > 1e-5:
-                raise ValueError("Blocked S3 solder tails")
+        MOUNT.check_seating(base, gauges, self.depth, slide_by=SLIDE, lift_by=LIFT)
         for name, gap in (("WiFi", .7), ("GPS", .5)):
             antenna = gauges[name].copy()
             antenna.translate(V(0, 0, gap+.05))
             if antenna.common(parts["Lid"]).Volume < 1e-5:
                 raise ValueError(f"Lid fails to retain {name}")
-        for name, gauge in gauges.items():
-            b = gauge.optimalBoundingBox()
-            if name in ("Feathers", "Socket"):
-                swept = box(b.XMin, b.YMin, b.ZMin, b.XLength, b.YLength+SLIDE, b.ZLength)
-                if base.common(swept).Volume > 1e-5:
-                    raise ValueError(f"Blocked {name} slide")
-            offset = SLIDE if name == "Socket" else 0
-            path = box(b.XMin, b.YMin+offset, b.ZMin, b.XLength, b.YLength, self.depth)
+        for name in ("GPS", "WiFi", "Feed"):
+            b = gauges[name].optimalBoundingBox()
+            path = box(b.XMin, b.YMin, b.ZMin, b.XLength, b.YLength, self.depth)
             if base.common(path).Volume > 1e-5:
                 raise ValueError(f"Blocked {name} insertion")
         coax = box(self.patch_x-3, self.patch_y-4, self.patch_floor+9, 6, 4, self.depth)
