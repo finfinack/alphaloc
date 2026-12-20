@@ -41,7 +41,7 @@ typedef struct {
   uint8_t rows[GLYPH_HEIGHT]; // Leftmost pixel in bit 4.
 } glyph_t;
 
-// Only the characters the status lines use.
+// Only the characters the screens use.
 static const glyph_t GLYPHS[] = {
     {'0', {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}},
     {'1', {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}},
@@ -72,6 +72,31 @@ static const glyph_t GLYPHS[] = {
     {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
     {'T', {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
     {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}},
+    // For generated hotspot passwords, which have no l and o.
+    {'a', {0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F}},
+    {'b', {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E}},
+    {'c', {0x00, 0x00, 0x0F, 0x10, 0x10, 0x10, 0x0F}},
+    {'d', {0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F}},
+    {'e', {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E}},
+    {'f', {0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08}},
+    {'g', {0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E}},
+    {'h', {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11}},
+    {'i', {0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E}},
+    {'j', {0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C}},
+    {'k', {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12}},
+    {'m', {0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15}},
+    {'n', {0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11}},
+    {'p', {0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10}},
+    {'q', {0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01}},
+    {'r', {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10}},
+    {'s', {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E}},
+    {'t', {0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06}},
+    {'u', {0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F}},
+    {'v', {0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04}},
+    {'w', {0x00, 0x00, 0x11, 0x15, 0x15, 0x15, 0x0A}},
+    {'x', {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11}},
+    {'y', {0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E}},
+    {'z', {0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F}},
 };
 
 static void set_pixel(uint8_t *frame, int x, int y, color_t color) {
@@ -111,7 +136,7 @@ static void draw_text(uint8_t *frame, int x, int y, int scale,
   }
 }
 
-#define LINE_SIZE 16
+#define LINE_SIZE 24
 
 static void format_camera(const display_status_t *status, char *line) {
   static const char *const words[] = {
@@ -208,21 +233,32 @@ void display_render_status(const display_status_t *status, int dx, int dy,
   draw_text(frame, dx, ROW_HEIGHT + dy, 1, line);
   format_age(status, line);
   draw_text(frame, RIGHT_COLUMN + dx, ROW_HEIGHT + dy, 1, line);
-  format_battery(status, line);
-  draw_text(frame, dx, 2 * ROW_HEIGHT + dy, 1, line);
-  format_wifi(status, line);
-  draw_text(frame, RIGHT_COLUMN + dx, 2 * ROW_HEIGHT + dy, 1, line);
+
+  // How to reach the web page replaces the last row while WiFi is on.
+  if (status->hotspot_pass[0] != '\0' && status->alternate) {
+    snprintf(line, sizeof(line), "PASS %s", status->hotspot_pass);
+    draw_text(frame, dx, 2 * ROW_HEIGHT + dy, 1, line);
+  } else if (status->wifi_address[0] != '\0') {
+    snprintf(line, sizeof(line), "WIFI %s", status->wifi_address);
+    draw_text(frame, dx, 2 * ROW_HEIGHT + dy, 1, line);
+  } else {
+    format_battery(status, line);
+    draw_text(frame, dx, 2 * ROW_HEIGHT + dy, 1, line);
+    format_wifi(status, line);
+    draw_text(frame, RIGHT_COLUMN + dx, 2 * ROW_HEIGHT + dy, 1, line);
+  }
 }
 
 #else
 
-#define ROW_HEIGHT 18
-#define ROW_TOP 4
+#define ROW_HEIGHT 17
+#define ROW_TOP 3
 #define TEXT_SCALE 2
 #define DOT_SIZE 10
 #define DOT_LEFT 4
 #define TEXT_LEFT 22
-#define ADDRESS_TOP 112
+#define ADDRESS_TOP 106
+#define PASS_TOP 116
 
 static void draw_dot(uint8_t *frame, int left, int top, color_t color) {
   // Compare in half pixels from the centre, to keep the circle symmetric.
@@ -301,6 +337,10 @@ void display_render_status(const display_status_t *status, int dx, int dy,
   draw_row(frame, 5, dx, dy, status->wifi_on ? COLOR_PAIRING : COLOR_UNKNOWN,
            line);
   draw_text(frame, TEXT_LEFT + dx, ADDRESS_TOP + dy, 1, status->wifi_address);
+  if (status->hotspot_pass[0] != '\0') {
+    snprintf(line, sizeof(line), "PASS %s", status->hotspot_pass);
+    draw_text(frame, TEXT_LEFT + dx, PASS_TOP + dy, 1, line);
+  }
 }
 
 #endif

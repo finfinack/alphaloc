@@ -55,9 +55,16 @@ The following is a parts list of what I ended up with.
 
 ### Models
 
-- [**Holder**](model/holder.3mf): Holder for the batteries, ESP32, optional wifi antenna, ...
-- [**Cover**](model/cover.3mf): Cover with a press fit for the holder and room for the LED board.
-- [**Cover Large**](model/cover_large.3mf): Same as cover but taller and with room for a larger, external GPS antenna.
+The current cases stand upright and fit the 0.49" or the 1.5" RGB display. Start
+with the [print files and assembly guide](models/upright/v3/README.md). There is
+also a [version with a battery](models/upright/v3/battery/README.md) for the 1.5"
+display.
+
+The parts above were built with the older models, which have no display:
+
+- [**Holder**](models/old/holder.3mf): Holder for the batteries, ESP32, optional wifi antenna, ...
+- [**Cover**](models/old/cover.3mf): Cover with a press fit for the holder and room for the LED board.
+- [**Cover Large**](models/old/cover_large.3mf): Same as cover but taller and with room for a larger, external GPS antenna.
 
 ## Usage
 
@@ -125,10 +132,12 @@ With a display, each line shows a label and its status:
 | `SAT` | Satellites in use. |
 | `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). The dot is red once the position is too old to be sent (**Max GPS Age**). |
 | `BAT` | Battery level, or `--` without a battery or reading. |
-| `WIFI` | `ON` while the settings can be changed. The 1.5" display shows the address of the web page below it. |
+| `WIFI` | `ON` while the settings can be changed. While WiFi is on, the 1.5" display and the OLED FeatherWing also show the address of the web page and, for the hotspot, its generated password (`PASS`). |
 
 The 0.49" display has room for four lines. It shows `AGE` instead of `SAT` while
-there is no fix, and `WIFI` instead of `BAT` while WiFi is on.
+there is no fix, and `WIFI` instead of `BAT` while WiFi is on. The OLED
+FeatherWing shows the address, taking turns with the password, instead of `BAT`
+while WiFi is connected or the hotspot is on.
 
 The display is bright for one minute after a status change and dim otherwise. The
 picture moves by a few pixels over time to limit burn-in.
@@ -143,7 +152,7 @@ BLE configuration uses a separate connection from the camera. After a config
 client disconnects, AlphaLoc advertises again while the configuration window
 remains open.
 
-<img width="300" height="450" alt="web" src="https://github.com/user-attachments/assets/bd50c0e7-f0e7-41f6-8e6a-0d7c2ba5bdf6" />
+<img width="300" alt="Web page in light mode" src="images/web-light.png" /> <img width="300" alt="Web page in dark mode" src="images/web-dark.png" />
 
 #### Configuration Parameters
 
@@ -165,7 +174,8 @@ and AP SSIDs keep their existing names. Saved passwords are never shown: an empt
 password field keeps the current one, and the checkbox below it removes it.
 
 The page follows the light or dark mode of your phone or computer and updates the
-status by itself. After saving, it offers a restart, which WiFi and config window
+status by itself. The last position links to OpenStreetMap, which receives the
+position only when you open the link. After saving, it offers a restart, which WiFi and config window
 changes need. Anyone who can open the page can also restart the device.
 
 When updating from a version without the time zone setting, saved TZ and DST
@@ -190,7 +200,9 @@ next restart:
 
 The generated password is printed on the serial console each time the access
 point starts, about 15 seconds after power-on when no WiFi is found. Connect USB
-and run `pio device monitor` to read it, then set your own in the web page. To
+and run `pio device monitor` to read it, then set your own in the web page. The
+1.5" display and the OLED FeatherWing show it too, until you set your own. Anyone
+who can see the display can read it. To
 skip this step, set `ALPHALOC_DEFAULT_AP_PASS` at build time (see below).
 
 Earlier versions used the public password `alphaloc1234`. Devices still using it

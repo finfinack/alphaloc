@@ -8,6 +8,7 @@
 #include <strings.h>
 
 #include "ble_client.h"
+#include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -34,7 +35,7 @@
 #include "battery.h"
 #endif
 
-#define STATUS_LEN 768
+#define STATUS_LEN 1280
 // The page asks for the status every 3 seconds while it is visible.
 #define IN_USE_TIMEOUT_S 30U
 
@@ -63,7 +64,7 @@ static void constellation_to_str(gps_constellation_t mask, char *out,
 static bool s_started;
 static bool s_wifi_handlers_registered = false;
 static int64_t s_sta_start_us = 0;
-static bool s_ap_active = false;
+static atomic_bool s_ap_active = false;
 static _Atomic uint32_t s_address;        // IPv4 address, 0 for none.
 static _Atomic uint32_t s_last_request_s; // Since boot, 0 for none.
 
@@ -477,6 +478,36 @@ static char *render_zone_options(const char *current) {
   return out;
 }
 
+// Writes the last known position. Same colours as AGE on the display.
+static void render_position(char *out, size_t out_len) {
+  gps_fix_t fix;
+  if (!gps_get_latest(&fix) || !fix.valid) {
+    snprintf(out, out_len,
+             "<span class=\"dot dot-red\"></span><span>Last fix: none</span>");
+    return;
+  }
+  app_config_t cfg;
+  if (!config_get_snapshot(s_cfg, &cfg)) {
+    cfg = *s_cfg;
+    config_validate(&cfg);
+  }
+  gps_status_t gps_status;
+  bool locked = gps_get_status(&gps_status) && gps_status.has_lock;
+  uint32_t age_s =
+      (uint32_t)((esp_timer_get_time() - fix.last_fix_time_us) / 1000000);
+  bool minutes = age_s >= 120;
+  snprintf(out, out_len,
+           "<span class=\"dot %s\"></span><span>Last fix: %u %s ago, "
+           "<a target=\"_blank\" rel=\"noreferrer\" "
+           "href=\"https://www.openstreetmap.org/?mlat=%.5f&amp;mlon=%.5f"
+           "&amp;zoom=16\">%.5f, %.5f</a></span>",
+           age_s > cfg.max_gps_age_s ? "dot-red"
+           : locked                  ? "dot-green"
+                                     : "dot-yellow",
+           (unsigned)(minutes ? age_s / 60 : age_s), minutes ? "min" : "s",
+           fix.lat_deg, fix.lon_deg, fix.lat_deg, fix.lon_deg);
+}
+
 // Writes the status items, which the page also reloads by itself.
 static bool render_status(char *out, size_t out_len) {
   gps_status_t gps_status = {0};
@@ -521,24 +552,26 @@ static bool render_status(char *out, size_t out_len) {
              (double)bat.percent, (double)bat.voltage_v);
   }
 #endif
+  char position[384];
+  render_position(position, sizeof(position));
   int written = snprintf(
       out, out_len,
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
       "<span>GPS: %s, %u sats, %s</span></div>"
+      "<div class=\"statusitem\">%s</div>"
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
       "<span>Camera: %s, %s</span></div>"
 #if ALPHALOC_BATTERY_MONITOR
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
       "<span>%s</span></div>"
 #endif
-      ,
+      "<div class=\"statusitem\">Version: %s</div>",
       gps_dot_class, gps_lock_str, (unsigned)gps_status.satellites,
-      gps_const_str, cam_dot_class, cam_conn_str, cam_bond_str
+      gps_const_str, position, cam_dot_class, cam_conn_str, cam_bond_str,
 #if ALPHALOC_BATTERY_MONITOR
-      ,
-      bat_dot_class, bat_text
+      bat_dot_class, bat_text,
 #endif
-  );
+      esp_app_get_description()->version);
   return written >= 0 && (size_t)written < out_len;
 }
 
@@ -573,7 +606,7 @@ static esp_err_t handle_status(httpd_req_t *req) {
   "padding:0 16px;max-width:560px;background:var(--ground);color:var(--ink)}"  \
   "h2{margin:0 0 16px;font-size:20px;font-weight:400;color:var(--muted)}"      \
   "h2 svg{margin:0 12px -9px 0}" /* Lines up the logo and the text. */         \
-  "h2 path{stroke:var(--ink)}h2 circle{fill:var(--fix)}"                       \
+  "a{color:inherit}h2 path{stroke:var(--ink)}h2 circle{fill:var(--fix)}"       \
   ".panel{margin:0 0 16px;padding:8px 12px;border:1px solid var(--line);"      \
   "border-radius:8px;background:var(--surface)}"                               \
   "form.panel{display:flex;align-items:center;gap:12px}"                       \
@@ -607,7 +640,8 @@ static esp_err_t handle_status(httpd_req_t *req) {
   "const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);"            \
   "try{const a=await fetch('/status',{signal:c.signal});"                      \
   "if(!a.ok)throw 0;const h=await a.text();"                                   \
-  "if(restarted)location.replace('/');s.innerHTML=h}"                          \
+  "if(restarted)location.replace('/');"                                        \
+  "if(!s.matches(':active'))s.innerHTML=h}" /* Keep a link being tapped. */    \
   "catch(e){s.textContent='No connection. Settings are only available for a "  \
   "while after power-on.'}clearTimeout(t)}setTimeout(poll,3000)}"              \
   "setTimeout(poll,3000);"                                                     \
@@ -1033,6 +1067,8 @@ void wifi_web_stop(void) {
   wifi_cleanup_resources();
   ESP_LOGI(TAG, "WiFi web stopped");
 }
+
+bool wifi_web_hotspot_active(void) { return s_ap_active; }
 
 bool wifi_web_in_use(void) {
   uint32_t last = atomic_load(&s_last_request_s);

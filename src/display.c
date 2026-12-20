@@ -78,7 +78,8 @@ void display_show_status(const display_status_t *status) {
   if (s_last_change_us == 0 || status->camera != s_last_status.camera ||
       status->gps != s_last_status.gps ||
       status->position_expired != s_last_status.position_expired ||
-      status->wifi_on != s_last_status.wifi_on) {
+      status->wifi_on != s_last_status.wifi_on ||
+      strcmp(status->wifi_address, s_last_status.wifi_address) != 0) {
     s_last_change_us = now;
   }
   s_last_status = *status;

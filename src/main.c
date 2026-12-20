@@ -300,6 +300,13 @@ static void fill_display_status(const app_config_t *cfg,
   status->wifi_on = atomic_load(&s_config_window_active);
 #if ALPHALOC_WIFI_WEB
   wifi_web_get_address(status->wifi_address, sizeof(status->wifi_address));
+  app_config_t wifi_cfg;
+  if (wifi_web_hotspot_active() && config_get_snapshot(cfg, &wifi_cfg) &&
+      config_ap_pass_is_generated(&wifi_cfg)) {
+    strncpy(status->hotspot_pass, wifi_cfg.ap_pass,
+            sizeof(status->hotspot_pass) - 1);
+  }
+  status->alternate = (esp_timer_get_time() / 5000000) % 2 != 0;
 #endif
 }
 

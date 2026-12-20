@@ -132,10 +132,29 @@ int main(int argc, char **argv) {
   check_differs("wifi", &widest, &wifi);
   strcpy(wifi.wifi_address, "255.255.255.255");
   check_shift("wifi address", &wifi);
-#if ALPHALOC_DISPLAY_SSD1351
+  display_status_t hotspot = wifi;
+  strcpy(hotspot.wifi_address, "192.168.4.1");
+  strcpy(hotspot.hotspot_pass, "mwmwmwmwmwmw");
+  hotspot.alternate = true;
+  check_shift("hotspot", &hotspot);
+#if !ALPHALOC_DISPLAY_SSD1315
   display_status_t no_address = wifi;
   no_address.wifi_address[0] = '\0';
   check_differs("wifi address", &wifi, &no_address);
+
+  // Every character of a generated password needs its own glyph.
+  static const char chars[] = "abcdefghijkmnpqrstuvwxyz23456789";
+  for (const char *a = chars; *a != '\0'; ++a) {
+    display_status_t first = hotspot;
+    display_status_t second = hotspot;
+    snprintf(first.hotspot_pass, sizeof(first.hotspot_pass), "%c", *a);
+    strcpy(second.hotspot_pass, " "); // Nothing is drawn for a space.
+    check_differs("password character", &first, &second);
+    for (const char *b = a + 1; *b != '\0'; ++b) {
+      snprintf(second.hotspot_pass, sizeof(second.hotspot_pass), "%c", *b);
+      check_differs("password characters", &first, &second);
+    }
+  }
 #endif
 
   if (argc > 1) {
@@ -149,6 +168,8 @@ int main(int argc, char **argv) {
         .battery_percent = 84,
         .wifi_on = true,
         .wifi_address = "192.168.4.1",
+        .hotspot_pass = "abcdefghijkm",
+        .alternate = true,
     };
     display_render_status(&typical, 0, 0, s_frame);
     write_ppm(argv[1]);

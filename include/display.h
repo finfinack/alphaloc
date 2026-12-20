@@ -63,7 +63,10 @@ typedef struct {
   bool battery_known;
   uint8_t battery_percent;
   bool wifi_on;
-  char wifi_address[16]; // Only the 128x128 display shows it.
+  // The 64x32 display has no room for these. Empty if there is none.
+  char wifi_address[16];
+  char hotspot_pass[16]; // Only for the generated password, see config.h.
+  bool alternate; // Changes every few seconds, for lines that take turns.
 } display_status_t;
 
 // Returns false if the display does not respond. Call from the task that uses
