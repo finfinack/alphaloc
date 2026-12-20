@@ -56,15 +56,15 @@ The following is a parts list of what I ended up with.
 ### Models
 
 The current cases stand upright and fit the 0.49" or the 1.5" RGB display. Start
-with the [print files and assembly guide](models/upright/v3/README.md). There is
-also a [version with a battery](models/upright/v3/battery/README.md) for the 1.5"
+with the [print files and assembly guide](models/v3/README.md). There is
+also a [version with a battery](models/v3/battery/README.md) for the 1.5"
 display.
 
 The parts above were built with the older models, which have no display:
 
-- [**Holder**](models/old/holder.3mf): Holder for the batteries, ESP32, optional wifi antenna, ...
-- [**Cover**](models/old/cover.3mf): Cover with a press fit for the holder and room for the LED board.
-- [**Cover Large**](models/old/cover_large.3mf): Same as cover but taller and with room for a larger, external GPS antenna.
+- [**Holder**](models/v0/holder.3mf): Holder for the batteries, ESP32, optional wifi antenna, ...
+- [**Cover**](models/v0/cover.3mf): Cover with a press fit for the holder and room for the LED board.
+- [**Cover Large**](models/v0/cover_large.3mf): Same as cover but taller and with room for a larger, external GPS antenna.
 
 ## Usage
 
