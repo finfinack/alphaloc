@@ -131,7 +131,7 @@ With a display, each line shows a label and its status:
 | `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
 | `SAT` | Satellites in use. |
 | `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). The dot is red once the position is too old to be sent (**Max GPS Age**). |
-| `BAT` | Battery level, or `--` without a battery or reading. |
+| `BAT` | Battery level, `USB` on USB power with a full battery or none, or `--` without a reading. |
 | `WIFI` | `ON` while the settings can be changed. While WiFi is on, the 1.5" display and the OLED FeatherWing also show the address of the web page and, for the hotspot, its generated password (`PASS`). |
 
 The 0.49" display has room for four lines. It shows `AGE` instead of `SAT` while
@@ -430,9 +430,10 @@ depends on pack calibration and temperature. See the
 [LC709203F datasheet](https://cdn-learn.adafruit.com/assets/assets/000/094/597/original/LC709203F-D.PDF).
 The [Feather schematic](https://github.com/adafruit/Adafruit-Feather-ESP32-S3-PCB/blob/main/Adafruit%20ESP32-S3%208MB%20No%20PSRAM.sch)
 has no dedicated battery-presence signal. Without a battery, the gauge measures
-the charger instead. This reads higher than a battery can (above 4.25 V), so
-AlphaLoc treats it as no battery. A wrong reading can show for the first 10
-seconds after power-on.
+the charger instead. Above 4.21 V, the voltage comes from the charger, and
+AlphaLoc shows **on USB power** instead of a level. A full battery on USB can
+show this too. Without a battery, a wrong level can show for the first 10 seconds
+after power-on.
 
 **Security Best Practices:**
 - Keep `ALPHALOC_BLE_CONFIG=0` in production builds

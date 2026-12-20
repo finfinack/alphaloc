@@ -71,6 +71,7 @@ static const glyph_t GLYPHS[] = {
     {'R', {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}},
     {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
     {'T', {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
+    {'U', {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
     {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}},
     // For generated hotspot passwords, which have no l and o.
     {'a', {0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F}},
@@ -178,6 +179,8 @@ static void format_age(const display_status_t *status, char *line) {
 static void format_battery(const display_status_t *status, char *line) {
   if (status->battery_known) {
     snprintf(line, LINE_SIZE, "BAT %u%%", (unsigned)status->battery_percent);
+  } else if (status->usb_power) {
+    snprintf(line, LINE_SIZE, "BAT USB");
   } else {
     snprintf(line, LINE_SIZE, "BAT --");
   }

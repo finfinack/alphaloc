@@ -31,9 +31,10 @@ static i2c_master_dev_handle_t s_lc709203f;
 #define I2C_MASTER_FREQ_HZ 100000
 #define I2C_MASTER_TIMEOUT_MS 100
 
-// On USB without a battery, the gauge measures the open charger output, about
-// 4.26 V. The charger stops at 4.23 V at most when a battery is connected.
-#define MAX_CELL_VOLTAGE 4.25f
+// A battery does not exceed 4.2 V by itself. A higher voltage is the charger's:
+// 4.24 to 4.27 V were measured on USB without a battery.
+#define MAX_CELL_VOLTAGE 4.21f
+#define MAX_CHARGER_VOLTAGE 4.5f
 
 // Below this, a battery is not quite full.
 #define FULL_CELL_VOLTAGE 4.15f
@@ -193,6 +194,7 @@ static void update_status(battery_monitor_t monitor, float voltage,
     return;
   }
   s_status.valid = valid;
+  s_status.usb_power = !valid && voltage > MAX_CELL_VOLTAGE;
   s_status.voltage_v = voltage;
   s_status.percent = percent;
   s_status.monitor = monitor;
@@ -265,10 +267,9 @@ bool battery_read_now(void) {
     monitor = BATTERY_MONITOR_LC709203F;
   }
 
-  // Reject zero or implausible cell voltages, including unpowered gauges and
-  // a missing battery.
+  // Reject zero or implausible cell voltages, including unpowered gauges.
   bool valid = monitor != BATTERY_MONITOR_NONE &&
-               voltage >= 2.5f && voltage <= MAX_CELL_VOLTAGE;
+               voltage >= 2.5f && voltage <= MAX_CHARGER_VOLTAGE;
 #ifdef ALPHALOC_BATTERY_I2C_POWER_PIN
   err = i2c_bus_set_power(false);
   if (err != ESP_OK) {
@@ -281,6 +282,13 @@ bool battery_read_now(void) {
     update_status(BATTERY_MONITOR_NONE, 0.0f, 0.0f, false);
 #if ALPHALOC_VERBOSE
     ESP_LOGI(TAG, "Battery reading unavailable");
+#endif
+    return false;
+  }
+  if (voltage > MAX_CELL_VOLTAGE) {
+    update_status(monitor, voltage, 0.0f, false);
+#if ALPHALOC_VERBOSE
+    ESP_LOGI(TAG, "On USB power: %.2fV", (double)voltage);
 #endif
     return false;
   }

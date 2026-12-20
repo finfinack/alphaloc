@@ -62,6 +62,7 @@ typedef struct {
   uint32_t position_age_s;
   bool battery_known;
   uint8_t battery_percent;
+  bool usb_power; // Without battery_known, see battery.h.
   bool wifi_on;
   // The 64x32 display has no room for these. Empty if there is none.
   char wifi_address[16];

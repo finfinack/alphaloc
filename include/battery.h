@@ -12,6 +12,9 @@ typedef enum {
 
 typedef struct {
   bool valid;
+  // Not valid because the voltage comes from the charger: on USB power, with a
+  // full battery or none. The gauge cannot tell which.
+  bool usb_power;
   float voltage_v;
   float percent;
   battery_monitor_t monitor;

@@ -150,7 +150,7 @@ static void config_window_task(void *arg) {
 static void battery_task(void *arg) {
   (void)arg;
   battery_read_now();
-  // Without a battery, the voltage can look normal just after power-on.
+  // Without a battery, the voltage can look like one just after power-on.
   vTaskDelay(pdMS_TO_TICKS(10000));
   battery_read_now();
   while (true) {
@@ -295,6 +295,7 @@ static void fill_display_status(const app_config_t *cfg,
     status->battery_known = true;
     status->battery_percent = (uint8_t)bat.percent;
   }
+  status->usb_power = bat.usb_power;
 #endif
 
   status->wifi_on = atomic_load(&s_config_window_active);

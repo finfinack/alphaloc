@@ -111,6 +111,10 @@ int main(int argc, char **argv) {
 
   display_status_t empty = {0};
   check_shift("empty", &empty);
+  display_status_t usb = empty;
+  usb.usb_power = true;
+  check_shift("usb", &usb);
+  check_differs("usb", &empty, &usb);
 
   for (int camera = DISPLAY_CAMERA_OFF; camera < DISPLAY_CAMERA_OK; ++camera) {
     display_status_t a = widest;

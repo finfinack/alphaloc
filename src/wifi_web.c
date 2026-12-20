@@ -550,6 +550,8 @@ static bool render_status(char *out, size_t out_len) {
     }
     snprintf(bat_text, sizeof(bat_text), "Battery: %.0f%% (%.2fV)",
              (double)bat.percent, (double)bat.voltage_v);
+  } else if (bat.usb_power) {
+    snprintf(bat_text, sizeof(bat_text), "Battery: on USB power");
   }
 #endif
   char position[384];
