@@ -12,8 +12,6 @@
 #include "timezone.h"
 
 #define NVS_NAMESPACE "alphaloc"
-#define MAX_GPS_AGE_MIN_S 5U
-#define MAX_GPS_AGE_MAX_S 86400U
 #define TZ_OFFSET_MIN_MIN -1440
 #define TZ_OFFSET_MAX_MIN 1440
 #define DEFAULT_TZ_RULE "CET-1CEST,M3.5.0,M10.5.0/3"

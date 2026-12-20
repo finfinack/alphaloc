@@ -31,6 +31,13 @@ static i2c_master_dev_handle_t s_lc709203f;
 #define I2C_MASTER_FREQ_HZ 100000
 #define I2C_MASTER_TIMEOUT_MS 100
 
+// On USB without a battery, the gauge measures the open charger output, about
+// 4.26 V. The charger stops at 4.23 V at most when a battery is connected.
+#define MAX_CELL_VOLTAGE 4.25f
+
+// Below this, a battery is not quite full.
+#define FULL_CELL_VOLTAGE 4.15f
+
 #define MAX17048_ADDR 0x36
 #define LC709203F_ADDR 0x0B
 
@@ -53,6 +60,13 @@ static bool max17048_read_reg16(uint8_t reg, uint16_t *out) {
   return true;
 }
 
+// Makes the gauge estimate the charge again from the present voltage.
+static bool max17048_quick_start(void) {
+  const uint8_t cmd[] = {0x06, 0x40, 0x00};
+  return i2c_master_transmit(s_max17048, cmd, sizeof(cmd),
+                             I2C_MASTER_TIMEOUT_MS) == ESP_OK;
+}
+
 static bool read_max17048(float *out_voltage, float *out_percent) {
   uint16_t vcell = 0;
   uint16_t soc = 0;
@@ -65,6 +79,20 @@ static bool read_max17048(float *out_voltage, float *out_percent) {
 
   float voltage = (float)vcell * 0.000078125f;
   float percent = (float)soc / 256.0f;
+  // A battery connected while on USB keeps the estimate made from the charger's
+  // higher voltage, and the gauge takes hours to correct it.
+  if (percent > 100.0f && voltage < FULL_CELL_VOLTAGE) {
+    ESP_LOGI(TAG, "Restarting the charge estimate: %.0f%% at %.2fV",
+             (double)percent, (double)voltage);
+    if (!max17048_quick_start()) {
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    if (!max17048_read_reg16(0x04, &soc)) {
+      return false;
+    }
+    percent = (float)soc / 256.0f;
+  }
   *out_voltage = voltage;
   *out_percent = percent;
   return true;
@@ -237,9 +265,10 @@ bool battery_read_now(void) {
     monitor = BATTERY_MONITOR_LC709203F;
   }
 
-  // Reject zero or implausible cell voltages, including unpowered gauges.
+  // Reject zero or implausible cell voltages, including unpowered gauges and
+  // a missing battery.
   bool valid = monitor != BATTERY_MONITOR_NONE &&
-               voltage >= 2.5f && voltage <= 4.5f;
+               voltage >= 2.5f && voltage <= MAX_CELL_VOLTAGE;
 #ifdef ALPHALOC_BATTERY_I2C_POWER_PIN
   err = i2c_bus_set_power(false);
   if (err != ESP_OK) {
@@ -254,6 +283,9 @@ bool battery_read_now(void) {
     ESP_LOGI(TAG, "Battery reading unavailable");
 #endif
     return false;
+  }
+  if (percent > 100.0f) {
+    percent = 100.0f; // A full gauge can report slightly more.
   }
   update_status(monitor, voltage, percent, true);
 #if ALPHALOC_VERBOSE

@@ -10,6 +10,8 @@
 
 #define GPS_INTERVAL_MIN_MS 1000U
 #define GPS_INTERVAL_MAX_MS 60000U
+#define MAX_GPS_AGE_MIN_S 5U
+#define MAX_GPS_AGE_MAX_S 86400U
 #define CONFIG_WINDOW_MAX_S 3600U
 
 typedef struct

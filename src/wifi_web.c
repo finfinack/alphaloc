@@ -1,6 +1,7 @@
 #include "wifi_web.h"
 
 #include <ctype.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,8 +13,11 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "gps.h"
 #include "timezone.h"
 #include "web_logo.h"
@@ -29,6 +33,10 @@
 #if ALPHALOC_BATTERY_MONITOR
 #include "battery.h"
 #endif
+
+#define STATUS_LEN 768
+// The page asks for the status every 3 seconds while it is visible.
+#define IN_USE_TIMEOUT_S 30U
 
 static const char *TAG = "wifi_web";
 
@@ -56,6 +64,8 @@ static bool s_started;
 static bool s_wifi_handlers_registered = false;
 static int64_t s_sta_start_us = 0;
 static bool s_ap_active = false;
+static _Atomic uint32_t s_address;        // IPv4 address, 0 for none.
+static _Atomic uint32_t s_last_request_s; // Since boot, 0 for none.
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data);
@@ -95,12 +105,15 @@ static void wifi_cleanup_resources(void) {
   if (s_wifi_handlers_registered) {
     esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                  &wifi_event_handler);
+    esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                 &wifi_event_handler);
     s_wifi_handlers_registered = false;
   }
   esp_event_loop_delete_default();
   s_started = false;
   s_ap_active = false;
   s_sta_retry_count = 0;
+  atomic_store(&s_address, 0);
 }
 
 static void wifi_reconnect_cb(void *arg) {
@@ -144,6 +157,10 @@ static bool start_softap(void) {
     return false;
   }
   s_ap_active = true;
+  esp_netif_ip_info_t ip;
+  if (esp_netif_get_ip_info(s_netif_ap, &ip) == ESP_OK) {
+    atomic_store(&s_address, ip.ip.addr);
+  }
   ESP_LOGI(TAG, "Started AP fallback: ssid=%s", cfg.ap_ssid);
   if (config_ap_pass_is_generated(&cfg)) {
     // Not a log message: release builds drop those, and this is the only way to
@@ -155,12 +172,18 @@ static bool start_softap(void) {
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data) {
+  if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+    const ip_event_got_ip_t *got_ip = (const ip_event_got_ip_t *)event_data;
+    atomic_store(&s_address, got_ip->ip_info.ip.addr);
+    return;
+  }
   if (event_base != WIFI_EVENT) {
     return;
   }
 
   if (event_id == WIFI_EVENT_STA_CONNECTED) {
     s_sta_retry_count = 0;
+    s_sta_start_us = 0;
     ESP_LOGI(TAG, "WiFi STA connected");
     return;
   }
@@ -169,10 +192,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     const wifi_event_sta_disconnected_t *disc =
         (const wifi_event_sta_disconnected_t *)event_data;
     unsigned reason = disc ? (unsigned)disc->reason : 0;
-    int64_t elapsed_ms = 0;
-    if (s_sta_start_us > 0) {
-      elapsed_ms = (esp_timer_get_time() - s_sta_start_us) / 1000;
+    if (!s_ap_active) {
+      atomic_store(&s_address, 0);
     }
+    // A lost connection gets the full time to come back, as at power-on.
+    if (s_sta_start_us == 0) {
+      s_sta_start_us = esp_timer_get_time();
+    }
+    int64_t elapsed_ms = (esp_timer_get_time() - s_sta_start_us) / 1000;
 
     ESP_LOGW(TAG, "WiFi disconnected, reason=%u", reason);
 
@@ -450,18 +477,8 @@ static char *render_zone_options(const char *current) {
   return out;
 }
 
-static esp_err_t handle_root(httpd_req_t *req) {
-  app_config_t cfg;
-  if (!config_get_snapshot(s_cfg, &cfg)) {
-    cfg = *s_cfg;
-    config_validate(&cfg);
-  }
-  const size_t page_len = 10240;
-  char *page = malloc(page_len);
-  if (!page) {
-    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                               "No memory");
-  }
+// Writes the status items, which the page also reloads by itself.
+static bool render_status(char *out, size_t out_len) {
   gps_status_t gps_status = {0};
   char gps_const_str[32] = "n/a";
   if (gps_get_status(&gps_status)) {
@@ -504,6 +521,127 @@ static esp_err_t handle_root(httpd_req_t *req) {
              (double)bat.percent, (double)bat.voltage_v);
   }
 #endif
+  int written = snprintf(
+      out, out_len,
+      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
+      "<span>GPS: %s, %u sats, %s</span></div>"
+      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
+      "<span>Camera: %s, %s</span></div>"
+#if ALPHALOC_BATTERY_MONITOR
+      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
+      "<span>%s</span></div>"
+#endif
+      ,
+      gps_dot_class, gps_lock_str, (unsigned)gps_status.satellites,
+      gps_const_str, cam_dot_class, cam_conn_str, cam_bond_str
+#if ALPHALOC_BATTERY_MONITOR
+      ,
+      bat_dot_class, bat_text
+#endif
+  );
+  return written >= 0 && (size_t)written < out_len;
+}
+
+static void note_request(void) {
+  atomic_store(&s_last_request_s, (uint32_t)(esp_timer_get_time() / 1000000));
+}
+
+static esp_err_t handle_status(httpd_req_t *req) {
+  note_request();
+  char status[STATUS_LEN];
+  if (!render_status(status, sizeof(status))) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "Status too large");
+  }
+  httpd_resp_set_type(req, "text/html");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(req, status);
+}
+
+// The style and script are part of the page's format string, so '%' is doubled.
+// The colours are the page and device themes of the design system.
+#define PAGE_STYLE                                                             \
+  "<style>:root{color-scheme:light dark;--ground:#fff;--surface:#f6f8fb;"      \
+  "--line:#ddd;--ink:#16181b;--muted:#5a6068;--fix:#d0201a;--good:#2e9a44;"    \
+  "--weak:#f0b429;--off:#d9534f;--pairing:#2f6fdb}"                            \
+  "@media(prefers-color-scheme:dark){:root{--ground:#17181b;"                  \
+  "--surface:#25272b;--line:#3d4046;--ink:#f5f4f0;--muted:#a4a8ae;"            \
+  "--fix:#ff3b30;--good:#3ddc5b;--weak:#ffb400;--off:#ff5a52;"                 \
+  "--pairing:#5b93ff}}"                                                        \
+  "*{box-sizing:border-box}"                                                   \
+  "body{font:16px/1.5 Arial,Helvetica,sans-serif;margin:24px auto;"            \
+  "padding:0 16px;max-width:560px;background:var(--ground);color:var(--ink)}"  \
+  "h2{margin:0 0 16px;font-size:20px;font-weight:400;color:var(--muted)}"      \
+  "h2 svg{margin:0 12px -9px 0}" /* Lines up the logo and the text. */         \
+  "h2 path{stroke:var(--ink)}h2 circle{fill:var(--fix)}"                       \
+  ".panel{margin:0 0 16px;padding:8px 12px;border:1px solid var(--line);"      \
+  "border-radius:8px;background:var(--surface)}"                               \
+  "form.panel{display:flex;align-items:center;gap:12px}"                       \
+  "#status{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px}"           \
+  ".statusitem{display:flex;align-items:center;gap:8px}"                       \
+  ".dot{flex:none;width:10px;height:10px;border-radius:50%%}"                  \
+  ".dot-green{background:var(--good)}.dot-red{background:var(--off)}"          \
+  ".dot-blue{background:var(--pairing)}.dot-yellow{background:var(--weak)}"    \
+  ".dot-gray{background:#9aa3af}"                                              \
+  "fieldset{margin:0 0 24px;padding:0;border:0;min-width:0}"                   \
+  "fieldset fieldset{margin:0}legend{padding:0;font-weight:600}"               \
+  "label{display:block;margin:12px 0 0}"                                       \
+  "input,select,button{font:inherit;color:inherit;background:var(--ground);"   \
+  "border:1px solid var(--muted);border-radius:4px;padding:8px}"               \
+  "input,select{display:block;width:100%%;margin-top:4px}"                     \
+  "input[type=checkbox]{display:inline;width:auto;margin:0 8px 0 0}"           \
+  "input:disabled{opacity:.5}"                                                 \
+  ":focus-visible{outline:2px solid var(--ink);outline-offset:1px}"            \
+  "button{padding:8px 16px;cursor:pointer}</style>"
+
+// Shows the manual offsets only when they are used, reloads the status and
+// restarts the device without leaving the page. The form works without it.
+#define PAGE_SCRIPT                                                            \
+  "<script>"                                                                   \
+  "const d=document,f=d.forms.settings,r=d.forms.restart,"                     \
+  "m=d.getElementById('manual'),s=d.getElementById('status');"                 \
+  "let restarted=false;"                                                       \
+  "onpageshow=f.tz_rule.onchange=()=>{"                                        \
+  "m.hidden=m.disabled=f.tz_rule.value!=''};"                                  \
+  "async function poll(){if(!d.hidden){"                                       \
+  "const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);"            \
+  "try{const a=await fetch('/status',{signal:c.signal});"                      \
+  "if(!a.ok)throw 0;const h=await a.text();"                                   \
+  "if(restarted)location.replace('/');s.innerHTML=h}"                          \
+  "catch(e){s.textContent='No connection. Settings are only available for a "  \
+  "while after power-on.'}clearTimeout(t)}setTimeout(poll,3000)}"              \
+  "setTimeout(poll,3000);"                                                     \
+  "if(r)r.onsubmit=async e=>{e.preventDefault();"                              \
+  "try{const a=await fetch('/restart',{method:'POST'});if(!a.ok)throw 0;"      \
+  "r.textContent='Restarting. This page reloads when AlphaLoc is back on "     \
+  "this network.';setTimeout(()=>restarted=true,2000)}"                        \
+  "catch(e){r.append(' Restart failed.')}}"                                    \
+  "</script>"
+
+static esp_err_t handle_root(httpd_req_t *req) {
+  note_request();
+  app_config_t cfg;
+  if (!config_get_snapshot(s_cfg, &cfg)) {
+    cfg = *s_cfg;
+    config_validate(&cfg);
+  }
+  const size_t page_len = 12288;
+  char *page = malloc(page_len);
+  if (!page) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "No memory");
+  }
+  char status[STATUS_LEN];
+  if (!render_status(status, sizeof(status))) {
+    free(page);
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "Status too large");
+  }
+  // handle_save() redirects to "/?saved".
+  char query[8];
+  bool saved =
+      httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+      strcmp(query, "saved") == 0;
   char camera_name[CONFIG_STR_MAX_32 * 6];
   char camera_mac[CONFIG_STR_MAX_18 * 6];
   char wifi_ssid[CONFIG_STR_MAX_32 * 6];
@@ -524,75 +662,72 @@ static esp_err_t handle_root(httpd_req_t *req) {
       page, page_len,
       "<!doctype html><html><head><meta charset=\"utf-8\">"
       "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-      "<title>AlphaLoc Config</title>" WEB_ICON
-      "<style>body{font-family:Arial,sans-serif;margin:24px;max-width:560px;}"
-      "h2{margin:0 0 16px;font-size:20px;font-weight:400;color:#5a6068;}"
-      "h2 svg{margin:0 12px -9px 0;}"  // Lines up the logo and the text.
-      ".statusbar{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;"
-      "margin:10px 0 16px;padding:8px 10px;border:1px solid #ddd;border-radius:8px;"
-      "background:#f6f8fb;font-size:14px;}"
-      ".statuslabel{font-weight:600;margin-right:2px;}"
-      ".statusitem{display:flex;align-items:center;gap:6px;white-space:nowrap;}"
-      ".dot{width:10px;height:10px;border-radius:50%%;display:inline-block;}"
-      ".dot-green{background:#2e9a44;}.dot-red{background:#d9534f;}.dot-blue{background:#2f6fdb;}"
-      ".dot-yellow{background:#f0b429;}.dot-gray{background:#9aa3af;}"
-      "label{display:block;margin:12px 0 "
-      "4px;}input,select{width:100%%;padding:8px;margin-bottom:8px;}"
-      "input[type=checkbox]{width:auto;margin:0 6px 0 0;}button{"
-      "padding:10px 14px;}</style>"
+      "<title>AlphaLoc Config</title>" WEB_ICON PAGE_STYLE
       "</head><body><h2>" WEB_LOGO "Config</h2>"
-      "<div class=\"statusbar\">"
-      "<span class=\"statuslabel\">Status</span>"
-      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>GPS: %s, %u sats, %s</span></div>"
-      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>Camera: %s, %s</span></div>"
-#if ALPHALOC_BATTERY_MONITOR
-      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>%s</span></div>"
-#endif
-      "</div>"
-      "<form method=\"POST\" action=\"/save\">"
-      "<label>Camera name prefix</label><input name=\"cam_name\" value=\"%s\">"
-      "<label>Camera MAC prefix</label><input name=\"cam_mac\" value=\"%s\">"
-      "<label>Time zone (daylight saving is automatic)</label>"
-      "<select name=\"tz_rule\">%s</select>"
-      "<label>Manual TZ offset (minutes, only with Manual offsets)</label>"
-      "<input name=\"tz\" value=\"%d\">"
-      "<label>Manual DST offset (minutes, only with Manual offsets)</label>"
-      "<input name=\"dst\" value=\"%d\">"
-      "<label>WiFi SSID (STA)</label><input name=\"wifi_ssid\" value=\"%s\">"
-      "<label>New WiFi pass (STA)</label><input name=\"wifi_pass\" "
-      "autocomplete=\"off\" placeholder=\"%s\">"
-      "<label><input type=\"checkbox\" name=\"wifi_pass_clear\" value=\"1\">"
-      "No WiFi pass (open network)</label>"
-      "<label>AP SSID</label><input name=\"ap_ssid\" value=\"%s\">"
-      "<label>New AP pass (at least 8 characters)</label>"
-      "<input name=\"ap_pass\" autocomplete=\"off\" placeholder=\"%s\">"
-      "<label><input type=\"checkbox\" name=\"ap_pass_clear\" value=\"1\">"
-      "No AP pass (anyone nearby can join)</label>"
-      "<label>Max GPS age (seconds)</label><input name=\"max_age_s\" "
-      "value=\"%u\">"
-      "<label>Send interval (seconds, %u to %u)</label>"
-      "<input name=\"interval_s\" value=\"%u\">"
-      "<label>Config window after power-on (seconds, %u to %u)</label>"
-      "<input name=\"cfg_win_s\" value=\"%u\">"
-      "<button type=\"submit\">Save</button>"
-      "</form>"
-      "<p>Reboot the device after saving to apply network and "
-      "config window changes.</p>"
-      "</body></html>",
-      gps_dot_class, gps_lock_str, (unsigned)gps_status.satellites,
-      gps_const_str, cam_dot_class, cam_conn_str, cam_bond_str,
-#if ALPHALOC_BATTERY_MONITOR
-      bat_dot_class, bat_text,
-#endif
-      camera_name, camera_mac, zone_options, (int)cfg.tz_offset_min,
-      (int)cfg.dst_offset_min,
-      wifi_ssid, wifi_pass_hint, ap_ssid, ap_pass_hint,
-      (unsigned)cfg.max_gps_age_s, GPS_INTERVAL_MIN_MS / 1000,
-      GPS_INTERVAL_MAX_MS / 1000, (unsigned)(cfg.gps_interval_ms / 1000),
-      CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S, (unsigned)cfg.config_window_s);
+      "%s"
+      "<div class=\"panel\" id=\"status\">%s</div>"
+      "<form name=\"settings\" method=\"POST\" action=\"/save\">"
+      "<fieldset><legend>Camera</legend>"
+      "<label>Name prefix<input name=\"cam_name\" maxlength=\"%d\" "
+      "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
+      "<label>MAC prefix<input name=\"cam_mac\" maxlength=\"%d\" "
+      "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
+      "</fieldset>"
+      "<fieldset><legend>Time</legend>"
+      "<label>Time zone (daylight saving is automatic)"
+      "<select name=\"tz_rule\">%s</select></label>"
+      "<fieldset id=\"manual\">"
+      "<label>Manual TZ offset (minutes)<input name=\"tz\" type=\"number\" "
+      "min=\"-1440\" max=\"1440\" required value=\"%d\"></label>"
+      "<label>Manual DST offset (minutes)<input name=\"dst\" type=\"number\" "
+      "min=\"-1440\" max=\"1440\" required value=\"%d\"></label>"
+      "</fieldset></fieldset>"
+      "<fieldset><legend>WiFi</legend>"
+      "<label>Network name<input name=\"wifi_ssid\" maxlength=\"%d\" "
+      "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
+      "<label>New network password<input name=\"wifi_pass\" maxlength=\"%d\" "
+      "autocapitalize=\"off\" spellcheck=\"false\" autocomplete=\"off\" "
+      "placeholder=\"%s\"></label>"
+      "<label><input type=\"checkbox\" name=\"wifi_pass_clear\" value=\"1\" "
+      "onchange=\"wifi_pass.disabled=checked\">"
+      "No network password (open network)</label>"
+      "<label>Hotspot name<input name=\"ap_ssid\" maxlength=\"%d\" "
+      "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
+      "<label>New hotspot password (at least 8 characters)"
+      "<input name=\"ap_pass\" minlength=\"8\" maxlength=\"%d\" "
+      "autocapitalize=\"off\" spellcheck=\"false\" autocomplete=\"off\" "
+      "placeholder=\"%s\"></label>"
+      "<label><input type=\"checkbox\" name=\"ap_pass_clear\" value=\"1\" "
+      "onchange=\"ap_pass.disabled=checked\">"
+      "No hotspot password (anyone nearby can join)</label>"
+      "</fieldset>"
+      "<fieldset><legend>Advanced</legend>"
+      "<label>Max GPS age (seconds, %u to %u)<input name=\"max_age_s\" "
+      "type=\"number\" inputmode=\"numeric\" min=\"%u\" max=\"%u\" required "
+      "value=\"%u\"></label>"
+      "<label>Send interval (seconds, %u to %u)<input name=\"interval_s\" "
+      "type=\"number\" inputmode=\"numeric\" min=\"%u\" max=\"%u\" required "
+      "value=\"%u\"></label>"
+      "<label>Config window after power-on (seconds, %u to %u)"
+      "<input name=\"cfg_win_s\" type=\"number\" inputmode=\"numeric\" "
+      "min=\"%u\" max=\"%u\" required value=\"%u\"></label>"
+      "</fieldset>"
+      "<button>Save</button></form>" PAGE_SCRIPT "</body></html>",
+      saved ? "<form class=\"panel\" name=\"restart\" method=\"POST\" "
+              "action=\"/restart\">Saved. WiFi and config window changes apply "
+              "after a restart. <button>Restart</button></form>"
+            : "",
+      status, CONFIG_STR_MAX_32 - 1, camera_name, CONFIG_STR_MAX_18 - 1,
+      camera_mac, zone_options, (int)cfg.tz_offset_min, (int)cfg.dst_offset_min,
+      CONFIG_STR_MAX_32 - 1, wifi_ssid, CONFIG_STR_MAX_64 - 1, wifi_pass_hint,
+      CONFIG_STR_MAX_32 - 1, ap_ssid, CONFIG_STR_MAX_64 - 1, ap_pass_hint,
+      MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S, MAX_GPS_AGE_MIN_S,
+      MAX_GPS_AGE_MAX_S, (unsigned)cfg.max_gps_age_s,
+      GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
+      GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
+      (unsigned)(cfg.gps_interval_ms / 1000), CONFIG_WINDOW_MIN_S,
+      CONFIG_WINDOW_MAX_S, CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S,
+      (unsigned)cfg.config_window_s);
   free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);
@@ -601,6 +736,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
   }
 
   httpd_resp_set_type(req, "text/html");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   esp_err_t res = httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
   free(page);
   return res;
@@ -766,9 +902,23 @@ static esp_err_t handle_save(httpd_req_t *req) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                "Save failed");
   }
+  httpd_resp_set_status(req, "303 See Other");
+  httpd_resp_set_hdr(req, "Location", "/?saved");
+  return httpd_resp_sendstr(req, "Saved.\n");
+}
+
+static esp_err_t handle_restart(httpd_req_t *req) {
+  if (!is_same_origin(req)) {
+    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                               "Request from another website");
+  }
   httpd_resp_set_type(req, "text/plain");
-  return httpd_resp_sendstr(req, "Saved. Reboot to apply WiFi and config window "
-                                 "changes.\n");
+  esp_err_t err = httpd_resp_sendstr(req, "Restarting.\n");
+  if (err == ESP_OK) {
+    vTaskDelay(pdMS_TO_TICKS(500)); // Let the answer reach the browser.
+    esp_restart();
+  }
+  return err;
 }
 
 void wifi_web_start(app_config_t *cfg) {
@@ -781,6 +931,9 @@ void wifi_web_start(app_config_t *cfg) {
   ESP_ERROR_CHECK(esp_event_loop_create_default());
   ESP_ERROR_CHECK(
       esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                 &wifi_event_handler, NULL));
+  ESP_ERROR_CHECK(
+      esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                  &wifi_event_handler, NULL));
   s_wifi_handlers_registered = true;
   s_netif_sta = esp_netif_create_default_wifi_sta();
@@ -853,15 +1006,15 @@ void wifi_web_start(app_config_t *cfg) {
     return;
   }
 
-  httpd_uri_t root = {
-      .uri = "/", .method = HTTP_GET, .handler = handle_root, .user_ctx = NULL};
-  httpd_uri_t save = {.uri = "/save",
-                      .method = HTTP_POST,
-                      .handler = handle_save,
-                      .user_ctx = NULL};
-  err = httpd_register_uri_handler(s_server, &root);
-  if (err == ESP_OK) {
-    err = httpd_register_uri_handler(s_server, &save);
+  static const httpd_uri_t k_routes[] = {
+      {.uri = "/", .method = HTTP_GET, .handler = handle_root},
+      {.uri = "/status", .method = HTTP_GET, .handler = handle_status},
+      {.uri = "/save", .method = HTTP_POST, .handler = handle_save},
+      {.uri = "/restart", .method = HTTP_POST, .handler = handle_restart},
+  };
+  for (size_t i = 0; err == ESP_OK && i < sizeof(k_routes) / sizeof(k_routes[0]);
+       ++i) {
+    err = httpd_register_uri_handler(s_server, &k_routes[i]);
   }
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "HTTP route registration failed: %s", esp_err_to_name(err));
@@ -879,4 +1032,19 @@ void wifi_web_stop(void) {
   }
   wifi_cleanup_resources();
   ESP_LOGI(TAG, "WiFi web stopped");
+}
+
+bool wifi_web_in_use(void) {
+  uint32_t last = atomic_load(&s_last_request_s);
+  return last != 0 &&
+         (uint32_t)(esp_timer_get_time() / 1000000) - last < IN_USE_TIMEOUT_S;
+}
+
+void wifi_web_get_address(char *out, size_t out_len) {
+  esp_ip4_addr_t ip = {.addr = atomic_load(&s_address)};
+  if (ip.addr == 0) {
+    out[0] = '\0';
+  } else {
+    snprintf(out, out_len, IPSTR, IP2STR(&ip));
+  }
 }

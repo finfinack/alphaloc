@@ -54,6 +54,7 @@ static const glyph_t GLYPHS[] = {
     {'8', {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}},
     {'9', {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}},
     {'%', {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03}},
+    {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}},
     {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
     {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
@@ -215,12 +216,13 @@ void display_render_status(const display_status_t *status, int dx, int dy,
 
 #else
 
-#define ROW_HEIGHT 20
+#define ROW_HEIGHT 18
 #define ROW_TOP 4
 #define TEXT_SCALE 2
 #define DOT_SIZE 10
 #define DOT_LEFT 4
 #define TEXT_LEFT 22
+#define ADDRESS_TOP 112
 
 static void draw_dot(uint8_t *frame, int left, int top, color_t color) {
   // Compare in half pixels from the centre, to keep the circle symmetric.
@@ -298,6 +300,7 @@ void display_render_status(const display_status_t *status, int dx, int dy,
   format_wifi(status, line);
   draw_row(frame, 5, dx, dy, status->wifi_on ? COLOR_PAIRING : COLOR_UNKNOWN,
            line);
+  draw_text(frame, TEXT_LEFT + dx, ADDRESS_TOP + dy, 1, status->wifi_address);
 }
 
 #endif

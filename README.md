@@ -33,6 +33,9 @@ You can easily adapt it to other ESP32 boards by modifying `platformio.ini`.
 Do not press button B on a stacked OLED FeatherWing: it connects the status LED
 pin (6) to ground.
 
+These builds also run without the display. Connect or remove it with the power
+off; AlphaLoc looks for it once at start.
+
 Connect VCC to 3.3 V and GND to ground. Only the OLED FeatherWing has been
 tested on hardware so far.
 
@@ -121,8 +124,8 @@ With a display, each line shows a label and its status:
 | `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
 | `SAT` | Satellites in use. |
 | `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). The dot is red once the position is too old to be sent (**Max GPS Age**). |
-| `BAT` | Battery level, or `--` without a reading. |
-| `WIFI` | `ON` while the settings can be changed. |
+| `BAT` | Battery level, or `--` without a battery or reading. |
+| `WIFI` | `ON` while the settings can be changed. The 1.5" display shows the address of the web page below it. |
 
 The 0.49" display has room for four lines. It shows `AGE` instead of `SAT` while
 there is no fix, and `WIFI` instead of `BAT` while WiFi is on.
@@ -134,7 +137,7 @@ picture moves by a few pixels over time to limit burn-in.
 
 > **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to device settings including WiFi passwords. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
-On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`).
+On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). WiFi stays on longer while the web page is open in a visible browser tab, up to one hour after power-on. During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`).
 
 BLE configuration uses a separate connection from the camera. After a config
 client disconnects, AlphaLoc advertises again while the configuration window
@@ -151,8 +154,8 @@ remains open.
 | **Time Zone** | Your time zone. Daylight saving is applied automatically. Choose "Manual offsets" to use the two values below instead. | Central Europe |
 | **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). Only used with manual offsets. | `60` |
 | **DST Offset** | Daylight Savings Time offset in minutes. Only used with manual offsets. | `0` |
-| **WiFi SSID/Pass** | Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
-| **AP SSID/Pass** | Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
+| **WiFi SSID/Pass** | Network name and password on the web page. Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
+| **AP SSID/Pass** | Hotspot name and password on the web page. Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. Minimum 5 seconds. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
 | **Config Window** | How long (seconds) settings can be changed after power-on, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
@@ -160,6 +163,10 @@ remains open.
 In the web interface, clearing a camera prefix removes that filter. Empty WiFi
 and AP SSIDs keep their existing names. Saved passwords are never shown: an empty
 password field keeps the current one, and the checkbox below it removes it.
+
+The page follows the light or dark mode of your phone or computer and updates the
+status by itself. After saving, it offers a restart, which WiFi and config window
+changes need. Anyone who can open the page can also restart the device.
 
 When updating from a version without the time zone setting, saved TZ and DST
 offsets other than `60`/`60` (the old default) are kept as manual offsets.
@@ -173,7 +180,9 @@ AlphaLoc tries to connect to the configured WiFi as a client:
 - **Default Password**: `changeme`
 - **IP**: assigned via DHCP
 
-If it can't connect to the WiFi, it starts an access point itself:
+If it can't connect to the WiFi within about 15 seconds, at power-on or after
+losing the connection, it starts an access point itself and keeps it until the
+next restart:
 
 - **SSID**: `AlphaLoc`
 - **Password**: generated on first boot, see below
@@ -408,8 +417,10 @@ I2C temperature mode with a fixed 25°C assumption, so percentage accuracy
 depends on pack calibration and temperature. See the
 [LC709203F datasheet](https://cdn-learn.adafruit.com/assets/assets/000/094/597/original/LC709203F-D.PDF).
 The [Feather schematic](https://github.com/adafruit/Adafruit-Feather-ESP32-S3-PCB/blob/main/Adafruit%20ESP32-S3%208MB%20No%20PSRAM.sch)
-has no dedicated battery-presence signal: voltage on the charger's battery
-terminal can still produce a reading with no battery connected.
+has no dedicated battery-presence signal. Without a battery, the gauge measures
+the charger instead. This reads higher than a battery can (above 4.25 V), so
+AlphaLoc treats it as no battery. A wrong reading can show for the first 10
+seconds after power-on.
 
 **Security Best Practices:**
 - Keep `ALPHALOC_BLE_CONFIG=0` in production builds

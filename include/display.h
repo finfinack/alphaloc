@@ -63,6 +63,7 @@ typedef struct {
   bool battery_known;
   uint8_t battery_percent;
   bool wifi_on;
+  char wifi_address[16]; // Only the 128x128 display shows it.
 } display_status_t;
 
 // Returns false if the display does not respond. Call from the task that uses

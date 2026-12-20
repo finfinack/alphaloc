@@ -93,8 +93,7 @@ bool display_panel_init(void) {
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "No answer at address 0x%02x: %s", ALPHALOC_DISPLAY_I2C_ADDR,
              esp_err_to_name(err));
-    esp_lcd_panel_io_del(s_io);
-    s_io = NULL;
+    // Keep s_io: deleting it aborts if the battery task is using the bus.
     return false;
   }
   return true;

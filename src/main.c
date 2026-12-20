@@ -135,6 +135,11 @@ static void config_window_task(void *arg) {
   ble_config_server_stop();
 #endif
 #if ALPHALOC_WIFI_WEB
+  // Do not switch off while someone is changing settings.
+  for (uint32_t s = cfg_snapshot.config_window_s;
+       s < CONFIG_WINDOW_MAX_S && wifi_web_in_use(); ++s) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
   wifi_web_stop();
 #endif
   atomic_store(&s_config_window_active, false);
@@ -144,6 +149,9 @@ static void config_window_task(void *arg) {
 #if ALPHALOC_BATTERY_MONITOR
 static void battery_task(void *arg) {
   (void)arg;
+  battery_read_now();
+  // Without a battery, the voltage can look normal just after power-on.
+  vTaskDelay(pdMS_TO_TICKS(10000));
   battery_read_now();
   while (true) {
     vTaskDelay(pdMS_TO_TICKS(60000));
@@ -285,13 +293,14 @@ static void fill_display_status(const app_config_t *cfg,
   battery_status_t bat = {0};
   if (battery_get_status(&bat) && bat.valid) {
     status->battery_known = true;
-    // A full gauge can report slightly more than 100%.
-    status->battery_percent =
-        bat.percent > 100.0f ? 100 : (uint8_t)bat.percent;
+    status->battery_percent = (uint8_t)bat.percent;
   }
 #endif
 
   status->wifi_on = atomic_load(&s_config_window_active);
+#if ALPHALOC_WIFI_WEB
+  wifi_web_get_address(status->wifi_address, sizeof(status->wifi_address));
+#endif
 }
 
 static void display_task(void *arg) {

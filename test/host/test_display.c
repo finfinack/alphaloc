@@ -130,6 +130,13 @@ int main(int argc, char **argv) {
   wifi.wifi_on = true;
   check_shift("wifi", &wifi);
   check_differs("wifi", &widest, &wifi);
+  strcpy(wifi.wifi_address, "255.255.255.255");
+  check_shift("wifi address", &wifi);
+#if ALPHALOC_DISPLAY_SSD1351
+  display_status_t no_address = wifi;
+  no_address.wifi_address[0] = '\0';
+  check_differs("wifi address", &wifi, &no_address);
+#endif
 
   if (argc > 1) {
     display_status_t typical = {
@@ -140,6 +147,8 @@ int main(int argc, char **argv) {
         .position_age_s = 1,
         .battery_known = true,
         .battery_percent = 84,
+        .wifi_on = true,
+        .wifi_address = "192.168.4.1",
     };
     display_render_status(&typical, 0, 0, s_frame);
     write_ppm(argv[1]);
