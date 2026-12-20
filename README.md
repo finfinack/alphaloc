@@ -55,7 +55,8 @@ The following is a parts list of what I ended up with.
 
 ### Models
 
-The current cases stand upright and fit the 0.49" or the 1.5" RGB display. Start
+The upright cases fit the 0.49" OLED, the 1.5" RGB display or the
+[stacked 128×32 OLED FeatherWing](models/v3/README.md#wing-assembly). Start
 with the [print files and assembly guide](models/v3/README.md). There is
 also a [version with a battery](models/v3/battery/README.md) for the 1.5"
 display.

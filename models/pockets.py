@@ -15,9 +15,9 @@ FLANGE = 5.5  # distance from outside wall to inside face of keeper
 class PocketCase(RetainedCase):
     deep_snaps = True
 
-    def radio_guides(self, body):
+    def radio_guides(self, body, start=RADIO_Y):
         """A continuous pocket, open over the solder joint and cable exit."""
-        y = RADIO_Y - END_GAP
+        y = start - END_GAP
         length = RADIO_LENGTH + 2*END_GAP
         z = self.radio_floor
         rail = box(WALL, y-1.45, BACK, SLOT+1.4, length+2.9, self.tray-1-BACK)
@@ -51,6 +51,9 @@ class PocketCase(RetainedCase):
             body = join(body, box(self.width-FLANGE-FIT-1.35, y, BACK,
                                   1.35, 3.1, self.tray-BACK))
 
+        return self.patch_guides(body)
+
+    def patch_guides(self, body):
         # Complete the split GPS shelf with two open-ended channels. Keep
         # the 7 mm centre relief open for the feed all the way to the floor.
         y = self.patch_y
@@ -106,7 +109,9 @@ class PocketCase(RetainedCase):
 
     def check_release(self, parts, gauges):
         """Check each rigid catch locally, without predicting printed spring force."""
-        obstacles = {"Frame": parts["Frame"], **gauges}
+        obstacles = dict(gauges)
+        if "Frame" in parts:
+            obstacles["Frame"] = parts["Frame"]
         for side, y in self.clips():
             if side < 0:
                 continue

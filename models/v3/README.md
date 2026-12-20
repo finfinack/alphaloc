@@ -1,8 +1,9 @@
 # AlphaLoc upright v3
 
-The [assembly and wiring guide](AlphaLoc-assembly.pdf) covers both models.
+The [assembly and wiring guide](AlphaLoc-assembly.pdf) covers Compact and RGB.
 Pages 5, 9 and 10 show the antenna pockets, display clips and cable keeper.
 The mounts need no adhesive, shims or threaded inserts.
+For the smaller USB-only stack, follow [Wing assembly](#wing-assembly).
 
 For the optional [RGB battery prototype](battery/README.md), use its own
 plate and assembly notes. It keeps the USB cable and adds a protected
@@ -13,24 +14,69 @@ switch guards and uses a different lid and frame.
 
 | Print | Contents |
 |---|---|
+| [Wing](wing.3mf) | 128×32 OLED FeatherWing, direct USB-C, 39.5 × 70.5 × 38.5 mm · [STEP](wing.step) |
 | [Compact](compact.3mf) | 0.49-inch Waveshare OLED, 45 × 92 × 38 mm · [STEP](compact.step) |
 | [RGB](rgb.3mf) | 1.5-inch Waveshare OLED, 50 × 96 × 39.5 mm · [STEP](rgb.step) |
-| [Combined](combined.3mf) | Both complete cases with the v2 Bambu Studio layout and filament assignments |
+| [Combined](combined.3mf) | Compact and RGB with the v2 Bambu Studio layout and filament assignments |
 | [Battery RGB, 65 mm](battery/rgb-battery-65.3mf) | Slide switch and Ø18.4 × 65 mm pack |
 | [Battery RGB, 69 mm](battery/rgb-battery.3mf) | Slide switch and Ø19 × 69 mm pack allowance |
 
-Each v3 base needs its matching v3 keeper.
+Wing has a direct USB-C opening. The other bases need their matching keepers.
 The Compact keeper measures 27.7 mm along the slide direction and the RGB
 keeper measures 29.2 mm. Use the shorter one with Compact.
 
+## Wing assembly
+
+Print just [wing.3mf](wing.3mf) at 100% in the supplied orientations.
+It contains the base and lid with two flush inlays. If you printed the
+70.5 mm long, 33.5 mm deep Wing, **reprint only the base**. Its lid fits
+the deeper base. The older 90 mm Wing uses a different lid.
+The headers support both Wings. This is a first-fit prototype.
+
+![Four assembly stages from the S3 and antennas to the closed Wing case](wing.png)
+
+1. **Check the stack unpowered.** Use sockets on the S3, stacking headers
+   on the Ultimate GPS and male headers on the OLED. Allow space above the
+   GPS ceramic, coax plug and solder joints. The closed lid sits 31.5 mm
+   above the S3 mounting pads. The measured 32 mm stack includes the lower
+   pins. Assuming they project 2 mm below the S3, that leaves 1.5 mm of
+   lid clearance. Check that the highest point, including buttons and solder,
+   is at most 31 mm from the underside of the S3 PCB. Leave all
+   buttons covered and free. **Button B grounds GPIO 6**, which AlphaLoc
+   drives for the status LED. Separate the boards before installation.
+2. **Fit the two antennas.** Slide the P5445 into the left pocket with its
+   backing against the wall and solder facing inward toward the USB end.
+   Connect it to the S3 w.FL socket before stacking. Slide the 25 × 25 × 8 mm
+   GPS patch into the top channels, ceramic toward the sky, lead through the
+   centre gap. Check that the patch is a [3 V active antenna](https://learn.adafruit.com/adafruit-ultimate-gps-featherwing/antenna-options)
+   compatible with the GPS Wing's u.FL input. The lid caps both pockets.
+3. **Mount the S3 without the cable.** Trim header tails to at most 2.3 mm
+   for the 2.6 mm gap underneath. Lower the board about 1 mm toward the
+   GPS end from its final position so the socket clears the end wall.
+   Slide it toward USB until the socket enters the 13 × 5.5 mm opening
+   and the screw holes line up. Start with two diagonally opposite
+   2 × 5 mm screws for plastic in the 1.7 mm pilots. Check the heads clear
+   the radio module and headers. Test the unplugged cable for full seating
+   before fitting the Wings. Stop if the plug presses against the case.
+4. **Stack and close.** Fit the GPS Wing, connect the patch, then seat
+   the OLED evenly. Keep excess coax clear of the headers and latches.
+   Hook the left edge first and snap the right side shut. Stop if closing
+   presses the display or any button. The window follows the [OLED active
+   area](https://github.com/adafruit/Adafruit-OLED-FeatherWing-PCB).
+   Carry GPS end up and turn the case sideways to read the screen.
+   Use the `esp32s3-oledwing` build with GPS over UART and OLED over I²C.
+5. **Connect USB-C from outside.** The angled end can run along the bottom.
+   The port has no internal strain relief. Secure the cable to the bag
+   with a slack loop and keep the weight of the case off the plug.
+
 ## Reprint only the lid
 
-All five plates include the deeper catches. Open the matching case
+All plates include the deeper catches. Open the matching case
 and print only the lid group, keeping the lettering and dot together
 with the lid. In the combined project choose **RGB lid** or **Compact lid**.
 Both battery lengths use the same 56 mm lid.
 
-The two snaps on the USB cable side engage 0.9 mm into the wall instead
+The two snaps on the right side engage 0.9 mm into the wall instead
 of 0.6 mm. The left hooks, arm thickness and 0.3 mm vertical clearance
 stay the same. Existing bases and frames need no changes.
 
@@ -43,7 +89,7 @@ with the frame installed to check for interference.
 
 Retention force still needs a physical test.
 
-## Check the fit
+## Check the Compact and RGB fit
 
 Print at 100% with the same filament and settings as the cases. For the
 combined project, check the X1 Carbon profile and filament mapping before
@@ -75,10 +121,11 @@ CAD checks and slicer previews cannot establish grip or durability.
 
 ## Rebuild
 
-Run [pockets.py](../pockets.py) with the [FreeCAD setup](../README.md#rebuild).
-It generates the Compact and RGB plates and STEP files. Use
+Run [wing.py](../wing.py) with FreeCAD's Python to rebuild Wing.
+Run [pockets.py](../pockets.py) for the Compact and RGB plates and STEP files. Use
 [battery.py](../battery.py) for both battery cases. Add `--extras` only
 if you want the fit and upgrade plates or the saddle sample.
-Both scripts check interference, latch release, insertion paths, keeper travel and mesh
-integrity. The Bambu Studio project and illustrated guide are separate
+All three scripts check interference, latch release, insertion paths and mesh
+integrity. Wing checks the USB-C opening. The other models check keeper travel.
+The Bambu Studio project and illustrated guide are separate
 exports. Refresh them after changing geometry.

@@ -72,7 +72,7 @@ def join(body, *extra):
 def logo(cx, y, z, width=None, dot_diameter=None):
     """Extrude the design system paths, keeping the inlay depth constant."""
     art = OUT / "lid-inlay-30mm.svg"
-    source = OUT.parents[1] / "design" / "case" / art.name
+    source = OUT.parent / "design" / "case" / art.name
     if source.exists() and source.read_bytes() != art.read_bytes():
         raise ValueError(f"Refresh {art} from {source} before rebuilding")
     svg = ET.parse(art).getroot()
@@ -153,10 +153,8 @@ class Case:
         flange = box(w-6.5, CABLE_Y-5.7, CABLE_Z, 6.5-WALL-FIT, 11.4, self.depth-2.3-CABLE_Z)
         return join(neck, flange).cut(self.groove()).removeSplitter()
 
-    def shell(self):
-        w, h, d = self.width, self.height, self.depth
-        outer = rim(rounded(0, 0, 0, w, h, self.seam, 4.5), 0)
-        body = outer.cut(rounded(WALL, WALL, BACK, w-2*WALL, h-2*WALL, d, 2.3))
+    def usb_bay(self, body):
+        w, d = self.width, self.depth
         # Entry slit lets a terminated cable drop in without threading a plug.
         body = body.cut(box(w-3, CABLE_Y-4.75, CABLE_Z, 4, 9.5, d))
         bed = box(w-7, CABLE_Y-6, BACK, 7, 12, CABLE_Z-BACK)
@@ -164,7 +162,13 @@ class Case:
         # Guide the inner flange at both ends.
         for y in (CABLE_Y-7.6, CABLE_Y+6):
             body = join(body, box(w-6.5, y, BACK, 4.5, 1.6, self.tray-BACK))
-        body = self.mounts(body)
+        return body
+
+    def shell(self):
+        w, h, d = self.width, self.height, self.depth
+        outer = rim(rounded(0, 0, 0, w, h, self.seam, 4.5), 0)
+        body = outer.cut(rounded(WALL, WALL, BACK, w-2*WALL, h-2*WALL, d, 2.3))
+        body = self.mounts(self.usb_bay(body))
 
         # Antenna stands perpendicular to the display. Bond its PCB underside
         # to the split shelf. Central slot clears the coax and feed point.
@@ -271,8 +275,11 @@ class Case:
 
     def build(self, logo_width=None, dot_diameter=None):
         lid, word, dot = self.lid(logo_width, dot_diameter)
-        pieces = dict(Base=self.shell(), Frame=self.carrier(), Keeper=self.keeper(),
-                      Lid=lid, AlphaLoc=word, Dot=dot)
+        pieces = {"Base": self.shell()}
+        for name, part in (("Frame", self.carrier()), ("Keeper", self.keeper())):
+            if part is not None:
+                pieces[name] = part
+        pieces.update(Lid=lid, AlphaLoc=word, Dot=dot)
         gauges = self.envelopes()
         for name, obj in pieces.items():
             print(self.name, name, len(obj.Solids), round(obj.Volume, 1), "mm³")
