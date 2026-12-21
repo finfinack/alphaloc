@@ -289,7 +289,7 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         break;
       case FIELD_MAX_GPS_AGE: {
         uint32_t max_age = 0;
-        if (!parse_u32_field(buf, 86400, &max_age)) {
+        if (!parse_u32_field(buf, MAX_GPS_AGE_MAX_S, &max_age)) {
           return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         }
         cfg.max_gps_age_s = max_age;

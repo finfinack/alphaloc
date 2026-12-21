@@ -97,15 +97,16 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
 **Sequence:** [Camera Status] -> [GPS Status] -> [Battery Status] -> [WiFi Status] -> [Sleep]
 
 1.  **First Flash: Camera Connection**
-    *   🟢 **Green**: Connected to camera, bonded, and location is on.
+    *   🟢 **Green**: Connected to camera, bonded, and the camera receives locations.
+    *   🩵 **Cyan**: Connected, bonded and ready, but no location was sent recently, for example because there is no GPS fix yet.
     *   🟡 **Yellow**: Connected and bonded, but the camera does not accept locations. Normal for a few seconds after connecting. If it stays yellow, check that **Location Info. Link Set.** is on and that no phone is sending locations to the camera.
     *   🔵 **Blue**: Connected to camera but not bonded yet.
     *   🔴 **Red**: Not connected.
 2.  **Second Flash: GPS Fix**
     *   🟢 **Green**: Good GPS fix.
-    *   🟡 **Yellow**: Weak GPS fix (HDOP above 5 or fewer than 4 satellites). It is still sent, but can be off by tens of meters or more.
+    *   🟡 **Yellow**: Weak GPS fix (HDOP above 5 or fewer than 4 satellites). It is still sent, but can be off by tens of meters or more. Also: no fix right now, but the last position is still sent (up to **Max GPS Age**).
     *   🟣 **Violet**: *Fake* GPS fix (injected when `ALPHALOC_FAKE_GPS=1`).
-    *   🔴 **Red**: No fix (searching for satellites).
+    *   🔴 **Red**: No position to send (searching for satellites, or no data from the GPS module for 5 seconds, and no recent position).
 3.  **Third Flash: Battery Level (Optional)**
     *   Skipped when the battery monitor has no valid reading.
     *   🟢 **Green**: > 50%
@@ -119,7 +120,8 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
 **Example**:
 *   🔴-🔴-🟢-🔵: No camera, no GPS, battery good, config mode active (just turned on).
 *   🔵-🟢-🟡-⚫: Camera connected (not bonded yet), GPS fixed, battery medium, normal operation (config closed).
-*   🟢-🟢-🔴-⚫: Camera connected (bonded), GPS fixed, battery low, normal operation (config closed).
+*   🟢-🟢-🔴-⚫: Camera receives locations, GPS fixed, battery low, normal operation (config closed).
+*   🟢-🟡-🟢-⚫: Camera receives locations, GPS weak or lost and the last position still sent, battery good, normal operation (config closed).
 *   🔵-🟣-🟢-⚫: Camera connected (not bonded yet), fake GPS fixed, battery good, normal operation (config closed).
 
 ### 4. Display
@@ -128,8 +130,8 @@ With a display, each line shows a label and its status:
 
 | Line | Meaning |
 |------|---------|
-| `CAM` | `OK`: accepts locations. `WAIT`: bonded, but does not accept locations. `PAIR`: connected, not bonded. `OFF`: not connected. |
-| `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
+| `CAM` | `OK`: receives locations. `IDLE`: accepts locations, but none was sent recently. `WAIT`: bonded, but does not accept locations. `PAIR`: connected, not bonded. `OFF`: not connected. |
+| `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `HOLD`: no fix, but the last position is still sent. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
 | `SAT` | Satellites in use. |
 | `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). The dot is red once the position is too old to be sent (**Max GPS Age**). |
 | `BAT` | Battery level, `USB` on USB power with a full battery or none, or `--` without a reading. |
@@ -164,9 +166,9 @@ remains open.
 | **Time Zone** | Your time zone. Daylight saving is applied automatically. Choose "Manual offsets" to use the two values below instead. | Central Europe |
 | **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). Only used with manual offsets. | `60` |
 | **DST Offset** | Daylight Savings Time offset in minutes. Only used with manual offsets. | `0` |
-| **WiFi SSID/Pass** | Network name and password on the web page. Credentials for connecting to your home WiFi. | `WiFi` / `changeme` |
+| **WiFi SSID/Pass** | Network name and password on the web page. Credentials for connecting to your home WiFi. Without a network, the hotspot starts right away. | (Empty) |
 | **AP SSID/Pass** | Hotspot name and password on the web page. Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
-| **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost. Minimum 5 seconds. | `300` |
+| **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 5 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
 | **Config Window** | How long (seconds) settings can be changed after power-on, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
 
@@ -185,22 +187,21 @@ Select your time zone once to get automatic daylight saving.
 
 #### Method A: WiFi Web Interface
 
-AlphaLoc tries to connect to the configured WiFi as a client:
+If a WiFi network is set, AlphaLoc tries to connect to it as a client and gets
+its IP address via DHCP. No network is set by default. Earlier versions used
+`WiFi` / `changeme`; devices still using that switch to no network, unless the
+build sets `ALPHALOC_DEFAULT_WIFI_SSID`.
 
-- **Default SSID**: `WiFi`
-- **Default Password**: `changeme`
-- **IP**: assigned via DHCP
-
-If it can't connect to the WiFi within about 15 seconds, at power-on or after
-losing the connection, it starts an access point itself and keeps it until the
-next restart:
+Without a network, or if it can't connect within about 15 seconds, at power-on or
+after losing the connection, it starts an access point itself and keeps it until
+the next restart:
 
 - **SSID**: `AlphaLoc`
 - **Password**: generated on first boot, see below
 - **IP**: `192.168.4.1` (direct link to webserver: http://192.168.4.1/)
 
 The generated password is printed on the serial console each time the access
-point starts, about 15 seconds after power-on when no WiFi is found. Connect USB
+point starts. Connect USB
 and run `pio device monitor` to read it, then set your own in the web page. The
 1.5" display and the OLED FeatherWing show it too, until you set your own. Anyone
 who can see the display can read it. To
@@ -208,6 +209,11 @@ skip this step, set `ALPHALOC_DEFAULT_AP_PASS` at build time (see below).
 
 Earlier versions used the public password `alphaloc1234`. Devices still using it
 switch to a generated one, unless the build sets `ALPHALOC_DEFAULT_AP_PASS`.
+
+**Paired cameras**: AlphaLoc can store a few pairings, and the page shows how many
+are in use. When all are used, a new camera cannot pair. **Forget all** removes
+every pairing, including phones paired for BLE configuration. Then pair each
+camera again (see above), after deleting AlphaLoc on the camera.
 
 To enable this, set the build flag (`ALPHALOC_WIFI_WEB=1` in `platformio.ini`).
 
@@ -360,7 +366,7 @@ Once services and characteristics are resolved:
 
 - **Camera Name Prefix**: Limits connection to new cameras whose name starts with this text (Default: empty, any camera). Already paired cameras always connect.
 - **Time Zone**: Used with GPS time to send the camera the current UTC and daylight saving offsets. Fixed offsets in minutes can be set instead.
-- **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Values below 5 seconds are clamped to 5. Reused locations are sent with their fix date/time advanced by the time elapsed since the fix; the GPS LED reports the current lock status.
+- **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Allowed are 5 to 3600 seconds (Default: 300). Reused locations are sent with their fix date/time advanced by the time elapsed since the fix. While the last position is held, the GPS LED is yellow and the display shows `GPS HOLD`.
 
 ## Building
 
@@ -416,7 +422,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
 | `GPS_UART_BAUD` | Baud rate of the GPS module. | `9600` |
-| `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. | Undefined |
+| `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. Without it, AlphaLoc then runs with the default settings and without the config window. | Undefined |
 
 Battery monitoring is optional: USB-powered operation continues without a
 battery. Unavailable readings show **Battery: n/a** in the web UI and skip the
@@ -440,7 +446,7 @@ after power-on.
 - Keep `ALPHALOC_BLE_CONFIG=0` in production builds
 - Only enable BLE config for initial setup in controlled environments
 - Use WiFi config (`ALPHALOC_WIFI_WEB=1`) with strong AP password instead
-- Change default WiFi credentials immediately after first boot
+- Set your own hotspot password on the web page after first boot
 
 ## References
 

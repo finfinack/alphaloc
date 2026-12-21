@@ -17,6 +17,15 @@ bool ble_client_is_connected(void);
 bool ble_client_is_bonded(void);
 // False while the camera link is being set up or the camera rejects locations.
 bool ble_client_is_accepting_location(void);
+// True if the camera accepted a location within about two send intervals.
+// Accepting but not delivered means there was nothing to send.
+bool ble_client_location_delivered(void);
+// Paired devices, mostly cameras, and how many can be stored. A full store
+// blocks pairing with a new camera.
+void ble_client_get_bond_count(int *count, int *max);
+// Forgets all paired devices and ends the camera link. Returns false if the
+// request could not be queued.
+bool ble_client_forget_cameras(void);
 // True means accepted for host-task dispatch, not delivered to the camera.
 // A newer fix replaces any update still pending. Disconnect/setup reset drops it.
 bool ble_client_send_location(const gps_fix_t *fix);

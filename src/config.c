@@ -19,6 +19,13 @@
 static const char *TAG = "config";
 static SemaphoreHandle_t s_config_mutex = NULL;
 
+#ifndef ALPHALOC_DEFAULT_WIFI_SSID
+// Network of earlier versions. Anyone could set up a network with these
+// credentials and change the settings, so it is no longer joined.
+#define OLD_DEFAULT_WIFI_SSID "WiFi"
+#define OLD_DEFAULT_WIFI_PASS "changeme"
+#endif
+
 #ifndef ALPHALOC_DEFAULT_AP_PASS
 // Default of earlier versions. It is public, so it is no longer accepted.
 #define OLD_DEFAULT_AP_PASS "alphaloc1234"
@@ -112,14 +119,15 @@ void config_set_defaults(app_config_t *cfg)
   config_set_str_default(cfg->wifi_ssid, sizeof(cfg->wifi_ssid),
                          ALPHALOC_DEFAULT_WIFI_SSID);
 #else
-  config_set_str_default(cfg->wifi_ssid, sizeof(cfg->wifi_ssid), "WiFi");
+  // No network: the hotspot starts right away.
+  cfg->wifi_ssid[0] = '\0';
 #endif
 
 #ifdef ALPHALOC_DEFAULT_WIFI_PASS
   config_set_str_default(cfg->wifi_pass, sizeof(cfg->wifi_pass),
                          ALPHALOC_DEFAULT_WIFI_PASS);
 #else
-  config_set_str_default(cfg->wifi_pass, sizeof(cfg->wifi_pass), "changeme");
+  cfg->wifi_pass[0] = '\0';
 #endif
 }
 
@@ -144,9 +152,13 @@ void config_validate(app_config_t *cfg)
   }
   else if (cfg->max_gps_age_s > MAX_GPS_AGE_MAX_S)
   {
-    cfg->max_gps_age_s = defaults.max_gps_age_s;
+    cfg->max_gps_age_s = MAX_GPS_AGE_MAX_S;
   }
-  if (cfg->config_window_s > CONFIG_WINDOW_MAX_S)
+  if (cfg->config_window_s < CONFIG_WINDOW_MIN_S)
+  {
+    cfg->config_window_s = CONFIG_WINDOW_MIN_S;
+  }
+  else if (cfg->config_window_s > CONFIG_WINDOW_MAX_S)
   {
     cfg->config_window_s = defaults.config_window_s;
   }
@@ -303,6 +315,14 @@ bool config_load(app_config_t *cfg)
   config_read_str(nvs, "wifi_pass", cfg->wifi_pass, sizeof(cfg->wifi_pass));
   config_read_str(nvs, "ap_ssid", cfg->ap_ssid, sizeof(cfg->ap_ssid));
   config_read_str(nvs, "ap_pass", cfg->ap_pass, sizeof(cfg->ap_pass));
+#ifndef ALPHALOC_DEFAULT_WIFI_SSID
+  if (strcmp(cfg->wifi_ssid, OLD_DEFAULT_WIFI_SSID) == 0 &&
+      strcmp(cfg->wifi_pass, OLD_DEFAULT_WIFI_PASS) == 0)
+  {
+    cfg->wifi_ssid[0] = '\0';
+    cfg->wifi_pass[0] = '\0';
+  }
+#endif
 #ifndef ALPHALOC_DEFAULT_AP_PASS
   if (strcmp(cfg->ap_pass, OLD_DEFAULT_AP_PASS) == 0)
   {

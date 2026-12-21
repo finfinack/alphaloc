@@ -27,10 +27,6 @@
 #define ALPHALOC_BATTERY_MONITOR 0
 #endif
 
-// A shorter window could close before anyone can connect, and without a window
-// the setting could not be changed back.
-#define CONFIG_WINDOW_MIN_S 60U
-
 #if ALPHALOC_BATTERY_MONITOR
 #include "battery.h"
 #endif
@@ -519,22 +515,39 @@ static bool render_status(char *out, size_t out_len) {
   bool cam_connected = ble_client_is_connected();
   bool cam_bonded = ble_client_is_bonded();
   bool cam_accepting = ble_client_is_accepting_location();
+  bool cam_delivered = ble_client_location_delivered();
   const char *cam_dot_class = "dot-red";
   if (cam_connected) {
     cam_dot_class = !cam_bonded      ? "dot-blue"
                     : !cam_accepting ? "dot-yellow"
+                    : !cam_delivered ? "dot-cyan"
                                      : "dot-green";
   }
   const char *cam_conn_str = cam_connected ? "connected" : "disconnected";
   const char *cam_bond_str = !cam_bonded      ? "not bonded"
                              : !cam_accepting ? "bonded, location not accepted"
-                                              : "bonded";
-  const char *gps_dot_class = !gps_status.has_lock  ? "dot-red"
-                              : gps_status.weak_fix ? "dot-yellow"
-                                                    : "dot-green";
-  const char *gps_lock_str = !gps_status.has_lock  ? "no lock"
-                             : gps_status.weak_fix ? "weak fix"
-                                                   : "lock";
+                             : !cam_delivered ? "bonded, no location sent recently"
+                                              : "bonded, receiving locations";
+  // Without a lock, the last position is still sent until it is too old.
+  bool held = false;
+  gps_fix_t fix;
+  if (!gps_status.has_lock && gps_get_latest(&fix)) {
+    app_config_t cfg;
+    if (!config_get_snapshot(s_cfg, &cfg)) {
+      cfg = *s_cfg;
+      config_validate(&cfg);
+    }
+    held = gps_fix_usable(&fix, esp_timer_get_time(), cfg.max_gps_age_s);
+  }
+  const char *gps_dot_class = gps_status.has_lock
+                                  ? (gps_status.weak_fix ? "dot-yellow"
+                                                         : "dot-green")
+                              : held ? "dot-yellow"
+                                     : "dot-red";
+  const char *gps_lock_str = gps_status.has_lock
+                                 ? (gps_status.weak_fix ? "weak fix" : "lock")
+                             : held ? "no lock, holding last position"
+                                    : "no lock";
 #if ALPHALOC_BATTERY_MONITOR
   battery_status_t bat = {0};
   bool bat_ok = battery_get_status(&bat) && bat.valid;
@@ -598,11 +611,11 @@ static esp_err_t handle_status(httpd_req_t *req) {
 #define PAGE_STYLE                                                             \
   "<style>:root{color-scheme:light dark;--ground:#fff;--surface:#f6f8fb;"      \
   "--line:#ddd;--ink:#16181b;--muted:#5a6068;--fix:#d0201a;--good:#2e9a44;"    \
-  "--weak:#f0b429;--off:#d9534f;--pairing:#2f6fdb}"                            \
+  "--weak:#f0b429;--off:#d9534f;--pairing:#2f6fdb;--idle:#1aa3b8}"             \
   "@media(prefers-color-scheme:dark){:root{--ground:#17181b;"                  \
   "--surface:#25272b;--line:#3d4046;--ink:#f5f4f0;--muted:#a4a8ae;"            \
   "--fix:#ff3b30;--good:#3ddc5b;--weak:#ffb400;--off:#ff5a52;"                 \
-  "--pairing:#5b93ff}}"                                                        \
+  "--pairing:#5b93ff;--idle:#3dd6e0}}"                                        \
   "*{box-sizing:border-box}"                                                   \
   "body{font:16px/1.5 Arial,Helvetica,sans-serif;margin:24px auto;"            \
   "padding:0 16px;max-width:560px;background:var(--ground);color:var(--ink)}"  \
@@ -617,6 +630,7 @@ static esp_err_t handle_status(httpd_req_t *req) {
   ".dot{flex:none;width:10px;height:10px;border-radius:50%%}"                  \
   ".dot-green{background:var(--good)}.dot-red{background:var(--off)}"          \
   ".dot-blue{background:var(--pairing)}.dot-yellow{background:var(--weak)}"    \
+  ".dot-cyan{background:var(--idle)}"                                          \
   ".dot-gray{background:#9aa3af}"                                              \
   "fieldset{margin:0 0 24px;padding:0;border:0;min-width:0}"                   \
   "fieldset fieldset{margin:0}legend{padding:0;font-weight:600}"               \
@@ -688,6 +702,13 @@ static esp_err_t handle_root(httpd_req_t *req) {
   html_escape_attr(ap_ssid, sizeof(ap_ssid), cfg.ap_ssid);
   const char *wifi_pass_hint = cfg.wifi_pass[0] ? "Unchanged" : "None";
   const char *ap_pass_hint = cfg.ap_pass[0] ? "Unchanged" : "None";
+  int bonds = 0;
+  int bonds_max = 0;
+  ble_client_get_bond_count(&bonds, &bonds_max);
+  char bonds_text[96];
+  snprintf(bonds_text, sizeof(bonds_text), "Paired cameras: %d of %d.%s", bonds,
+           bonds_max,
+           bonds >= bonds_max ? " Full: forget them to pair a new camera." : "");
   char *zone_options = render_zone_options(cfg.tz_rule);
   if (!zone_options) {
     free(page);
@@ -748,7 +769,11 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "<input name=\"cfg_win_s\" type=\"number\" inputmode=\"numeric\" "
       "min=\"%u\" max=\"%u\" required value=\"%u\"></label>"
       "</fieldset>"
-      "<button>Save</button></form>" PAGE_SCRIPT "</body></html>",
+      "<button>Save</button></form>"
+      "<form class=\"panel\" method=\"POST\" action=\"/forget\" "
+      "onsubmit=\"return confirm('Forget all paired cameras? Each camera must "
+      "then be paired again.')\">%s <button>Forget all</button></form>"
+      PAGE_SCRIPT "</body></html>",
       saved ? "<form class=\"panel\" name=\"restart\" method=\"POST\" "
               "action=\"/restart\">Saved. WiFi and config window changes apply "
               "after a restart. <button>Restart</button></form>"
@@ -763,7 +788,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       (unsigned)(cfg.gps_interval_ms / 1000), CONFIG_WINDOW_MIN_S,
       CONFIG_WINDOW_MAX_S, CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S,
-      (unsigned)cfg.config_window_s);
+      (unsigned)cfg.config_window_s, bonds_text);
   free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);
@@ -900,7 +925,9 @@ static esp_err_t handle_save(httpd_req_t *req) {
   result = form_get(body, "max_age_s", value, sizeof(value));
   uint32_t max_age = 0;
   if (result == FORM_INVALID ||
-      (result == FORM_PRESENT && !parse_u32_range(value, 0, 86400, &max_age))) {
+      (result == FORM_PRESENT &&
+       !parse_u32_range(value, MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S,
+                        &max_age))) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                "Invalid max GPS age field");
   }
@@ -943,6 +970,20 @@ static esp_err_t handle_save(httpd_req_t *req) {
   return httpd_resp_sendstr(req, "Saved.\n");
 }
 
+static esp_err_t handle_forget(httpd_req_t *req) {
+  if (!is_same_origin(req)) {
+    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                               "Request from another website");
+  }
+  if (!ble_client_forget_cameras()) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "Forgetting cameras failed");
+  }
+  httpd_resp_set_status(req, "303 See Other");
+  httpd_resp_set_hdr(req, "Location", "/");
+  return httpd_resp_sendstr(req, "Forgotten.\n");
+}
+
 static esp_err_t handle_restart(httpd_req_t *req) {
   if (!is_same_origin(req)) {
     return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
@@ -963,20 +1004,31 @@ void wifi_web_start(app_config_t *cfg) {
   }
   s_cfg = cfg;
 
-  ESP_ERROR_CHECK(esp_netif_init());
-  ESP_ERROR_CHECK(esp_event_loop_create_default());
-  ESP_ERROR_CHECK(
-      esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                 &wifi_event_handler, NULL));
-  ESP_ERROR_CHECK(
-      esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                 &wifi_event_handler, NULL));
-  s_wifi_handlers_registered = true;
-  s_netif_sta = esp_netif_create_default_wifi_sta();
-  s_netif = s_netif_sta;
-
-  wifi_init_config_t cfg_init = WIFI_INIT_CONFIG_DEFAULT();
-  ESP_ERROR_CHECK(esp_wifi_init(&cfg_init));
+  // WiFi is optional: on failure, log and carry on without it.
+  esp_err_t err = esp_netif_init();
+  if (err == ESP_OK) {
+    err = esp_event_loop_create_default();
+  }
+  if (err == ESP_OK) {
+    s_wifi_handlers_registered = true;
+    err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                     &wifi_event_handler, NULL);
+  }
+  if (err == ESP_OK) {
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                     &wifi_event_handler, NULL);
+  }
+  if (err == ESP_OK) {
+    s_netif_sta = esp_netif_create_default_wifi_sta();
+    s_netif = s_netif_sta;
+    wifi_init_config_t cfg_init = WIFI_INIT_CONFIG_DEFAULT();
+    err = esp_wifi_init(&cfg_init);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "WiFi initialization failed: %s", esp_err_to_name(err));
+    wifi_cleanup_resources();
+    return;
+  }
 
   const esp_timer_create_args_t reconnect_timer_args = {
       .callback = wifi_reconnect_cb,
@@ -999,18 +1051,26 @@ void wifi_web_start(app_config_t *cfg) {
           sizeof(wifi_cfg.sta.ssid) - 1);
   strncpy((char *)wifi_cfg.sta.password, cfg_snapshot.wifi_pass,
           sizeof(wifi_cfg.sta.password) - 1);
-  esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "Failed to set WiFi STA mode: %s", esp_err_to_name(err));
-    wifi_cleanup_resources();
-    return;
-  }
-  err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "Failed to configure WiFi STA: %s", esp_err_to_name(err));
+  if (cfg_snapshot.wifi_ssid[0] == '\0') {
+    // No network to join: offer the hotspot right away.
     if (!start_softap()) {
       wifi_cleanup_resources();
       return;
+    }
+  } else {
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "Failed to set WiFi STA mode: %s", esp_err_to_name(err));
+      wifi_cleanup_resources();
+      return;
+    }
+    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "Failed to configure WiFi STA: %s", esp_err_to_name(err));
+      if (!start_softap()) {
+        wifi_cleanup_resources();
+        return;
+      }
     }
   }
 
@@ -1047,6 +1107,7 @@ void wifi_web_start(app_config_t *cfg) {
       {.uri = "/status", .method = HTTP_GET, .handler = handle_status},
       {.uri = "/save", .method = HTTP_POST, .handler = handle_save},
       {.uri = "/restart", .method = HTTP_POST, .handler = handle_restart},
+      {.uri = "/forget", .method = HTTP_POST, .handler = handle_forget},
   };
   for (size_t i = 0; err == ESP_OK && i < sizeof(k_routes) / sizeof(k_routes[0]);
        ++i) {

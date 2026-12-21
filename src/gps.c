@@ -1,7 +1,6 @@
 #include "gps.h"
 
 #include <ctype.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "gps_parse.h"
 #include "nmea_gsa.h"
 
 #define GPS_UART_BUF_SIZE 2048
@@ -22,12 +22,9 @@
 // A weak fix replaces a good position only after this time. Keep it short: when
 // moving, an old position is soon worse than a weak fix.
 #define GOOD_FIX_HOLD_US 10000000LL
-// GPS counts weeks modulo 1024. Older receivers can report a date 1024 weeks in
-// the past. Dates before the first plausible year are moved forward, which is
-// right until August 2045.
-#define GPS_ROLLOVER_DAYS (1024 * 7)
-#define FIRST_PLAUSIBLE_YEAR 2026
-#define LAST_PLAUSIBLE_YEAR 2045
+// Without an RMC sentence for this long, the receiver is taken to be silent.
+// Above 1 s because the UART can deliver several sentences at once.
+#define GPS_DATA_TIMEOUT_US 5000000LL
 
 static const char *TAG = "gps";
 
@@ -146,69 +143,6 @@ static bool parse_time_hms(const char *value, uint8_t *hour, uint8_t *minute,
   return true;
 }
 
-// month must be 1..12.
-static int days_in_month(int year, int month) {
-  static const uint8_t days[] = {31, 28, 31, 30, 31, 30,
-                                 31, 31, 30, 31, 30, 31};
-  bool leap = ((year % 4) == 0 && ((year % 100) != 0 || (year % 400) == 0));
-  if (month == 2 && leap) {
-    return 29;
-  }
-  return days[month - 1];
-}
-
-static bool date_valid(int year, int month, int day) {
-  if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1) {
-    return false;
-  }
-  return day <= days_in_month(year, month);
-}
-
-static void add_days(gps_fix_t *fix, uint32_t days) {
-  for (; days > 0; --days) {
-    if (fix->day < days_in_month(fix->year, fix->month)) {
-      fix->day++;
-    } else if (fix->month < 12) {
-      fix->day = 1;
-      fix->month++;
-    } else {
-      fix->day = 1;
-      fix->month = 1;
-      fix->year++;
-    }
-  }
-}
-
-// Leaves the fix unchanged if the date is not plausible.
-static bool set_date(gps_fix_t *fix, int year, int month, int day) {
-  if (!date_valid(year, month, day) || year > LAST_PLAUSIBLE_YEAR) {
-    return false;
-  }
-  fix->year = (uint16_t)year;
-  fix->month = (uint8_t)month;
-  fix->day = (uint8_t)day;
-  while (fix->year < FIRST_PLAUSIBLE_YEAR) {
-    add_days(fix, GPS_ROLLOVER_DAYS);
-  }
-  return true;
-}
-
-void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds) {
-  if (!fix || !fix->time_valid || seconds == 0 ||
-      !date_valid(fix->year, fix->month, fix->day)) {
-    return;
-  }
-  // Normalizes a leap second (ss == 60) into the next minute.
-  uint32_t sod = (uint32_t)fix->hour * 3600u + (uint32_t)fix->minute * 60u +
-                 fix->second + seconds;
-  uint32_t days = sod / 86400u;
-  sod %= 86400u;
-  fix->hour = (uint8_t)(sod / 3600u);
-  fix->minute = (uint8_t)((sod / 60u) % 60u);
-  fix->second = (uint8_t)(sod % 60u);
-  add_days(fix, days);
-}
-
 static int split_csv(char *buf, const char *fields[], int max_fields) {
   int count = 0;
   char *p = buf;
@@ -286,49 +220,6 @@ static void update_status_gga(const char *line) {
   }
 }
 
-static bool parse_deg_min(const char *value, const char *hemisphere,
-                          bool is_latitude, double *out) {
-  if (value == NULL || value[0] == '\0') {
-    return false;
-  }
-  char *end = NULL;
-  double v = strtod(value, &end);
-  if (end == value || *end != '\0') {
-    return false;
-  }
-  double deg = floor(v / 100.0);
-  double min = v - (deg * 100.0);
-  if (min < 0.0 || min >= 60.0) {
-    return false;
-  }
-  double max_deg = is_latitude ? 90.0 : 180.0;
-  if (deg < 0.0 || deg > max_deg) {
-    return false;
-  }
-  double parsed = deg + (min / 60.0);
-  if (parsed > max_deg) {
-    return false;
-  }
-  if (hemisphere == NULL || hemisphere[0] == '\0' || hemisphere[1] != '\0') {
-    return false;
-  }
-  if (is_latitude) {
-    if (hemisphere[0] == 'S') {
-      parsed = -parsed;
-    } else if (hemisphere[0] != 'N') {
-      return false;
-    }
-  } else {
-    if (hemisphere[0] == 'W') {
-      parsed = -parsed;
-    } else if (hemisphere[0] != 'E') {
-      return false;
-    }
-  }
-  *out = parsed;
-  return true;
-}
-
 static bool parse_rmc(const char *line, gps_fix_t *out) {
   char buf[GPS_LINE_MAX];
   strncpy(buf, line, sizeof(buf) - 1);
@@ -368,15 +259,15 @@ static bool parse_rmc(const char *line, gps_fix_t *out) {
     int dd = 0, mm = 0, yy = 0;
     char extra = '\0';
     if (sscanf(fields[9], "%2d%2d%2d%c", &dd, &mm, &yy, &extra) == 3) {
-      set_date(out, 2000 + yy, mm, dd);
+      gps_parse_set_date(out, 2000 + yy, mm, dd);
     }
   }
   out->time_valid = time_ok;
 
   double lat = 0.0;
   double lon = 0.0;
-  if (!parse_deg_min(fields[3], fields[4], true, &lat) ||
-      !parse_deg_min(fields[5], fields[6], false, &lon)) {
+  if (!gps_parse_deg_min(fields[3], fields[4], true, &lat) ||
+      !gps_parse_deg_min(fields[5], fields[6], false, &lon)) {
     return false;
   }
 
@@ -481,7 +372,7 @@ static bool parse_zda(const char *line, gps_fix_t *out, bool *time_ok,
     if (parse_int_range(fields[2], 1, 31, &dd) &&
         parse_int_range(fields[3], 1, 12, &mm) &&
         parse_int_range(fields[4], 2000, 2099, &yyyy) &&
-        set_date(out, yyyy, mm, dd)) {
+        gps_parse_set_date(out, yyyy, mm, dd)) {
       *date_ok = true;
     }
   }
@@ -549,6 +440,10 @@ static void gps_task(void *arg) {
         continue;
       }
 
+      // A sentence starts at '$', also after bytes of an earlier one were lost.
+      if (c == '$') {
+        line_len = 0;
+      }
       // Add bounds check to prevent buffer overflow
       if (isprint((unsigned char)c) && line_len < sizeof(line_buf) - 1) {
         line_buf[line_len++] = c;
@@ -651,6 +546,17 @@ bool gps_get_status(gps_status_t *out_status) {
     return false;
   }
   *out_status = s_status;
+#if !ALPHALOC_FAKE_GPS
+  // Every RMC or ZDA sentence updates last_update_time_us, with or without a
+  // fix. The status of a receiver that stopped sending would otherwise stay.
+  if (esp_timer_get_time() - s_latest_fix.last_update_time_us >
+      GPS_DATA_TIMEOUT_US) {
+    out_status->has_lock = false;
+    out_status->weak_fix = false;
+    out_status->satellites = 0;
+    out_status->constellations = GPS_CONSTELLATION_NONE;
+  }
+#endif
   xSemaphoreGive(s_fix_mutex);
   return true;
 }

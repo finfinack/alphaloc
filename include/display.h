@@ -43,11 +43,13 @@ typedef enum {
   DISPLAY_CAMERA_OFF = 0, // Not connected.
   DISPLAY_CAMERA_PAIR,    // Connected but not bonded.
   DISPLAY_CAMERA_WAIT,    // Bonded but not accepting locations.
+  DISPLAY_CAMERA_IDLE,    // Accepting locations, but none was sent recently.
   DISPLAY_CAMERA_OK,
 } display_camera_t;
 
 typedef enum {
   DISPLAY_GPS_NONE = 0,
+  DISPLAY_GPS_HOLD, // No lock, but the last position is still sent.
   DISPLAY_GPS_WEAK,
   DISPLAY_GPS_OK,
   DISPLAY_GPS_FAKE,

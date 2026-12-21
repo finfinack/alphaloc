@@ -21,6 +21,7 @@ typedef enum {
   COLOR_OFF,
   COLOR_PAIRING,
   COLOR_UNKNOWN,
+  COLOR_IDLE,
 } color_t;
 
 #define RGB565(r, g, b)                                                        \
@@ -34,6 +35,7 @@ const uint16_t display_status_palette[16] = {
     [COLOR_OFF] = RGB565(0xFF, 0x5A, 0x52),
     [COLOR_PAIRING] = RGB565(0x5B, 0x93, 0xFF),
     [COLOR_UNKNOWN] = RGB565(0x9A, 0xA3, 0xAF),
+    [COLOR_IDLE] = RGB565(0x3D, 0xD6, 0xE0),
 };
 
 typedef struct {
@@ -59,11 +61,14 @@ static const glyph_t GLYPHS[] = {
     {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
     {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
+    {'D', {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}},
     {'E', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},
     {'F', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}},
     {'G', {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}},
+    {'H', {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'I', {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}},
     {'K', {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}},
+    {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}},
     {'M', {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}},
     {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
     {'O', {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
@@ -144,6 +149,7 @@ static void format_camera(const display_status_t *status, char *line) {
       [DISPLAY_CAMERA_OFF] = "OFF",
       [DISPLAY_CAMERA_PAIR] = "PAIR",
       [DISPLAY_CAMERA_WAIT] = "WAIT",
+      [DISPLAY_CAMERA_IDLE] = "IDLE",
       [DISPLAY_CAMERA_OK] = "OK",
   };
   snprintf(line, LINE_SIZE, "CAM %s", words[status->camera]);
@@ -152,6 +158,7 @@ static void format_camera(const display_status_t *status, char *line) {
 static void format_gps(const display_status_t *status, char *line) {
   static const char *const words[] = {
       [DISPLAY_GPS_NONE] = "NONE",
+      [DISPLAY_GPS_HOLD] = "HOLD",
       [DISPLAY_GPS_WEAK] = "WEAK",
       [DISPLAY_GPS_OK] = "OK",
       [DISPLAY_GPS_FAKE] = "FAKE",
@@ -204,7 +211,7 @@ void display_render_status(const display_status_t *status, int dx, int dy,
 
   // Four lines fit. Show the age only while an old position is in use, and the
   // battery once WiFi is off.
-  if (status->gps == DISPLAY_GPS_NONE && status->position_known) {
+  if (status->gps <= DISPLAY_GPS_HOLD && status->position_known) {
     format_age(status, line);
   } else {
     format_satellites(status, line);
@@ -292,10 +299,12 @@ void display_render_status(const display_status_t *status, int dx, int dy,
       [DISPLAY_CAMERA_OFF] = COLOR_OFF,
       [DISPLAY_CAMERA_PAIR] = COLOR_PAIRING,
       [DISPLAY_CAMERA_WAIT] = COLOR_WEAK,
+      [DISPLAY_CAMERA_IDLE] = COLOR_IDLE,
       [DISPLAY_CAMERA_OK] = COLOR_GOOD,
   };
   static const color_t gps_colors[] = {
       [DISPLAY_GPS_NONE] = COLOR_OFF,
+      [DISPLAY_GPS_HOLD] = COLOR_WEAK,
       [DISPLAY_GPS_WEAK] = COLOR_WEAK,
       [DISPLAY_GPS_OK] = COLOR_GOOD,
       [DISPLAY_GPS_FAKE] = COLOR_UNKNOWN,
@@ -315,7 +324,7 @@ void display_render_status(const display_status_t *status, int dx, int dy,
   color_t age_color = COLOR_GOOD;
   if (!status->position_known || status->position_expired) {
     age_color = COLOR_OFF;
-  } else if (status->gps == DISPLAY_GPS_NONE) {
+  } else if (status->gps <= DISPLAY_GPS_HOLD) {
     age_color = COLOR_WEAK;
   }
   format_age(status, line);

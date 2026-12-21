@@ -88,9 +88,7 @@ static void focus_update_cb(void *ctx) {
   if (!get_location_for_send(&fix)) {
     return;
   }
-  int64_t now = esp_timer_get_time();
-  if ((now - fix.last_fix_time_us) >
-      (int64_t)cfg_snapshot.max_gps_age_s * 1000000LL) {
+  if (!gps_fix_usable(&fix, esp_timer_get_time(), cfg_snapshot.max_gps_age_s)) {
     return;
   }
   ble_client_send_location(&fix);
@@ -105,12 +103,11 @@ static void location_publisher_task(void *arg) {
       config_validate(&cfg_snapshot);
     }
     gps_fix_t fix;
-    if (get_location_for_send(&fix)) {
-      int64_t now = esp_timer_get_time();
-      if ((now - fix.last_fix_time_us) <=
-          (int64_t)cfg_snapshot.max_gps_age_s * 1000000LL) {
-        ble_client_send_location(&fix);
-      }
+    // Without a lock, the last position is sent until it is too old.
+    if (get_location_for_send(&fix) &&
+        gps_fix_usable(&fix, esp_timer_get_time(),
+                       cfg_snapshot.max_gps_age_s)) {
+      ble_client_send_location(&fix);
     }
     vTaskDelay(pdMS_TO_TICKS(cfg_snapshot.gps_interval_ms));
   }
@@ -162,7 +159,7 @@ static void battery_task(void *arg) {
 
 #ifdef ALPHALOC_NEOPIXEL_PIN
 static void status_led_task(void *arg) {
-  (void)arg;
+  const app_config_t *cfg = (const app_config_t *)arg;
   const uint8_t brightness = 8;
   const TickType_t on_ms = pdMS_TO_TICKS(150);
   const TickType_t off_ms = pdMS_TO_TICKS(150);
@@ -173,15 +170,18 @@ static void status_led_task(void *arg) {
   while (true) {
     TickType_t cycle_start = xTaskGetTickCount();
 
-    // Camera status: green if it accepts locations, yellow if bonded but not
-    // accepting them, blue if connected only, red if not connected.
+    // Camera status: green if it receives locations, cyan if it accepts them
+    // but none was sent recently, yellow if bonded but not accepting them, blue
+    // if connected only, red if not connected.
     bool camera_connected = ble_client_is_connected();
     bool camera_bonded = ble_client_is_bonded();
     if (camera_connected && camera_bonded) {
-      if (ble_client_is_accepting_location()) {
-        neopixel_set_rgb(0, 255, 0);
-      } else {
+      if (!ble_client_is_accepting_location()) {
         neopixel_set_rgb(255, 180, 0);
+      } else if (!ble_client_location_delivered()) {
+        neopixel_set_rgb(0, 255, 255);
+      } else {
+        neopixel_set_rgb(0, 255, 0);
       }
     } else if (camera_connected) {
       neopixel_set_rgb(0, 0, 255);
@@ -192,10 +192,23 @@ static void status_led_task(void *arg) {
     neopixel_set_rgb(0, 0, 0);
     vTaskDelay(off_ms);
 
-    // GPS status: green if currently locked, yellow if the fix is weak, red if
-    // not locked. Fake GPS shows violet.
+    // GPS status: green if currently locked, yellow if the fix is weak or the
+    // last position is still sent without a lock, red otherwise. Fake GPS
+    // shows violet.
     gps_status_t gps_status;
     bool gps_ok = gps_get_status(&gps_status) && gps_status.has_lock;
+    bool gps_held = false;
+    if (!gps_ok) {
+      app_config_t cfg_snapshot;
+      if (!config_get_snapshot(cfg, &cfg_snapshot)) {
+        cfg_snapshot = *cfg;
+        config_validate(&cfg_snapshot);
+      }
+      gps_fix_t fix;
+      gps_held = get_location_for_send(&fix) &&
+                 gps_fix_usable(&fix, esp_timer_get_time(),
+                                cfg_snapshot.max_gps_age_s);
+    }
     if (gps_ok) {
 #if ALPHALOC_FAKE_GPS
       neopixel_set_rgb(128, 0, 255);
@@ -206,6 +219,8 @@ static void status_led_task(void *arg) {
         neopixel_set_rgb(0, 255, 0);
       }
 #endif
+    } else if (gps_held) {
+      neopixel_set_rgb(255, 180, 0);
     } else {
       neopixel_set_rgb(255, 0, 0);
     }
@@ -259,13 +274,17 @@ static void fill_display_status(const app_config_t *cfg,
     status->camera = DISPLAY_CAMERA_PAIR;
   } else if (!ble_client_is_accepting_location()) {
     status->camera = DISPLAY_CAMERA_WAIT;
+  } else if (!ble_client_location_delivered()) {
+    status->camera = DISPLAY_CAMERA_IDLE;
   } else {
     status->camera = DISPLAY_CAMERA_OK;
   }
 
   gps_status_t gps_status;
+  bool gps_lock = false;
   if (gps_get_status(&gps_status)) {
     status->satellites = gps_status.satellites;
+    gps_lock = gps_status.has_lock;
     if (gps_status.has_lock) {
 #if ALPHALOC_FAKE_GPS
       status->gps = DISPLAY_GPS_FAKE;
@@ -282,11 +301,15 @@ static void fill_display_status(const app_config_t *cfg,
       cfg_snapshot = *cfg;
       config_validate(&cfg_snapshot);
     }
-    int64_t age_us = esp_timer_get_time() - fix.last_fix_time_us;
+    int64_t now = esp_timer_get_time();
+    int64_t age_us = now - fix.last_fix_time_us;
     status->position_known = true;
     status->position_expired =
-        age_us > (int64_t)cfg_snapshot.max_gps_age_s * 1000000LL;
-    status->position_age_s = (uint32_t)(age_us / 1000000LL);
+        !gps_fix_usable(&fix, now, cfg_snapshot.max_gps_age_s);
+    status->position_age_s = age_us > 0 ? (uint32_t)(age_us / 1000000LL) : 0;
+    if (!gps_lock && !status->position_expired) {
+      status->gps = DISPLAY_GPS_HOLD; // The last position is still sent.
+    }
   }
 
 #if ALPHALOC_BATTERY_MONITOR
@@ -379,12 +402,14 @@ void app_main(void) {
   ESP_ERROR_CHECK(gpio_set_level(ALPHALOC_STEMMA_QT_DISABLE_PIN, 0));
 #endif
   esp_err_t err = nvs_flash_init();
+  bool nvs_ok = err == ESP_OK;
   if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
       err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 #ifdef ALPHALOC_FACTORY_RESET
     if (ALPHALOC_FACTORY_RESET) {
       ESP_ERROR_CHECK(nvs_flash_erase());
       ESP_ERROR_CHECK(nvs_flash_init());
+      nvs_ok = true;
     } else {
       ESP_LOGW(TAG, "NVS needs erase but factory reset disabled; keeping data");
     }
@@ -431,7 +456,11 @@ void app_main(void) {
     ESP_LOGE(TAG, "Failed to create location_publisher_task");
   }
 
-  if (s_cfg.config_window_s > 0) {
+  // Without NVS, settings cannot be saved and WiFi cannot start. GPS and the
+  // camera link work with the built-in defaults.
+  if (!nvs_ok) {
+    ESP_LOGE(TAG, "NVS unavailable: settings use defaults, no config window");
+  } else if (s_cfg.config_window_s > 0) {
     ret =
         xTaskCreate(config_window_task, "config_window", 4096, &s_cfg, 5, NULL);
     if (ret != pdPASS) {

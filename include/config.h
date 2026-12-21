@@ -11,7 +11,11 @@
 #define GPS_INTERVAL_MIN_MS 1000U
 #define GPS_INTERVAL_MAX_MS 60000U
 #define MAX_GPS_AGE_MIN_S 5U
-#define MAX_GPS_AGE_MAX_S 86400U
+// A held position is sent as if current, so keep it to hours at most.
+#define MAX_GPS_AGE_MAX_S 3600U
+// A shorter window could close before anyone can connect, and without a window
+// the setting could not be changed back.
+#define CONFIG_WINDOW_MIN_S 60U
 #define CONFIG_WINDOW_MAX_S 3600U
 
 typedef struct

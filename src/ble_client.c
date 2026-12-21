@@ -147,6 +147,9 @@ static int64_t s_last_loc_enable_attempt_us;
 static struct {
   uint8_t write_failures; // In a row, at most LOCATION_WRITE_FAILURES_MAX.
   bool refused;
+  // Location was suspended after rejected writes and no write has been
+  // accepted since. A camera that keeps rejecting them is reconnected.
+  bool writes_rejected;
   bool dd01_started;
 } s_location_state;
 static int64_t s_last_dd21_attempt_us;
@@ -186,10 +189,20 @@ static struct {
   bool accepting;
   bool pending;
   bool wakeup_pending;
+  int64_t last_accept_us; // Last write the camera accepted, 0 for none.
+  int64_t accept_window_us; // How long an accepted write counts as recent.
+  int bond_count;
   gps_fix_t fix;
 } s_client;
 static struct ble_npl_callout s_location_callout;
 static bool s_location_callout_initialized;
+static struct ble_npl_callout s_forget_callout;
+static bool s_forget_callout_initialized;
+
+// A location counts as delivered for two send intervals, at least 10 s, plus a
+// margin for the write itself.
+#define ACCEPT_WINDOW_MIN_US (10LL * 1000000LL)
+#define ACCEPT_WINDOW_MARGIN_US (2LL * 1000000LL)
 
 static bool client_active(void) {
   portENTER_CRITICAL(&s_client_lock);
@@ -212,6 +225,9 @@ static void publish_camera_status(bool invalidate_location) {
   s_client.accepting =
       s_client.ready &&
       s_location_state.write_failures < LOCATION_WRITE_FAILURES_MAX;
+  if (!s_client.ready) {
+    s_client.last_accept_us = 0;
+  }
   if (invalidate_location) {
     s_client.pending = false;
   }
@@ -245,13 +261,23 @@ typedef struct {
 } cccd_ctx_t;
 
 static cccd_ctx_t s_cccd_ff02_ctx = {"FF02", 0, 0};
+// Host task only. Also updates the count that ble_client_get_bond_count()
+// reports.
 static int load_bonded_peers(ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)]) {
   int num = 0;
   if (ble_store_util_bonded_peers(peers, &num,
                                   MYNEWT_VAL(BLE_STORE_MAX_BONDS)) != 0) {
-    return 0;
+    num = 0;
   }
+  portENTER_CRITICAL(&s_client_lock);
+  s_client.bond_count = num;
+  portEXIT_CRITICAL(&s_client_lock);
   return num;
+}
+
+static void refresh_bond_count(void) {
+  ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+  load_bonded_peers(peers);
 }
 
 static bool has_bonded_peer(void) {
@@ -289,6 +315,7 @@ static void delete_peer_bond(const ble_addr_t *addr) {
   if (rc != 0) {
     ESP_LOGW(TAG, "Bond delete failed: %d", rc);
   }
+  refresh_bond_count();
 }
 
 static void delete_camera_bond(const struct ble_gap_conn_desc *desc) {
@@ -547,8 +574,14 @@ static bool begin_discovery(uint16_t conn_handle, disc_state_t state) {
   return true;
 }
 
-static bool discovery_callback_current(uint16_t conn_handle, void *arg) {
-  return conn_handle == s_handles.conn_handle && client_active() &&
+// A broken link fails its procedures with BLE_HS_ENOTCONN before the app sees
+// the disconnect. A procedure started then would outlive the link and, when it
+// times out, end a new link that got the same handle.
+static bool discovery_callback_current(uint16_t conn_handle,
+                                       const struct ble_gatt_error *error,
+                                       void *arg) {
+  return error->status != BLE_HS_ENOTCONN &&
+         conn_handle == s_handles.conn_handle && client_active() &&
          !s_discovery_reconnect_pending &&
          (s_discovery_in_progress || s_dsc_in_progress) &&
          (uintptr_t)arg == s_discovery_generation;
@@ -606,7 +639,7 @@ static void start_location_service_discovery(uint16_t conn_handle) {
 static int mtu_exchanged_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error, uint16_t mtu,
                             void *arg) {
-  if (!discovery_callback_current(conn_handle, arg)) {
+  if (!discovery_callback_current(conn_handle, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
@@ -698,7 +731,7 @@ static int dd21_read_cb(uint16_t conn_handle,
                         struct ble_gatt_attr *attr, void *arg) {
   (void)arg;
   if (!client_active() || conn_handle != s_handles.conn_handle ||
-      s_discovery_reconnect_pending) {
+      s_discovery_reconnect_pending || error->status == BLE_HS_ENOTCONN) {
     return 0;
   }
   s_dd21_in_progress = false;
@@ -904,6 +937,7 @@ static bool location_refused(int status) {
 static void suspend_location(bool refused) {
   s_location_enabled = false;
   s_location_state.refused = refused;
+  s_location_state.writes_rejected = !refused;
   s_last_loc_enable_attempt_us = esp_timer_get_time();
   publish_camera_status(true);
   schedule_camera_setup_retry();
@@ -923,6 +957,8 @@ static void location_enable_failed(const char *label, int status) {
 static void location_updates_enabled(void) {
   s_loc_enable_in_flight = false;
   s_location_state.refused = false;
+  // Count anew: rejections before enabling say nothing about the next write.
+  s_location_state.write_failures = 0;
   s_location_enabled = true;
   publish_camera_status(false);
   ESP_LOGI(TAG, "Location updates enabled");
@@ -1110,7 +1146,7 @@ static void camera_setup_retry_cb(struct ble_npl_event *event) {
   if (s_encrypted && s_location_enabled && s_dd21_ready &&
       location_characteristics_discovered() && !s_discovery_in_progress &&
       !s_dsc_in_progress && !s_dsc_pending_ff02 &&
-      s_location_state.write_failures == 0) {
+      !s_location_state.writes_rejected) {
     s_setup_deadline_us = 0;
     return;
   }
@@ -1136,7 +1172,7 @@ static void camera_setup_retry_cb(struct ble_npl_event *event) {
 static int gatt_disc_svc_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             const struct ble_gatt_svc *svc, void *arg) {
-  if (!discovery_callback_current(conn_handle, arg)) {
+  if (!discovery_callback_current(conn_handle, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
@@ -1221,7 +1257,7 @@ static int gatt_disc_svc_cb(uint16_t conn_handle,
 static int gatt_disc_all_svc_cb(uint16_t conn_handle,
                                 const struct ble_gatt_error *error,
                                 const struct ble_gatt_svc *svc, void *arg) {
-  if (!discovery_callback_current(conn_handle, arg)) {
+  if (!discovery_callback_current(conn_handle, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
@@ -1284,7 +1320,7 @@ static bool uuid16_matches(const ble_uuid_any_t *uuid, uint16_t short_uuid) {
 static int gatt_disc_chrs_cb(uint16_t conn_handle,
                              const struct ble_gatt_error *error,
                              const struct ble_gatt_chr *chr, void *arg) {
-  if (!discovery_callback_current(conn_handle, arg)) {
+  if (!discovery_callback_current(conn_handle, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
@@ -1399,7 +1435,7 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             uint16_t chr_val_handle,
                             const struct ble_gatt_dsc *dsc, void *arg) {
-  if (!discovery_callback_current(conn_handle, arg) ||
+  if (!discovery_callback_current(conn_handle, error, arg) ||
       chr_val_handle != s_handles.chr_ff02 ||
       s_dsc_target != DSC_FF02 || !s_dsc_in_progress) {
     return 0;
@@ -1587,6 +1623,10 @@ static int location_write_cb(uint16_t conn_handle,
     return 0;
   }
   if (error->status == 0) {
+    portENTER_CRITICAL(&s_client_lock);
+    s_client.last_accept_us = esp_timer_get_time();
+    portEXIT_CRITICAL(&s_client_lock);
+    s_location_state.writes_rejected = false;
     if (s_location_state.write_failures != 0) {
       ESP_LOGI(TAG, "Camera accepts locations again");
       s_location_state.write_failures = 0;
@@ -1642,11 +1682,19 @@ static bool send_location_on_host(const gps_fix_t *fix) {
     dst_off_min = cfg.dst_offset_min;
   }
   // A fix may expire while waiting for the host queue to drain.
-  int64_t age_us = esp_timer_get_time() - fix->last_fix_time_us;
-  if (age_us < 0 || age_us > (int64_t)cfg.max_gps_age_s * 1000000LL) {
+  int64_t now = esp_timer_get_time();
+  if (!gps_fix_usable(fix, now, cfg.max_gps_age_s)) {
     VLOGW("Skip location send: GPS fix expired");
     return false;
   }
+  int64_t age_us = now - fix->last_fix_time_us;
+  int64_t window_us = 2LL * cfg.gps_interval_ms * 1000LL;
+  if (window_us < ACCEPT_WINDOW_MIN_US) {
+    window_us = ACCEPT_WINDOW_MIN_US;
+  }
+  portENTER_CRITICAL(&s_client_lock);
+  s_client.accept_window_us = window_us + ACCEPT_WINDOW_MARGIN_US;
+  portEXIT_CRITICAL(&s_client_lock);
   // A retained position keeps its last fix time; send the current time instead
   // so a camera using it for clock correction is not set back.
   gps_fix_t current = *fix;
@@ -1771,6 +1819,47 @@ bool ble_client_is_accepting_location(void) {
   bool accepting = s_client.accepting;
   portEXIT_CRITICAL(&s_client_lock);
   return accepting;
+}
+
+bool ble_client_location_delivered(void) {
+  int64_t now = esp_timer_get_time();
+  portENTER_CRITICAL(&s_client_lock);
+  bool delivered = s_client.accepting && s_client.last_accept_us != 0 &&
+                   now - s_client.last_accept_us <= s_client.accept_window_us;
+  portEXIT_CRITICAL(&s_client_lock);
+  return delivered;
+}
+
+void ble_client_get_bond_count(int *count, int *max) {
+  portENTER_CRITICAL(&s_client_lock);
+  *count = s_client.bond_count;
+  portEXIT_CRITICAL(&s_client_lock);
+  *max = MYNEWT_VAL(BLE_STORE_MAX_BONDS);
+}
+
+static void forget_cameras_cb(struct ble_npl_event *event) {
+  (void)event;
+  ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+  int num = load_bonded_peers(peers);
+  // Not ble_gap_unpair(): it fails while scanning or advertising.
+  for (int i = 0; i < num; ++i) {
+    delete_peer_bond(&peers[i]);
+  }
+  ESP_LOGI(TAG, "Forgot paired devices: %d before, %d left", num,
+           load_bonded_peers(peers));
+  if (s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+    int rc = ble_gap_terminate(s_handles.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc != 0) {
+      ESP_LOGW(TAG, "Disconnect after forgetting failed: %d", rc);
+    }
+  }
+}
+
+bool ble_client_forget_cameras(void) {
+  // The bond store belongs to the host task, so run it there.
+  return s_forget_callout_initialized &&
+         ble_npl_callout_reset(&s_forget_callout,
+                               ble_npl_time_ms_to_ticks32(1)) == 0;
 }
 
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
@@ -1977,6 +2066,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       } else {
         s_bonded_camera = false;
       }
+      refresh_bond_count(); // Pairing may have added a bond.
       if (!s_retried_disc_after_enc && s_disc_state == DISC_NONE &&
           s_handles.loc_svc_start == 0 && s_handles.rem_svc_start == 0) {
         s_retried_disc_after_enc = true;
@@ -2061,6 +2151,7 @@ static void scan_check_cb(struct ble_npl_event *event) {
 
 static void ble_on_sync(void) {
   schedule_scan_check();
+  refresh_bond_count();
   int rc = ble_hs_id_infer_auto(0, &s_own_addr_type);
   if (rc != 0) {
     ESP_LOGW(TAG, "Address type infer failed: %d", rc);
@@ -2140,6 +2231,16 @@ void ble_client_init(const app_config_t *cfg) {
       s_setup_retry_initialized = true;
     } else {
       ESP_LOGE(TAG, "Camera setup retry initialization failed: %d", rc);
+    }
+  }
+  if (!s_forget_callout_initialized) {
+    int rc = ble_npl_callout_init(&s_forget_callout,
+                                 nimble_port_get_dflt_eventq(),
+                                 forget_cameras_cb, NULL);
+    if (rc == 0) {
+      s_forget_callout_initialized = true;
+    } else {
+      ESP_LOGE(TAG, "Forget cameras initialization failed: %d", rc);
     }
   }
   if (!s_scan_check_initialized) {

@@ -49,5 +49,8 @@ bool gps_get_status(gps_status_t *out_status);
 // Advance the fix's UTC date/time by elapsed seconds, e.g. when resending a
 // retained position. No-op without a valid date/time.
 void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds);
+// True if the fix has a position that may still be sent: at most max_age_s old
+// at now_us. Without a lock, this is the last position, held.
+bool gps_fix_usable(const gps_fix_t *fix, int64_t now_us, uint32_t max_age_s);
 
 #endif

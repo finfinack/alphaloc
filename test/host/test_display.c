@@ -109,6 +109,16 @@ int main(int argc, char **argv) {
   lost.position_age_s = UINT32_MAX;
   check_shift("lost", &lost);
 
+  display_status_t held = widest;
+  held.camera = DISPLAY_CAMERA_IDLE;
+  held.gps = DISPLAY_GPS_HOLD;
+  check_shift("held", &held);
+
+  // The 64x32 display shows the age instead of the satellites.
+  display_status_t held_longer = held;
+  held_longer.position_age_s = 100;
+  check_differs("held age", &held, &held_longer);
+
   display_status_t empty = {0};
   check_shift("empty", &empty);
   display_status_t usb = empty;
