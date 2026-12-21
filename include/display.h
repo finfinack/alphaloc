@@ -77,9 +77,10 @@ typedef struct {
 bool display_init(void);
 void display_show_boot(bool dot_on);
 // Call about once a second. After a status change, the display is bright for a
-// minute, then dim, then off, but never off while WiFi is on. The picture moves
-// slightly to limit burn-in. After a fault, the display is set up again.
-void display_show_status(const display_status_t *status);
+// minute, then dim. It is off after off_after_s seconds, but not while WiFi is on
+// or if off_after_s is 0. The picture moves slightly to limit burn-in. After a
+// fault, the display is set up again.
+void display_show_status(const display_status_t *status, uint32_t off_after_s);
 
 // Draws the status lines, moved by dx and dy pixels, into a frame. The
 // one-colour frames have 1 bit per pixel in SSD1306 page order. The RGB frame has

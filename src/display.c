@@ -14,11 +14,6 @@
 #endif
 
 #define BRIGHT_US 60000000LL
-// The display goes off this long after the last status change, 0 for never.
-#ifndef ALPHALOC_DISPLAY_OFF_S
-#define ALPHALOC_DISPLAY_OFF_S 300
-#endif
-#define OFF_US (ALPHALOC_DISPLAY_OFF_S * 1000000LL)
 // Set up the display again after this many failed updates in a row.
 #define FAILURES_MAX 3
 #define RETRY_US 10000000LL
@@ -101,7 +96,7 @@ static void restart_panel(int64_t now) {
          display_panel_set_on(true);
 }
 
-void display_show_status(const display_status_t *status) {
+void display_show_status(const display_status_t *status, uint32_t off_after_s) {
   int64_t now = esp_timer_get_time();
   if (s_last_change_us == 0 || status->camera != s_last_status.camera ||
       status->gps != s_last_status.gps ||
@@ -112,7 +107,8 @@ void display_show_status(const display_status_t *status) {
   }
   s_last_status = *status;
 
-  if (OFF_US > 0 && !status->wifi_on && now - s_last_change_us > OFF_US) {
+  if (off_after_s > 0 && !status->wifi_on &&
+      now - s_last_change_us > off_after_s * 1000000LL) {
     if (s_on && display_panel_set_on(false)) {
       s_on = false;
       s_next_start_us = 0;

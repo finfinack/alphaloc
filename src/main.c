@@ -393,7 +393,12 @@ static void display_task(void *arg) {
   while (true) {
     display_status_t status;
     fill_display_status(cfg, &status);
-    display_show_status(&status);
+    app_config_t cfg_snapshot;
+    if (!config_get_snapshot(cfg, &cfg_snapshot)) {
+      cfg_snapshot = *cfg;
+      config_validate(&cfg_snapshot);
+    }
+    display_show_status(&status, cfg_snapshot.display_off_s);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }

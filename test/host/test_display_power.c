@@ -53,10 +53,12 @@ bool display_panel_set_dim(bool dim) {
   return s_answers;
 }
 
+static uint32_t s_off_after_s = 300;
+
 static void run(const display_status_t *status, int seconds) {
   for (int i = 0; i < seconds; ++i) {
     s_now_us += 1000000;
-    display_show_status(status);
+    display_show_status(status, s_off_after_s);
   }
 }
 
@@ -115,6 +117,18 @@ int main(void) {
   s_answers = true;
   run(&status, 5);
   check("one failed update", true, true, 2 + attempts + 1);
+
+  // The setting applies at once.
+  int inits = s_inits;
+  s_off_after_s = 0;
+  run(&status, 1000);
+  check("never off", true, true, inits);
+  s_off_after_s = 30;
+  run(&status, 1);
+  check("off with a shorter time", false, false, inits);
+  s_off_after_s = 0;
+  run(&status, 2);
+  check("on again without a limit", true, true, inits + 1);
 
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;

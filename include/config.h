@@ -18,12 +18,14 @@
 // the setting could not be changed back.
 #define CONFIG_WINDOW_MIN_S 60U
 #define CONFIG_WINDOW_MAX_S 3600U
+#define DISPLAY_OFF_MAX_S 3600U
 
 typedef struct
 {
   uint32_t gps_interval_ms;
   uint32_t max_gps_age_s;
   uint32_t config_window_s;
+  uint32_t display_off_s; // After the last status change, 0 for never.
   char camera_name_prefix[CONFIG_STR_MAX_32];
   char camera_mac_prefix[MAC_PREFIX_LEN];
   char tz_rule[CONFIG_STR_MAX_64]; // See timezone.h; empty uses the offsets.

@@ -8,6 +8,7 @@
 #include <strings.h>
 
 #include "ble_client.h"
+#include "display.h"
 #include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_event.h"
@@ -732,6 +733,14 @@ static esp_err_t handle_root(httpd_req_t *req) {
   snprintf(bonds_text, sizeof(bonds_text), "Paired cameras: %d of %d.%s", bonds,
            bonds_max,
            bonds >= bonds_max ? " Full: forget them to pair a new camera." : "");
+  char display_field[256] = "";
+#if ALPHALOC_DISPLAY
+  snprintf(display_field, sizeof(display_field),
+           "<label>Display off without changes (seconds, up to %u, 0 for never)"
+           "<input name=\"disp_off_s\" type=\"number\" inputmode=\"numeric\" "
+           "min=\"0\" max=\"%u\" required value=\"%u\"></label>",
+           DISPLAY_OFF_MAX_S, DISPLAY_OFF_MAX_S, (unsigned)cfg.display_off_s);
+#endif
   char *zone_options = render_zone_options(cfg.tz_rule);
   if (!zone_options) {
     free(page);
@@ -791,6 +800,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "<label>Config window after power-on (seconds, %u to %u)"
       "<input name=\"cfg_win_s\" type=\"number\" inputmode=\"numeric\" "
       "min=\"%u\" max=\"%u\" required value=\"%u\"></label>"
+      "%s"
       "</fieldset>"
       "<button>Save</button></form>"
       "<form class=\"panel\" method=\"POST\" action=\"/forget\" "
@@ -811,7 +821,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       (unsigned)(cfg.gps_interval_ms / 1000), CONFIG_WINDOW_MIN_S,
       CONFIG_WINDOW_MAX_S, CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S,
-      (unsigned)cfg.config_window_s, bonds_text);
+      (unsigned)cfg.config_window_s, display_field, bonds_text);
   free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);
@@ -832,7 +842,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
     return ESP_OK;
   }
   // Maximum-length strings and normal numeric fields fit when percent-encoded.
-  char body[1024];
+  char body[1152];
   if (req->content_len >= sizeof(body)) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Request too large");
   }
@@ -986,6 +996,19 @@ static esp_err_t handle_save(httpd_req_t *req) {
   }
   if (result == FORM_PRESENT) {
     next.config_window_s = window;
+  }
+
+  // Not sent by builds without a display.
+  result = form_get(body, "disp_off_s", value, sizeof(value));
+  uint32_t display_off = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT &&
+       !parse_u32_range(value, 0, DISPLAY_OFF_MAX_S, &display_off))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid display off field");
+  }
+  if (result == FORM_PRESENT) {
+    next.display_off_s = display_off;
   }
 
   if (!config_apply(s_cfg, &next)) {

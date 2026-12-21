@@ -151,10 +151,11 @@ FeatherWing shows the address, taking turns with the password, instead of `BAT`
 while WiFi is connected or the hotspot is on.
 
 The display is bright for one minute after a status change of the camera, GPS or
-WiFi, then dim, and off after five minutes. The next change switches it on again.
+WiFi, then dim, and off after five minutes (**Display Off**, see
+[Configuration](#5-configuration)). The next change switches it on again.
 A dark display means that nothing changed; the LED still shows the status. The
-display stays on while WiFi is on. Set `ALPHALOC_DISPLAY_OFF_S` to change the
-time. The picture moves by a few pixels over time to limit burn-in.
+display stays on while WiFi is on. The picture moves by a few pixels over time to
+limit burn-in.
 
 If the display stops responding, AlphaLoc sets it up again every 10 seconds until
 it works. The 1.5" display cannot report faults. It is only set up again when it
@@ -184,6 +185,7 @@ remains open.
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 5 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
 | **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
+| **Display Off** | How long (seconds) after the last status change the display goes off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `300` |
 
 In the web interface, clearing a camera prefix removes that filter. Empty WiFi
 and AP SSIDs keep their existing names. Saved passwords are never shown: an empty
@@ -445,7 +447,6 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_DISPLAY_SSD1351` | Enable the 128x128 RGB display. | `0` |
 | `ALPHALOC_DISPLAY_MOSI_PIN`, `_SCK_PIN`, `_CS_PIN`, `_DC_PIN`, `_RST_PIN` | Pins of the RGB display. | (Board dependent) |
 | `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the one-colour displays. | `0` (`1` in `esp32s3-rgb`) |
-| `ALPHALOC_DISPLAY_OFF_S` | Switch the display off this many seconds after the last status change. `0` keeps it on. | `300` |
 | `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
