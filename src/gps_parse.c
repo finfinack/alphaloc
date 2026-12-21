@@ -78,6 +78,31 @@ bool gps_parse_set_date(gps_fix_t *fix, int year, int month, int day) {
   return true;
 }
 
+bool gps_parse_build_time(gps_fix_t *fix, const char *date, const char *time) {
+  static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  char name[4];
+  int day;
+  int year;
+  unsigned hour;
+  unsigned minute;
+  unsigned second;
+  if (sscanf(date, "%3s %d %d", name, &day, &year) != 3 ||
+      sscanf(time, "%2u:%2u:%2u", &hour, &minute, &second) != 3 || hour > 23 ||
+      minute > 59 || second > 59) {
+    return false;
+  }
+  const char *month = strstr(months, name);
+  if (month == NULL ||
+      !gps_parse_set_date(fix, year, (int)(month - months) / 3 + 1, day)) {
+    return false;
+  }
+  fix->hour = (uint8_t)hour;
+  fix->minute = (uint8_t)minute;
+  fix->second = (uint8_t)second;
+  fix->time_valid = true;
+  return true;
+}
+
 void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds) {
   if (!fix || !fix->time_valid || seconds == 0 ||
       !date_valid(fix->year, fix->month, fix->day)) {

@@ -45,6 +45,10 @@ typedef struct {
 } gps_config_t;
 
 void gps_init(const gps_config_t *cfg);
+// Puts a MediaTek receiver (Adafruit Ultimate GPS) into standby. Other receivers
+// ignore this and keep running. Call instead of gps_init(), before deep sleep;
+// gps_init() wakes the receiver again.
+void gps_standby(const gps_config_t *cfg);
 bool gps_get_latest(gps_fix_t *out_fix);
 bool gps_get_status(gps_status_t *out_status);
 // Advance the fix's UTC date/time by elapsed seconds, e.g. when resending a

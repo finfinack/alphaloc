@@ -41,5 +41,8 @@ bool gps_parse_deg_min(const char *value, const char *hemisphere,
                        bool is_latitude, double *out);
 // Leaves the fix unchanged and returns false if the date is not plausible.
 bool gps_parse_set_date(gps_fix_t *fix, int year, int month, int day);
+// Sets the date and time from __DATE__ and __TIME__. Returns false, with
+// time_valid unchanged, if they are not plausible.
+bool gps_parse_build_time(gps_fix_t *fix, const char *date, const char *time);
 
 #endif

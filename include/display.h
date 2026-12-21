@@ -76,8 +76,9 @@ typedef struct {
 // the display.
 bool display_init(void);
 void display_show_boot(bool dot_on);
-// Call about once a second. The display is bright for a minute after a status
-// change and dim otherwise. The picture moves slightly to limit burn-in.
+// Call about once a second. After a status change, the display is bright for a
+// minute, then dim, then off, but never off while WiFi is on. The picture moves
+// slightly to limit burn-in. After a fault, the display is set up again.
 void display_show_status(const display_status_t *status);
 
 // Draws the status lines, moved by dx and dy pixels, into a frame. The
@@ -88,11 +89,12 @@ void display_render_status(const display_status_t *status, int dx, int dy,
 extern const uint16_t display_status_palette[16]; // RGB565
 
 // Implemented once per panel, in display_ssd*.c.
-bool display_panel_init(void); // Leaves the panel off.
+// Leaves the panel off. Can be called again to set it up anew.
+bool display_panel_init(void);
 // The palette is RGB565 and ignored by the one-colour panels.
 bool display_panel_draw(const uint8_t frame[DISPLAY_FRAME_SIZE],
                         const uint16_t palette[16]);
-bool display_panel_on(void);
+bool display_panel_set_on(bool on);
 bool display_panel_set_dim(bool dim);
 
 #endif

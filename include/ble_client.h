@@ -23,6 +23,9 @@ bool ble_client_location_delivered(void);
 // Paired devices, mostly cameras, and how many can be stored. A full store
 // blocks pairing with a new camera.
 void ble_client_get_bond_count(int *count, int *max);
+// While the window is open, AlphaLoc pairs with new cameras. Otherwise it does so
+// only if no device is paired. Closed at start.
+void ble_client_set_pairing_window(bool open);
 // Forgets all paired devices and ends the camera link. Returns false if the
 // request could not be queued.
 bool ble_client_forget_cameras(void);

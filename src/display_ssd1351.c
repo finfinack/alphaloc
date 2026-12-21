@@ -61,21 +61,11 @@ static bool send(int cmd, const void *params, size_t len) {
   return err == ESP_OK;
 }
 
-bool display_panel_init(void) {
-  gpio_config_t rst_cfg = {
-      .pin_bit_mask = 1ULL << ALPHALOC_DISPLAY_RST_PIN,
-      .mode = GPIO_MODE_OUTPUT,
-  };
-  esp_err_t err = gpio_config(&rst_cfg);
-  if (err != ESP_OK) {
-    ESP_LOGW(TAG, "Reset pin config failed: %s", esp_err_to_name(err));
-    return false;
+// Does nothing if an earlier attempt already set up the bus.
+static bool connect_panel(void) {
+  if (s_io != NULL) {
+    return true;
   }
-  gpio_set_level(ALPHALOC_DISPLAY_RST_PIN, 0);
-  vTaskDelay(pdMS_TO_TICKS(10) + 1);
-  gpio_set_level(ALPHALOC_DISPLAY_RST_PIN, 1);
-  vTaskDelay(pdMS_TO_TICKS(10) + 1);
-
   spi_bus_config_t bus_cfg = {
       .mosi_io_num = ALPHALOC_DISPLAY_MOSI_PIN,
       .miso_io_num = -1,
@@ -84,7 +74,7 @@ bool display_panel_init(void) {
       .quadhd_io_num = -1,
       .max_transfer_sz = sizeof(s_rows),
   };
-  err = spi_bus_initialize(SPI_HOST_ID, &bus_cfg, SPI_DMA_CH_AUTO);
+  esp_err_t err = spi_bus_initialize(SPI_HOST_ID, &bus_cfg, SPI_DMA_CH_AUTO);
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "SPI setup failed: %s", esp_err_to_name(err));
     return false;
@@ -102,7 +92,29 @@ bool display_panel_init(void) {
                                  &s_io);
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "SPI device setup failed: %s", esp_err_to_name(err));
+    s_io = NULL;
     spi_bus_free(SPI_HOST_ID);
+    return false;
+  }
+  return true;
+}
+
+bool display_panel_init(void) {
+  gpio_config_t rst_cfg = {
+      .pin_bit_mask = 1ULL << ALPHALOC_DISPLAY_RST_PIN,
+      .mode = GPIO_MODE_OUTPUT,
+  };
+  esp_err_t err = gpio_config(&rst_cfg);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Reset pin config failed: %s", esp_err_to_name(err));
+    return false;
+  }
+  gpio_set_level(ALPHALOC_DISPLAY_RST_PIN, 0);
+  vTaskDelay(pdMS_TO_TICKS(10) + 1);
+  gpio_set_level(ALPHALOC_DISPLAY_RST_PIN, 1);
+  vTaskDelay(pdMS_TO_TICKS(10) + 1);
+
+  if (!connect_panel()) {
     return false;
   }
 
@@ -159,7 +171,7 @@ bool display_panel_draw(const uint8_t frame[DISPLAY_FRAME_SIZE],
   return true;
 }
 
-bool display_panel_on(void) { return send(0xAF, NULL, 0); }
+bool display_panel_set_on(bool on) { return send(on ? 0xAF : 0xAE, NULL, 0); }
 
 bool display_panel_set_dim(bool dim) {
   const uint8_t brightness = dim ? BRIGHTNESS_DIM : BRIGHTNESS_BRIGHT;

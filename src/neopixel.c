@@ -159,8 +159,14 @@ void neopixel_init(int gpio_pin, uint8_t brightness) {
   tx_config.flags.with_dma = 0;
   tx_config.flags.invert_out = 0;
 
-  ESP_ERROR_CHECK(rmt_new_tx_channel(&tx_config, &s_tx_chan));
-  ESP_ERROR_CHECK(rmt_new_led_strip_encoder(tx_config.resolution_hz, &s_led_encoder));
+  // On failure the LED stays off, see neopixel_set_rgb().
+  esp_err_t err = rmt_new_tx_channel(&tx_config, &s_tx_chan);
+  if (err == ESP_OK) {
+    err = rmt_new_led_strip_encoder(tx_config.resolution_hz, &s_led_encoder);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "LED setup failed: %s", esp_err_to_name(err));
+  }
 }
 
 void neopixel_set_rgb(uint8_t r, uint8_t g, uint8_t b) {

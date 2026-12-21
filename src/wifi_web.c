@@ -79,6 +79,15 @@ static esp_timer_handle_t s_reconnect_timer = NULL;
 static uint8_t s_sta_retry_count = 0;
 
 static void wifi_cleanup_resources(void) {
+  // First, because the handler uses what is freed below. This waits until a
+  // running handler is done.
+  if (s_wifi_handlers_registered) {
+    esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                 &wifi_event_handler);
+    esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                 &wifi_event_handler);
+    s_wifi_handlers_registered = false;
+  }
   if (s_server) {
     httpd_stop(s_server);
     s_server = NULL;
@@ -90,22 +99,17 @@ static void wifi_cleanup_resources(void) {
   }
   esp_wifi_stop();
   esp_wifi_deinit();
+  // Also detaches the default event handlers, which may still have to handle
+  // the stop.
   if (s_netif_sta) {
-    esp_netif_destroy(s_netif_sta);
+    esp_netif_destroy_default_wifi(s_netif_sta);
     s_netif_sta = NULL;
   }
   if (s_netif_ap) {
-    esp_netif_destroy(s_netif_ap);
+    esp_netif_destroy_default_wifi(s_netif_ap);
     s_netif_ap = NULL;
   }
   s_netif = NULL;
-  if (s_wifi_handlers_registered) {
-    esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                 &wifi_event_handler);
-    esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                 &wifi_event_handler);
-    s_wifi_handlers_registered = false;
-  }
   esp_event_loop_delete_default();
   s_started = false;
   s_ap_active = false;

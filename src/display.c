@@ -14,6 +14,14 @@
 #endif
 
 #define BRIGHT_US 60000000LL
+// The display goes off this long after the last status change, 0 for never.
+#ifndef ALPHALOC_DISPLAY_OFF_S
+#define ALPHALOC_DISPLAY_OFF_S 300
+#endif
+#define OFF_US (ALPHALOC_DISPLAY_OFF_S * 1000000LL)
+// Set up the display again after this many failed updates in a row.
+#define FAILURES_MAX 3
+#define RETRY_US 10000000LL
 #define SHIFT_INTERVAL_US 60000000LL
 // Free space around the text, see display_render_status().
 #define SHIFT_STEPS_X 4
@@ -29,14 +37,22 @@ static uint8_t s_frame[DISPLAY_FRAME_SIZE];
 static display_status_t s_last_status;
 static int64_t s_last_change_us;
 static bool s_dim;
-static bool s_failed;
+static bool s_on;
+static uint8_t s_failures; // In a row, at most FAILURES_MAX.
+static int64_t s_next_start_us;
 
-static void draw(const uint8_t *frame, const uint16_t *palette) {
-  bool ok = display_panel_draw(frame, palette);
-  if (!ok && !s_failed) {
+static bool draw(const uint8_t *frame, const uint16_t *palette) {
+  if (display_panel_draw(frame, palette)) {
+    s_failures = 0;
+    return true;
+  }
+  if (s_failures == 0) {
     ESP_LOGW(TAG, "Display update failed");
   }
-  s_failed = !ok;
+  if (s_failures < FAILURES_MAX) {
+    s_failures++;
+  }
+  return false;
 }
 
 bool display_init(void) {
@@ -46,11 +62,11 @@ bool display_init(void) {
   }
   // The panel memory is random after power-on, so fill it before switching on.
   display_show_boot(true);
-  if (!display_panel_on()) {
+  s_on = display_panel_set_on(true);
+  if (!s_on) {
     ESP_LOGW(TAG, "Display switch-on failed");
-    return false;
   }
-  return true;
+  return s_on;
 }
 
 void display_show_boot(bool dot_on) {
@@ -73,6 +89,18 @@ void display_show_boot(bool dot_on) {
 #endif
 }
 
+// Sets up the panel again and shows s_frame. It may have lost its settings in a
+// fault, which the RGB panel cannot report, so this also ends an off period.
+static void restart_panel(int64_t now) {
+  if (now < s_next_start_us) {
+    return;
+  }
+  s_next_start_us = now + RETRY_US;
+  s_dim = false; // The setup makes it bright.
+  s_on = display_panel_init() && draw(s_frame, display_status_palette) &&
+         display_panel_set_on(true);
+}
+
 void display_show_status(const display_status_t *status) {
   int64_t now = esp_timer_get_time();
   if (s_last_change_us == 0 || status->camera != s_last_status.camera ||
@@ -84,15 +112,28 @@ void display_show_status(const display_status_t *status) {
   }
   s_last_status = *status;
 
-  bool dim = now - s_last_change_us > BRIGHT_US;
-  if (dim != s_dim && display_panel_set_dim(dim)) {
-    s_dim = dim;
+  if (OFF_US > 0 && !status->wifi_on && now - s_last_change_us > OFF_US) {
+    if (s_on && display_panel_set_on(false)) {
+      s_on = false;
+      s_next_start_us = 0;
+    }
+    return;
   }
 
   int step = (int)((now / SHIFT_INTERVAL_US) % (SHIFT_STEPS_X * SHIFT_STEPS_Y));
   display_render_status(status, step % SHIFT_STEPS_X, step / SHIFT_STEPS_X,
                         s_frame);
-  draw(s_frame, display_status_palette);
+  if (!s_on) {
+    restart_panel(now);
+    return;
+  }
+  bool dim = now - s_last_change_us > BRIGHT_US;
+  if (dim != s_dim && display_panel_set_dim(dim)) {
+    s_dim = dim;
+  }
+  if (!draw(s_frame, display_status_palette) && s_failures >= FAILURES_MAX) {
+    s_on = false;
+  }
 }
 
 #endif

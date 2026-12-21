@@ -43,6 +43,17 @@ static void check_date(int year, int month, int day, int want_year,
   }
 }
 
+static void check_build_time(const char *date, const char *time, bool want,
+                             int year, int month, int day) {
+  gps_fix_t fix = {0};
+  bool got = gps_parse_build_time(&fix, date, time);
+  if (got != want || fix.time_valid != want ||
+      (want && (fix.year != year || fix.month != month || fix.day != day))) {
+    printf("FAIL build time %s %s\n", date, time);
+    s_failures++;
+  }
+}
+
 static void check_date_invalid(int year, int month, int day) {
   gps_fix_t fix = {.year = 2027, .month = 5, .day = 6};
   if (gps_parse_set_date(&fix, year, month, day) || fix.year != 2027 ||
@@ -260,6 +271,13 @@ int main(void) {
   // Two rollovers back is not a rollover but a wrong date.
   check_date_invalid(2000, 1, 1);
   check_date_invalid(2006, 1, 1);
+
+  check_build_time("Dec 21 2026", "09:08:07", true, 2026, 12, 21);
+  // __DATE__ pads the day with a space.
+  check_build_time("Jan  1 2027", "23:59:59", true, 2027, 1, 1);
+  check_build_time("??? ?? ????", "??:??:??", false, 0, 0, 0);
+  check_build_time("Foo 21 2026", "09:08:07", false, 0, 0, 0);
+  check_build_time("Dec 21 2026", "24:00:00", false, 0, 0, 0);
 
   gps_fix_t fix = {.time_valid = true,
                    .year = 2027,

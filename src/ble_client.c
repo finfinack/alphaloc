@@ -1,9 +1,11 @@
 #include "ble_client.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "ble_config_server.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "host/ble_att.h"
@@ -20,6 +22,10 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include "store/config/ble_store_config.h"
 #include "timezone.h"
+
+#if MYNEWT_VAL(BLE_RESTART_PAIR)
+#error "NimBLE must not pair again by itself, see CMakeLists.txt"
+#endif
 
 static const char *TAG = "ble_client";
 
@@ -100,6 +106,11 @@ static struct ble_npl_callout s_scan_check_callout;
 static bool s_scan_check_initialized;
 static uint8_t s_connect_idle_checks;
 
+// Well below the 5 s of the task watchdog.
+#define WATCHDOG_INTERVAL_MS 1000
+static struct ble_npl_callout s_watchdog_callout;
+static esp_task_wdt_user_handle_t s_watchdog_user;
+
 // Each scan round clears the controller's duplicate filter, so devices that
 // were passed over are reported again and judged anew.
 #define SCAN_ROUND_MS 10000
@@ -114,7 +125,6 @@ typedef struct {
   ble_addr_t addr;
   int64_t last_seen_us; // 0 marks a free entry.
   int64_t ignore_until_us;
-  uint8_t failed_attempts;
   bool is_camera;
   char name[CONFIG_STR_MAX_32];
 } seen_device_t;
@@ -169,6 +179,7 @@ static bool s_ff02_cccd_sent;
 #if ALPHALOC_VERBOSE
 static bool s_payload_logged;
 #endif
+static atomic_bool s_pairing_window;
 static bool s_bonded_camera;
 static bool s_rebond_attempted;
 static bool s_retried_disc_after_enc;
@@ -298,6 +309,13 @@ static bool peer_is_bonded(const ble_addr_t *addr) {
     }
   }
   return false;
+}
+
+// Anyone can pose as a Sony camera, or copy the address of a paired one, and
+// would receive the location once paired. So pairing, also again, needs the
+// window, unless no device is paired yet.
+static bool pairing_allowed(void) {
+  return atomic_load(&s_pairing_window) || !has_bonded_peer();
 }
 
 static bool addr_equal(const ble_addr_t *a, const ble_addr_t *b) {
@@ -487,9 +505,17 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
     VLOGI("ADV ignored: mac %s != %s", addr_str, cfg.camera_mac_prefix);
     return false;
   }
+  if (now < dev->ignore_until_us) {
+    VLOGI("ADV ignored: %s failed recently", addr_str);
+    return false;
+  }
   if (peer_is_bonded(&desc->addr)) {
     VLOGI("ADV matched paired camera: %s", addr_str);
     return true;
+  }
+  if (!pairing_allowed()) {
+    VLOGI("ADV ignored: %s is not paired, pairing window closed", addr_str);
+    return false;
   }
 
   if (cfg.camera_name_prefix[0] != '\0') {
@@ -503,10 +529,6 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
       return false;
     }
   }
-  if (now < dev->ignore_until_us) {
-    VLOGI("ADV ignored: %s failed recently", addr_str);
-    return false;
-  }
   if (now - s_search_started_us < PAIRED_HEAD_START_US && has_bonded_peer()) {
     VLOGI("ADV deferred: looking for a paired camera before %s", addr_str);
     return false;
@@ -515,29 +537,25 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
   return true;
 }
 
-// Keeps a camera that does not pair from blocking the others. Paired cameras
-// are never ignored.
+// Leaves enough time to try another camera, and is short enough to try this one
+// again while the pairing window is open.
+#define IGNORE_CAMERA_US (15LL * 1000000LL)
+
+static void ignore_camera(void) {
+  int64_t now = esp_timer_get_time();
+  seen_device_t *dev = remember_device(&s_camera_addr, now);
+  dev->is_camera = true;
+  dev->ignore_until_us = now + IGNORE_CAMERA_US;
+}
+
+// Keeps a camera that does not pair from blocking the others.
 static void ignore_unpaired_camera(const ble_addr_t *peer_id_addr) {
   if (s_bonded_camera || peer_is_bonded(&s_camera_addr) ||
       peer_is_bonded(peer_id_addr)) {
     return;
   }
-  static const uint16_t delays_s[] = {60, 300, 900};
-  const uint8_t last = sizeof(delays_s) / sizeof(delays_s[0]) - 1;
-  int64_t now = esp_timer_get_time();
-  seen_device_t *dev = remember_device(&s_camera_addr, now);
-  dev->is_camera = true;
-  // Keep first-time pairing responsive: without a paired camera, only leave
-  // enough time to try another one.
-  uint16_t delay_s = 15;
-  if (has_bonded_peer()) {
-    delay_s = delays_s[dev->failed_attempts];
-    if (dev->failed_attempts < last) {
-      dev->failed_attempts++;
-    }
-  }
-  dev->ignore_until_us = now + delay_s * 1000000LL;
-  ESP_LOGI(TAG, "Camera did not pair; ignoring it for %u s", delay_s);
+  ignore_camera();
+  ESP_LOGI(TAG, "Camera did not pair; ignoring it for a while");
 }
 
 static int gatt_disc_chrs_cb(uint16_t conn_handle,
@@ -611,6 +629,31 @@ static void reconnect_camera_discovery(void) {
     ESP_LOGW(TAG, "Camera discovery reconnect failed: %d", rc);
   }
   schedule_camera_setup_retry();
+}
+
+// Ends a link that is not going to be encrypted, so that it does not block other
+// cameras until the setup deadline.
+static void drop_unencrypted_camera(void) {
+  ignore_camera();
+  reconnect_camera_discovery();
+}
+
+// Encrypts the link with the stored key. Without one, this pairs.
+static void start_security(void) {
+  s_last_security_attempt_us = esp_timer_get_time();
+  struct ble_gap_conn_desc desc;
+  int rc = ble_gap_conn_find(s_handles.conn_handle, &desc);
+  if (rc == 0) {
+    if (!peer_is_bonded(&desc.peer_id_addr) && !pairing_allowed()) {
+      ESP_LOGW(TAG, "Camera is not paired and the pairing window is closed");
+      drop_unencrypted_camera();
+      return;
+    }
+    rc = ble_gap_security_initiate(s_handles.conn_handle);
+  }
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Security start failed: %d", rc);
+  }
 }
 
 static int discovery_started(int rc) {
@@ -1093,12 +1136,8 @@ static void retry_camera_setup(void) {
     if (now - s_last_security_attempt_us <= 3000000) {
       return;
     }
-    s_last_security_attempt_us = now;
     ESP_LOGI(TAG, "Retrying BLE security");
-    int rc = ble_gap_security_initiate(s_handles.conn_handle);
-    if (rc != 0) {
-      ESP_LOGW(TAG, "Security retry start failed: %d", rc);
-    }
+    start_security();
     return;
   }
 
@@ -1858,11 +1897,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
           ESP_LOGI(TAG, "Existing bond found; skipping pairing");
         }
         VLOGI("Start security");
-        s_last_security_attempt_us = esp_timer_get_time();
-        int rc = ble_gap_security_initiate(s_handles.conn_handle);
-        if (rc != 0) {
-          ESP_LOGW(TAG, "Security start failed: %d", rc);
-        }
+        start_security();
         s_connecting_camera = false;
         schedule_camera_setup_retry();
       } else {
@@ -1970,6 +2005,10 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     return 0;
   }
   case BLE_GAP_EVENT_REPEAT_PAIRING: {
+    if (!atomic_load(&s_pairing_window)) {
+      ESP_LOGW(TAG, "Repeat pairing refused; pairing window closed");
+      return BLE_GAP_REPEAT_PAIRING_IGNORE;
+    }
     struct ble_gap_conn_desc desc;
     if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
       delete_camera_bond(&desc);
@@ -1988,7 +2027,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       schedule_camera_setup_retry();
     }
     if (!s_encrypted && !s_rebond_attempted &&
-        enc_failure_needs_rebond(event->enc_change.status)) {
+        enc_failure_needs_rebond(event->enc_change.status) &&
+        pairing_allowed()) {
       struct ble_gap_conn_desc desc;
       int rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
       if (rc == 0) {
@@ -1996,14 +2036,14 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         s_rebond_attempted = true;
         delete_camera_bond(&desc);
         ESP_LOGW(TAG, "Retrying pairing after missing or invalid camera key");
-        s_last_security_attempt_us = esp_timer_get_time();
-        rc = ble_gap_security_initiate(event->enc_change.conn_handle);
-        if (rc != 0) {
-          ESP_LOGW(TAG, "Security retry start failed: %d", rc);
-        }
+        start_security();
       } else {
         ESP_LOGW(TAG, "Camera connection lookup failed: %d", rc);
       }
+    } else if (!s_encrypted && has_bonded_peer()) {
+      // Outside the pairing window, a wrong key can also mean that something else
+      // uses the address of the camera, so keep the bond.
+      drop_unencrypted_camera();
     }
     if (s_encrypted) {
       struct ble_gap_conn_desc desc;
@@ -2109,7 +2149,34 @@ static void ble_on_sync(void) {
 #endif
 }
 
+// Restarts AlphaLoc if the host task no longer handles its events.
+static void watchdog_cb(struct ble_npl_event *event) {
+  (void)event;
+  esp_task_wdt_reset_user(s_watchdog_user);
+  int rc = ble_npl_callout_reset(
+      &s_watchdog_callout, ble_npl_time_ms_to_ticks32(WATCHDOG_INTERVAL_MS));
+  if (rc != 0) {
+    ESP_LOGE(TAG, "Watchdog scheduling failed: %d", rc);
+  }
+}
+
+static void start_watchdog(void) {
+  int rc = ble_npl_callout_init(&s_watchdog_callout,
+                               nimble_port_get_dflt_eventq(), watchdog_cb, NULL);
+  if (rc != 0) {
+    ESP_LOGE(TAG, "Watchdog initialization failed: %d", rc);
+    return;
+  }
+  esp_err_t err = esp_task_wdt_add_user("ble_host", &s_watchdog_user);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "BLE host is not watched: %s", esp_err_to_name(err));
+    return;
+  }
+  watchdog_cb(NULL);
+}
+
 static void ble_host_task(void *param) {
+  start_watchdog();
   nimble_port_run();
   nimble_port_freertos_deinit();
 }
@@ -2158,7 +2225,11 @@ void ble_client_init(const app_config_t *cfg) {
   s_payload_logged = false;
 #endif
 
-  nimble_port_init();
+  esp_err_t err = nimble_port_init();
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Bluetooth setup failed: %s", esp_err_to_name(err));
+    return;
+  }
   if (!s_location_callout_initialized) {
     int rc = ble_npl_callout_init(&s_location_callout,
                                  nimble_port_get_dflt_eventq(),
@@ -2237,6 +2308,10 @@ void ble_client_init(const app_config_t *cfg) {
   }
 
   nimble_port_freertos_init(ble_host_task);
+}
+
+void ble_client_set_pairing_window(bool open) {
+  atomic_store(&s_pairing_window, open);
 }
 
 void ble_client_set_focus_callback(ble_focus_cb_t cb, void *ctx) {

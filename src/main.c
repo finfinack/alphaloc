@@ -27,6 +27,9 @@
 
 #if ALPHALOC_BATTERY_MONITOR
 #include "battery.h"
+#include "battery_low.h"
+#include "esp_system.h"
+#include "power_off.h"
 #endif
 
 #if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_I2C
@@ -64,6 +67,10 @@
 #define ALPHALOC_LIGHT_SLEEP 0
 #endif
 
+#ifndef ALPHALOC_VERBOSE
+#define ALPHALOC_VERBOSE 0
+#endif
+
 static const char *TAG = "main";
 static app_config_t s_cfg;
 static atomic_bool s_config_window_active = false;
@@ -92,9 +99,36 @@ static void send_latest_location(void *ctx) {
   }
 }
 
+#if ALPHALOC_VERBOSE
+// Shows whether the stack sizes are right: the least that was ever free.
+static void log_free_stacks(void) {
+  static const char *const names[] = {
+      "nimble_host", "sys_evt",    "gps_task", "location_pub", "config_window",
+      "battery",     "status_led", "display",  "httpd",        "wifi",
+      "esp_timer",
+  };
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+    TaskHandle_t task = xTaskGetHandle(names[i]);
+    if (task != NULL) {
+      ESP_LOGI(TAG, "Free stack: %s %u", names[i],
+               (unsigned)uxTaskGetStackHighWaterMark(task));
+    }
+  }
+}
+#endif
+
 static void location_publisher_task(void *arg) {
   const app_config_t *cfg = (const app_config_t *)arg;
+#if ALPHALOC_VERBOSE
+  int64_t next_log_us = 0;
+#endif
   while (true) {
+#if ALPHALOC_VERBOSE
+    if (esp_timer_get_time() >= next_log_us) {
+      log_free_stacks();
+      next_log_us = esp_timer_get_time() + 60000000LL;
+    }
+#endif
     send_latest_location(arg);
     app_config_t cfg_snapshot;
     if (!config_get_snapshot(cfg, &cfg_snapshot)) {
@@ -112,6 +146,7 @@ static void config_window_task(void *arg) {
     cfg_snapshot = *cfg;
     config_validate(&cfg_snapshot);
   }
+  ble_client_set_pairing_window(true);
 #if ALPHALOC_BLE_CONFIG
   ble_config_server_start();
 #endif
@@ -131,6 +166,7 @@ static void config_window_task(void *arg) {
   }
   wifi_web_stop();
 #endif
+  ble_client_set_pairing_window(false);
   atomic_store(&s_config_window_active, false);
   vTaskDelete(NULL);
 }
@@ -138,14 +174,30 @@ static void config_window_task(void *arg) {
 #if ALPHALOC_BATTERY_MONITOR
 static void battery_task(void *arg) {
   (void)arg;
+  uint8_t low_readings = 0;
   battery_read_now();
   // Without a battery, the voltage can look like one just after power-on.
   vTaskDelay(pdMS_TO_TICKS(10000));
-  battery_read_now();
   while (true) {
-    vTaskDelay(pdMS_TO_TICKS(60000));
+    battery_status_t status = {0};
     battery_read_now();
+    battery_get_status(&status);
+    if (battery_low_confirmed(&status, &low_readings)) {
+      power_off_request();
+    }
+    vTaskDelay(pdMS_TO_TICKS(low_readings > 0 ? 10000 : 60000));
   }
+}
+
+// After a brown-out, or when woken after switching off, one low reading is
+// enough. Starting WiFi could drain the battery further or cause a restart loop.
+// After any other start, battery_task() decides.
+static bool battery_empty_at_start(void) {
+  esp_reset_reason_t reason = esp_reset_reason();
+  battery_status_t status;
+  return (reason == ESP_RST_BROWNOUT || reason == ESP_RST_DEEPSLEEP) &&
+         battery_read_now() && battery_get_status(&status) &&
+         battery_is_low(&status);
 }
 #endif
 
@@ -350,6 +402,27 @@ static void display_task(void *arg) {
 void app_main(void) {
   ESP_LOGI(TAG, "AlphaLoc starting");
 
+  gps_config_t gps_cfg = {
+      .uart_num = GPS_UART_NUM,
+      .tx_pin = GPS_UART_TX_PIN,
+      .rx_pin = GPS_UART_RX_PIN,
+      .baud_rate = GPS_UART_BAUD,
+      .on_lock = send_latest_location,
+      .on_lock_ctx = &s_cfg,
+  };
+#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_I2C
+  esp_err_t bus_err = i2c_bus_init();
+  if (bus_err != ESP_OK) {
+    ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(bus_err));
+  }
+#endif
+#if ALPHALOC_BATTERY_MONITOR
+  battery_init();
+  if (power_off_requested() || battery_empty_at_start()) {
+    power_off(&gps_cfg);
+  }
+#endif
+
 #if CONFIG_PM_ENABLE
   // Configure automatic light sleep (Issue 3.4)
   esp_pm_config_t pm_config = {
@@ -390,8 +463,13 @@ void app_main(void) {
       .pull_down_en = GPIO_PULLDOWN_DISABLE,
       .intr_type = GPIO_INTR_DISABLE,
   };
-  ESP_ERROR_CHECK(gpio_config(&stemma_cfg));
-  ESP_ERROR_CHECK(gpio_set_level(ALPHALOC_STEMMA_QT_DISABLE_PIN, 0));
+  esp_err_t stemma_err = gpio_config(&stemma_cfg);
+  if (stemma_err == ESP_OK) {
+    stemma_err = gpio_set_level(ALPHALOC_STEMMA_QT_DISABLE_PIN, 0);
+  }
+  if (stemma_err != ESP_OK) {
+    ESP_LOGW(TAG, "STEMMA QT power stays on: %s", esp_err_to_name(stemma_err));
+  }
 #endif
   esp_err_t err = nvs_flash_init();
   bool nvs_ok = err == ESP_OK;
@@ -399,9 +477,14 @@ void app_main(void) {
       err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 #ifdef ALPHALOC_FACTORY_RESET
     if (ALPHALOC_FACTORY_RESET) {
-      ESP_ERROR_CHECK(nvs_flash_erase());
-      ESP_ERROR_CHECK(nvs_flash_init());
-      nvs_ok = true;
+      err = nvs_flash_erase();
+      if (err == ESP_OK) {
+        err = nvs_flash_init();
+      }
+      nvs_ok = err == ESP_OK;
+      if (!nvs_ok) {
+        ESP_LOGE(TAG, "Factory reset failed: %s", esp_err_to_name(err));
+      }
     } else {
       ESP_LOGW(TAG, "NVS needs erase but factory reset disabled; keeping data");
     }
@@ -416,29 +499,15 @@ void app_main(void) {
   config_load(&s_cfg);
   config_validate(&s_cfg);
 
-  gps_config_t gps_cfg = {
-      .uart_num = GPS_UART_NUM,
-      .tx_pin = GPS_UART_TX_PIN,
-      .rx_pin = GPS_UART_RX_PIN,
-      .baud_rate = GPS_UART_BAUD,
-      .on_lock = send_latest_location,
-      .on_lock_ctx = &s_cfg,
-  };
   gps_init(&gps_cfg);
 
   ble_client_init(&s_cfg);
   ble_client_set_focus_callback(send_latest_location, &s_cfg);
 
   BaseType_t ret;
-#if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_I2C
-  esp_err_t bus_err = i2c_bus_init();
-  if (bus_err != ESP_OK) {
-    ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(bus_err));
-  }
-#endif
 #if ALPHALOC_BATTERY_MONITOR
-  battery_init();
-  ret = xTaskCreate(battery_task, "battery", 3072, NULL, 4, NULL);
+  // power_off_request() also stops WiFi on this stack.
+  ret = xTaskCreate(battery_task, "battery", 4096, NULL, 4, NULL);
   if (ret != pdPASS) {
     ESP_LOGE(TAG, "Failed to create battery_task");
   }

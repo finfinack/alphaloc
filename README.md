@@ -93,6 +93,12 @@ The parts above were built with the older models, which have no display:
 5. Once paired, go to **Location Info. Link Set.** and enable it.
 6. The camera should now show the GPS icon (solid when receiving data).
 
+AlphaLoc pairs with the first camera at any time. To pair **another** camera, or
+the same one again after deleting AlphaLoc on it, switch AlphaLoc off and on and
+pair within the [configuration window](#5-configuration) (5 minutes by default).
+At other times it only connects to paired cameras, so that nobody nearby can pose
+as a camera and receive your location.
+
 ### 3. LED Status Codes
 
 The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multiple colors in sequence to report the status of different subsystems:
@@ -144,14 +150,21 @@ there is no fix, and `WIFI` instead of `BAT` while WiFi is on. The OLED
 FeatherWing shows the address, taking turns with the password, instead of `BAT`
 while WiFi is connected or the hotspot is on.
 
-The display is bright for one minute after a status change and dim otherwise. The
-picture moves by a few pixels over time to limit burn-in.
+The display is bright for one minute after a status change of the camera, GPS or
+WiFi, then dim, and off after five minutes. The next change switches it on again.
+A dark display means that nothing changed; the LED still shows the status. The
+display stays on while WiFi is on. Set `ALPHALOC_DISPLAY_OFF_S` to change the
+time. The picture moves by a few pixels over time to limit burn-in.
+
+If the display stops responding, AlphaLoc sets it up again every 10 seconds until
+it works. The 1.5" display cannot report faults. It is only set up again when it
+switches on.
 
 ### 5. Configuration
 
 > **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to the device settings during the config window. Passwords can be replaced but not read. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
-On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). WiFi stays on longer while the web page is open in a visible browser tab, up to one hour after power-on. During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`).
+On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). WiFi stays on longer while the web page is open in a visible browser tab, up to one hour after power-on. During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. During the window, any device nearby that poses as a Sony camera can pair too, so keep it short.
 
 BLE configuration uses a separate connection from the camera. After a config
 client disconnects, AlphaLoc advertises again while the configuration window
@@ -170,7 +183,7 @@ remains open.
 | **AP SSID/Pass** | Hotspot name and password on the web page. Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 5 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
-| **Config Window** | How long (seconds) settings can be changed after power-on, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
+| **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
 
 In the web interface, clearing a camera prefix removes that filter. Empty WiFi
 and AP SSIDs keep their existing names. Saved passwords are never shown: an empty
@@ -277,10 +290,14 @@ AlphaLoc acts as a BLE client to Sony cameras
 - **Optional MAC prefix filter**: `camera_mac_prefix` (if set)
 
 Paired cameras connect as soon as they are seen, whatever their name. The MAC
-filter applies to all cameras. If a camera is already paired, AlphaLoc looks for
-it for 10 seconds before trying an unpaired one. An unpaired camera that does not
-complete pairing is ignored for 1, then 5, then 15 minutes (15 seconds if nothing
-is paired yet).
+filter applies to all cameras. Unpaired cameras are ignored, except during the
+configuration window or if nothing is paired yet. If a camera is already paired,
+AlphaLoc looks for it for 10 seconds before trying an unpaired one. A camera that
+does not complete pairing is ignored for 15 seconds.
+
+If a paired camera no longer accepts its key, for example because AlphaLoc was
+deleted on it, AlphaLoc pairs again only during the configuration window. At other
+times it disconnects, keeps the pairing and tries again after 15 seconds.
 
 AlphaLoc scans 60% of the time for the first 10 minutes after power-on or a lost
 camera, then 30% of the time until it finds one.
@@ -396,12 +413,12 @@ The `platformio.ini` file defines several build environments for different purpo
 *   **`env:esp32c6`**: The standard production build for the ESP32-C6. Optimized for size. AlphaLoc itself logs nothing, and the system only warnings and errors.
 *   **`env:esp32c6-debug`**: A debugging environment.
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
-    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock.
+    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`.
 *   **`env:esp32c6-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
 *   **`env:esp32s3`**: The same for the ESP32-S3.
 *   **`env:esp32s3-debug`**: A debugging environment.
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
-    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock.
+    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`.
 *   **`env:esp32s3-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
 *   **`env:esp32s3-compact`**, **`env:esp32s3-oledwing`** and **`env:esp32s3-rgb`**: `esp32s3` with the 0.49" display, the OLED FeatherWing or the 1.5" RGB display. For another environment, add the matching `${common.display_..._build_flags}` to its `build_flags`.
 
@@ -414,9 +431,10 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_WIFI_WEB` | Enable internal settings web server. Set to `0` to remove WiFi stack and save power/flash. | `1` |
 | `ALPHALOC_BLE_CONFIG` | **Enable BLE configuration service.** Note: During the config window, anyone nearby can then read and change the settings via BLE, except for reading passwords! | `0` (DISABLED) |
 | `ALPHALOC_VERBOSE` | Enable extensive debug logging to serial UART. | `0` |
-| `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. | `0` |
+| `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. The time is the build time plus the time since power-on, so it is wrong. Switch off the automatic time correction of the camera, or check its clock afterwards. | `0` |
 | `ALPHALOC_NEOPIXEL_PIN`| GPIO pin number for the WS2812B NeoPixel. | (Board dependent) |
 | `ALPHALOC_BATTERY_MONITOR` | Enable MAX17048 / LC709203F battery monitor over I2C. | `0` |
+| `ALPHALOC_BATTERY_OFF_MV` | Switch off below this battery voltage, in millivolts, see below. `0` never switches off. | `3400` |
 | `ALPHALOC_BATTERY_SDA_PIN` | I2C SDA pin for battery monitor. | (Board dependent) |
 | `ALPHALOC_BATTERY_SCL_PIN` | I2C SCL pin for battery monitor. | (Board dependent) |
 | `ALPHALOC_BATTERY_I2C_POWER_PIN` | Optional power-enable pin for I2C battery monitor. | (Unset) |
@@ -427,6 +445,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_DISPLAY_SSD1351` | Enable the 128x128 RGB display. | `0` |
 | `ALPHALOC_DISPLAY_MOSI_PIN`, `_SCK_PIN`, `_CS_PIN`, `_DC_PIN`, `_RST_PIN` | Pins of the RGB display. | (Board dependent) |
 | `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the one-colour displays. | `0` (`1` in `esp32s3-rgb`) |
+| `ALPHALOC_DISPLAY_OFF_S` | Switch the display off this many seconds after the last status change. `0` keeps it on. | `300` |
 | `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
@@ -452,6 +471,20 @@ the charger instead. Above 4.21 V, the voltage comes from the charger, and
 AlphaLoc shows **on USB power** instead of a level. A full battery on USB can
 show this too. Without a battery, a wrong level can show for the first 10 seconds
 after power-on.
+
+#### Low Battery
+
+With a battery monitor (ESP32-S3), AlphaLoc switches itself off when three
+readings in a row, 10 seconds apart, are below 3.4 V. This protects the battery
+from being discharged too far. The LED and display go dark and the camera loses
+the connection. Charge the battery, then press **BOOT** or **RESET** to start again.
+
+- With an almost empty battery, AlphaLoc can also switch off while charging. Wait a
+  few minutes before starting it.
+- Only MediaTek receivers such as the Adafruit Ultimate GPS go into standby. Others,
+  such as the u-blox NEO-6M, keep running and can still empty the battery in a day
+  or less. Use a power switch with them.
+- The ESP32-C6 build cannot measure the battery and does not switch off.
 
 **Security Best Practices:**
 - Keep `ALPHALOC_BLE_CONFIG=0` in production builds

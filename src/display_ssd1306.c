@@ -48,7 +48,11 @@
 static const char *TAG = "ssd1306";
 static esp_lcd_panel_io_handle_t s_io;
 
-bool display_panel_init(void) {
+// Does nothing if an earlier attempt already added the device.
+static bool connect_panel(void) {
+  if (s_io != NULL) {
+    return true;
+  }
   i2c_master_bus_handle_t bus = i2c_bus_get();
   if (bus == NULL) {
     return false;
@@ -64,7 +68,15 @@ bool display_panel_init(void) {
   };
   esp_err_t err = esp_lcd_new_panel_io_i2c(bus, &io_cfg, &s_io);
   if (err != ESP_OK) {
+    s_io = NULL;
     ESP_LOGW(TAG, "I2C setup failed: %s", esp_err_to_name(err));
+    return false;
+  }
+  return true;
+}
+
+bool display_panel_init(void) {
+  if (!connect_panel()) {
     return false;
   }
 
@@ -89,7 +101,8 @@ bool display_panel_init(void) {
       0xA4, 0xA6, // Show memory, not inverted
   };
   // The controller accepts the whole sequence as one command transfer.
-  err = esp_lcd_panel_io_tx_param(s_io, init[0], init + 1, sizeof(init) - 1);
+  esp_err_t err =
+      esp_lcd_panel_io_tx_param(s_io, init[0], init + 1, sizeof(init) - 1);
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "No answer at address 0x%02x: %s", ALPHALOC_DISPLAY_I2C_ADDR,
              esp_err_to_name(err));
@@ -114,8 +127,8 @@ bool display_panel_draw(const uint8_t frame[DISPLAY_FRAME_SIZE],
              ESP_OK;
 }
 
-bool display_panel_on(void) {
-  return esp_lcd_panel_io_tx_param(s_io, 0xAF, NULL, 0) == ESP_OK;
+bool display_panel_set_on(bool on) {
+  return esp_lcd_panel_io_tx_param(s_io, on ? 0xAF : 0xAE, NULL, 0) == ESP_OK;
 }
 
 bool display_panel_set_dim(bool dim) {
