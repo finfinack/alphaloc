@@ -126,6 +126,7 @@ typedef struct {
   int64_t last_seen_us; // 0 marks a free entry.
   int64_t ignore_until_us;
   bool is_camera;
+  bool mtu_unanswered; // It never answered the MTU request, so stop asking.
   char name[CONFIG_STR_MAX_32];
 } seen_device_t;
 static seen_device_t s_seen_devices[SEEN_DEVICES_MAX];
@@ -183,8 +184,6 @@ static atomic_bool s_pairing_window;
 static bool s_bonded_camera;
 static bool s_rebond_attempted;
 static bool s_retried_disc_after_enc;
-// A camera never answered the MTU request, so stop asking until restart.
-static bool s_mtu_unanswered;
 
 // The status/mailbox and focus callback pair are protected by this lock.
 // Camera/GATT state belongs to the NimBLE host task after initialization.
@@ -541,11 +540,15 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
 // again while the pairing window is open.
 #define IGNORE_CAMERA_US (15LL * 1000000LL)
 
-static void ignore_camera(void) {
-  int64_t now = esp_timer_get_time();
-  seen_device_t *dev = remember_device(&s_camera_addr, now);
+// The entry of the camera that is connected or being connected.
+static seen_device_t *current_camera(void) {
+  seen_device_t *dev = remember_device(&s_camera_addr, esp_timer_get_time());
   dev->is_camera = true;
-  dev->ignore_until_us = now + IGNORE_CAMERA_US;
+  return dev;
+}
+
+static void ignore_camera(void) {
+  current_camera()->ignore_until_us = esp_timer_get_time() + IGNORE_CAMERA_US;
 }
 
 // Keeps a camera that does not pair from blocking the others.
@@ -684,7 +687,7 @@ static int mtu_exchanged_cb(uint16_t conn_handle,
   }
   if (error->status == BLE_HS_ETIMEOUT) {
     ESP_LOGW(TAG, "MTU exchange timed out; reconnecting without it");
-    s_mtu_unanswered = true;
+    current_camera()->mtu_unanswered = true;
     reconnect_camera_discovery();
     return 0;
   }
@@ -701,7 +704,7 @@ static int mtu_exchanged_cb(uint16_t conn_handle,
 // Asks for a larger MTU, so that a location fits in one write, then starts
 // discovery. Without it, locations are sent as long writes.
 static void start_camera_discovery(uint16_t conn_handle) {
-  if (s_mtu_unanswered) {
+  if (current_camera()->mtu_unanswered) {
     start_location_service_discovery(conn_handle);
     return;
   }
@@ -1070,6 +1073,11 @@ static bool location_lock_absent(void) {
          s_handles.chr_dd31 == 0;
 }
 
+// Without DD21, the camera cannot say whether it wants the time offsets.
+static bool location_flags_absent(void) {
+  return s_handles.loc_chrs_complete && s_handles.chr_dd21 == 0;
+}
+
 static void enable_location_updates(uint16_t conn_handle) {
   if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
       conn_handle != s_handles.conn_handle || s_loc_enable_in_flight ||
@@ -1086,6 +1094,10 @@ static void enable_location_updates(uint16_t conn_handle) {
       s_dd21_pending = false;
       start_dd21_read(conn_handle);
     }
+  } else if (location_flags_absent() && !s_dd21_ready) {
+    ESP_LOGI(TAG, "Camera has no DD21; sending the time offsets");
+    s_require_tz_dst = true;
+    s_dd21_ready = true;
   }
   if (!s_encrypted || !s_dd21_ready) {
     VLOGI("Deferring DD30/DD31 writes until encrypted and DD21 read");
@@ -1115,7 +1127,8 @@ static void enable_location_updates(uint16_t conn_handle) {
 }
 
 static bool location_characteristics_discovered(void) {
-  return s_handles.chr_dd11 != 0 && s_handles.chr_dd21 != 0 &&
+  return s_handles.chr_dd11 != 0 &&
+         (s_handles.chr_dd21 != 0 || location_flags_absent()) &&
          ((s_handles.chr_dd30 != 0 && s_handles.chr_dd31 != 0) ||
           location_lock_absent());
 }
@@ -2319,28 +2332,4 @@ void ble_client_set_focus_callback(ble_focus_cb_t cb, void *ctx) {
   s_focus_cb = cb;
   s_focus_ctx = ctx;
   portEXIT_CRITICAL(&s_client_lock);
-}
-
-void ble_client_deinit(void) {
-  portENTER_CRITICAL(&s_client_lock);
-  s_client.active = false;
-  s_client.connected = false;
-  s_client.bonded = false;
-  s_client.ready = false;
-  s_client.accepting = false;
-  s_client.pending = false;
-  portEXIT_CRITICAL(&s_client_lock);
-  // Keep the callout allocated while the NimBLE host and its queue are alive.
-  if (s_location_callout_initialized) {
-    ble_npl_callout_stop(&s_location_callout);
-  }
-  if (s_setup_retry_initialized) {
-    ble_npl_callout_stop(&s_setup_retry_callout);
-  }
-  if (s_scan_check_initialized) {
-    ble_npl_callout_stop(&s_scan_check_callout);
-  }
-  if (s_dsc_retry_initialized) {
-    ble_npl_callout_stop(&s_dsc_retry_callout);
-  }
 }

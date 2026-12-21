@@ -327,7 +327,8 @@ Within those services, AlphaLoc searches for:
 
 **Location Service (DD00)**
 
-- `0xDD21`: Flags read to determine if TZ/DST are required
+- `0xDD21`: Flags read to determine if TZ/DST are required. If it is
+  missing, AlphaLoc sends them
 - `0xDD01`: Status notifications; reports location linking switched on or off
 - `0xDD30`: Lock location (0x00 - Off, 0x01 - On)
 - `0xDD31`: Enable location updates (0x00 - Off, 0x01 - On)
@@ -492,6 +493,12 @@ the connection. Charge the battery, then press **BOOT** or **RESET** to start ag
 - Only enable BLE config for initial setup in controlled environments
 - Use WiFi config (`ALPHALOC_WIFI_WEB=1`) with strong AP password instead
 - Set your own hotspot password on the web page after first boot
+- Treat a lost or stolen AlphaLoc like a lost key. The WiFi passwords and the
+  pairing keys of your cameras are stored unencrypted, and anyone with USB access
+  can read them. Change the password of your WiFi network, and delete AlphaLoc in
+  the Bluetooth settings of each camera. A guest or phone hotspot instead of your
+  home network limits the damage. ESP32 flash encryption would prevent this, but
+  it cannot be undone and is not set up here.
 
 ### Tests
 
