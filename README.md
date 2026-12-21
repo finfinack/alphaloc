@@ -550,8 +550,9 @@ the connection. Charge the battery, then press **BOOT** or **RESET** to start ag
 
 ### Tests
 
-[test/host](test/host/) has tests that run on the development machine. Each file
-starts with the command that builds and runs it.
+[test/host](test/host/) has tests that run on the development machine.
+`test/host/run.sh` runs all of them. Each file starts with the command that
+builds and runs it alone.
 
 ## References
 
