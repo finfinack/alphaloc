@@ -9,6 +9,7 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 - **Dual Configuration**: Configurable via a Web Interface (WiFi) or BLE characteristics.
 - **Status Indicators**: NeoPixel (RGB LED) feedback for Camera connection, GPS fix, Battery, and WiFi status.
 - **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED, or an Adafruit OLED FeatherWing.
+- **Optional Track Log**: Records where you were and exports it as a GPX file. Off by default.
 - **Low Power**: WiFi is only on for a while after power-on, and Bluetooth sleeps between radio events.
 
 ## Hardware Support
@@ -94,8 +95,9 @@ The parts above were built with the older models, which have no display:
 6. The camera should now show the GPS icon (solid when receiving data).
 
 AlphaLoc pairs with the first camera at any time. To pair **another** camera, or
-the same one again after deleting AlphaLoc on it, switch AlphaLoc off and on and
-pair within the [configuration window](#5-configuration) (5 minutes by default).
+the same one again after deleting AlphaLoc on it, hold the
+[button](#5-buttons) for 3 seconds, or switch AlphaLoc off and on, and pair
+within the [configuration window](#6-configuration) (5 minutes by default).
 At other times it only connects to paired cameras, so that nobody nearby can pose
 as a camera and receive your location.
 
@@ -123,7 +125,7 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
     *   🔴 **Red**: <= 30%
 4.  **Fourth Flash: WiFi/Config (Optional)**
     *   🔵 **Blue**: Web server is active.
-    *   Skipped once the startup "Config Window" (first 5 minutes) is over and WiFi is off.
+    *   Skipped once the "Config Window" (first 5 minutes, or after a long button press) is over and WiFi is off.
 
 **Example**:
 *   🔴-🔴-🟢-🔵: No camera, no GPS, battery good, config mode active (just turned on).
@@ -140,19 +142,20 @@ With a display, each line shows a label and its status:
 |------|---------|
 | `CAM` | `OK`: receives locations. `IDLE`: accepts locations, but none was sent recently. `WAIT`: bonded, but does not accept locations. `PAIR`: connected, not bonded. `OFF`: not connected. |
 | `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `HOLD`: no fix, but the last position is still sent. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
-| `SAT` | Satellites in use. |
+| `SAT` | Satellites in use. Without a fix, two numbers show the search: `3/11` means that 3 of the 11 satellites in the sky are received well (9 at most is shown). A fix needs at least 4. If the first number stays at 0, move to a place with a better view of the sky. |
 | `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). On the 1.5" display, the dot is red once the position is too old to be sent (**Max GPS Age**). |
 | `BAT` | Battery level, `USB` on USB power with a full battery or none, or `--` without a reading. |
-| `WIFI` | `ON` while the settings can be changed. While WiFi is on, the 1.5" display and the OLED FeatherWing also show the address of the web page and, for the hotspot, its generated password (`PASS`). |
+| `WIFI` | `ON` while the settings can be changed. While WiFi is on, the 1.5" display and the OLED FeatherWing also show the address of the web page and, if the page needs it, the generated hotspot password (`PASS`). |
 
 The 0.49" display has room for four lines. It shows `AGE` instead of `SAT` while
-there is no fix, and `WIFI` instead of `BAT` while WiFi is on. The OLED
+there is no fix but a last position, and `WIFI` instead of `BAT` while WiFi is on. The OLED
 FeatherWing shows the address, taking turns with the password, instead of `BAT`
 while WiFi is connected or the hotspot is on.
 
 The display is bright for one minute after a status change of the camera, GPS or
 WiFi, then dim, and off after five minutes (**Display Off**, see
-[Configuration](#5-configuration)). The next change switches it on again.
+[Configuration](#6-configuration)). The next change or a [button](#5-buttons)
+switches it on again.
 A dark display means that nothing changed; the LED still shows the status. The
 display stays on while WiFi is on. The picture moves by a few pixels over time to
 limit burn-in.
@@ -161,11 +164,23 @@ If the display stops responding, AlphaLoc sets it up again every 10 seconds unti
 it works. The 1.5" display cannot report faults. It is only set up again when it
 switches on.
 
-### 5. Configuration
+### 5. Buttons
+
+| Press | Effect |
+|-------|--------|
+| Short | Switches the display on, or makes it bright again. |
+| 3 seconds | Also opens the configuration window, as after power-on. |
+
+This works with the BOOT button of both boards and with button A of the OLED
+FeatherWing. Do not hold BOOT while switching on or resetting, because the board
+then waits for new firmware instead of starting. The other FeatherWing buttons do
+nothing; button B shares its pin with the LED.
+
+### 6. Configuration
 
 > **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to the device settings during the config window. Passwords can be replaced but not read. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
-On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). WiFi stays on longer while the web page is open in a visible browser tab, up to one hour after power-on. During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. During the window, any device nearby that poses as a Sony camera can pair too, so keep it short.
+On startup, and when you hold a [button](#5-buttons) for 3 seconds, AlphaLoc enters a **Configuration Window** (default 5 minutes). WiFi stays on longer while the web page is open in a visible browser tab, up to one hour in total. During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. During the window, any device nearby that poses as a Sony camera can pair too, so keep it short.
 
 BLE configuration uses a separate connection from the camera. After a config
 client disconnects, AlphaLoc advertises again while the configuration window
@@ -184,8 +199,10 @@ remains open.
 | **AP SSID/Pass** | Hotspot name and password on the web page. Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 5 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
-| **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
+| **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on or a long button press, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
 | **Display Off** | How long (seconds) after the last status change the display goes off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `300` |
+| **Record Positions** | Switches the [track log](#7-track-log) on. Needs a hotspot password. Web interface only. | Off |
+| **Delete Positions After** | How long (days) the track log keeps positions, 1 to 90. Web interface only. | `7` |
 
 In the web interface, clearing a camera prefix removes that filter. Empty WiFi
 and AP SSIDs keep their existing names. Saved passwords are never shown: an empty
@@ -212,14 +229,14 @@ build sets `ALPHALOC_DEFAULT_WIFI_SSID`.
 
 Without a network, or if it can't connect within about 15 seconds, at power-on or
 after losing the connection, it starts an access point itself and keeps it until
-the next restart:
+the configuration window closes:
 
 - **SSID**: `AlphaLoc`
 - **Password**: generated on first boot, see below
 - **IP**: `192.168.4.1` (direct link to webserver: http://192.168.4.1/)
 
-The generated password is printed on the serial console each time the access
-point starts. Connect USB
+The generated password is printed on the serial console each time WiFi starts.
+Connect USB
 and run `pio device monitor` to read it, then set your own in the web page. The
 1.5" display and the OLED FeatherWing show it too, until you set your own. Anyone
 who can see the display can read it. To
@@ -280,6 +297,35 @@ build_flags =
 ```
 
 These values are used as defaults on first boot (or after a factory reset) and can still be changed later via the WiFi or BLE config UIs.
+
+### 7. Track Log
+
+AlphaLoc can record where you were and export it as a GPX file for map and photo
+software. Switch on **Record Positions** on the web page. It is off by default,
+because a lost or stolen device would show where you have been.
+
+- **What is recorded**: position, time and number of satellites, while there is a
+  fix. A new point is stored after moving about 15 meters, but at most every 10
+  seconds, or after 5 minutes without moving.
+- **Deletion**: positions are deleted after 7 days (1 to 90 can be set), also
+  after you switch the log off. AlphaLoc deletes them from the flash memory once an
+  hour. It needs the time from GPS for this, so nothing is deleted while it is
+  switched off or before it had a fix.
+- **Space**: about 65,000 points, enough for a week of moving without a break.
+  When it is full, the oldest are overwritten.
+- **Download and deletion**: once something is recorded, the web page has a link
+  to download all of it, and a button to delete all of it.
+- **Password**: while the log is on or holds positions, the web page asks for the
+  hotspot password when you open it over your own WiFi. Enter any user name. The
+  log cannot be used without a hotspot password.
+
+The positions are not encrypted, neither in the flash memory nor, on your own
+WiFi, during the download (HTTP). Someone with the device can read the flash
+memory over USB.
+
+The log has its own flash partition. Updating from an earlier version keeps the
+settings, but has to be done over USB with PlatformIO, which also writes the new
+partition table.
 
 ## BLE Client Details (Camera Link)
 
@@ -436,6 +482,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_VERBOSE` | Enable extensive debug logging to serial UART. | `0` |
 | `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. The time is the build time plus the time since power-on, so it is wrong. Switch off the automatic time correction of the camera, or check its clock afterwards. | `0` |
 | `ALPHALOC_NEOPIXEL_PIN`| GPIO pin number for the WS2812B NeoPixel. | (Board dependent) |
+| `ALPHALOC_BUTTON_PIN`, `ALPHALOC_BUTTON_2_PIN` | GPIO pins of buttons that connect to ground. Both do the same. | BOOT button; button A in `esp32s3-oledwing` |
 | `ALPHALOC_BATTERY_MONITOR` | Enable MAX17048 / LC709203F battery monitor over I2C. | `0` |
 | `ALPHALOC_BATTERY_OFF_MV` | Switch off below this battery voltage, in millivolts, see below. `0` never switches off. | `3400` |
 | `ALPHALOC_BATTERY_SDA_PIN` | I2C SDA pin for battery monitor. | (Board dependent) |
@@ -497,7 +544,8 @@ the connection. Charge the battery, then press **BOOT** or **RESET** to start ag
   pairing keys of your cameras are stored unencrypted, and anyone with USB access
   can read them. Change the password of your WiFi network, and delete AlphaLoc in
   the Bluetooth settings of each camera. A guest or phone hotspot instead of your
-  home network limits the damage. ESP32 flash encryption would prevent this, but
+  home network limits the damage. The same goes for the positions of the track
+  log, if you use it. ESP32 flash encryption would prevent this, but
   it cannot be undone and is not set up here.
 
 ### Tests

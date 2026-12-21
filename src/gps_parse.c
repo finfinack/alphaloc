@@ -119,6 +119,21 @@ void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds) {
   add_days(fix, days);
 }
 
+uint32_t gps_fix_unix_time(const gps_fix_t *fix) {
+  if (!fix->time_valid || !date_valid(fix->year, fix->month, fix->day)) {
+    return 0;
+  }
+  uint32_t days = 10957; // From 1970 to 2000, where date_valid() starts.
+  for (int year = 2000; year < fix->year; ++year) {
+    days += 337u + (uint32_t)days_in_month(year, 2);
+  }
+  for (int month = 1; month < fix->month; ++month) {
+    days += (uint32_t)days_in_month(fix->year, month);
+  }
+  days += fix->day - 1u;
+  return days * 86400u + fix->hour * 3600u + fix->minute * 60u + fix->second;
+}
+
 bool gps_fix_usable(const gps_fix_t *fix, int64_t now_us, uint32_t max_age_s) {
   if (!fix || !fix->valid) {
     return false;
@@ -466,6 +481,9 @@ bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us) {
     state->gsa_pending = true;
     state->gsa_supported = true;
   }
+  if (is_sentence(line, "GSV")) {
+    nmea_gsv_feed(&state->gsv, line, now_us);
+  }
   return false;
 }
 
@@ -475,5 +493,6 @@ void gps_state_get_status(const gps_state_t *state, int64_t now_us,
     *out = (gps_status_t){0};
   } else {
     *out = state->status;
+    nmea_gsv_get(&state->gsv, now_us, &out->visible, &out->strong);
   }
 }

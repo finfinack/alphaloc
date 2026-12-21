@@ -58,7 +58,10 @@ typedef enum {
 typedef struct {
   display_camera_t camera;
   display_gps_t gps;
-  uint8_t satellites;
+  uint8_t satellites; // In use.
+  // While searching, see gps.h.
+  uint8_t visible;
+  uint8_t strong;
   bool position_known;
   bool position_expired; // Too old to be sent to the camera.
   uint32_t position_age_s;
@@ -68,7 +71,7 @@ typedef struct {
   bool wifi_on;
   // The 64x32 display has no room for these. Empty if there is none.
   char wifi_address[16];
-  char hotspot_pass[16]; // Only for the generated password, see config.h.
+  char hotspot_pass[16]; // Only if generated and needed for the web page.
   bool alternate; // Changes every few seconds, for lines that take turns.
 } display_status_t;
 
@@ -81,6 +84,9 @@ void display_show_boot(bool dot_on);
 // or if off_after_s is 0. The picture moves slightly to limit burn-in. After a
 // fault, the display is set up again.
 void display_show_status(const display_status_t *status, uint32_t off_after_s);
+// Makes the next update bright and on, as after a status change. Call from the
+// same task.
+void display_wake(void);
 
 // Draws the status lines, moved by dx and dy pixels, into a frame. The
 // one-colour frames have 1 bit per pixel in SSD1306 page order. The RGB frame has

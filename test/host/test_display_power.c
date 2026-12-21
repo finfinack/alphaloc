@@ -118,6 +118,20 @@ int main(void) {
   run(&status, 5);
   check("one failed update", true, true, 2 + attempts + 1);
 
+  // A button.
+  int inits_before = s_inits;
+  run(&status, 300);
+  check("off again", false, false, inits_before);
+  display_wake();
+  run(&status, 1);
+  check("on after a button press", true, false, inits_before + 1);
+  run(&status, 60);
+  check("dims after a button press", true, true, inits_before + 1);
+  display_wake();
+  run(&status, 1);
+  check("bright after a button press", true, false, inits_before + 1);
+  run(&status, 60);
+
   // The setting applies at once.
   int inits = s_inits;
   s_off_after_s = 0;

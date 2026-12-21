@@ -58,6 +58,7 @@ static const glyph_t GLYPHS[] = {
     {'%', {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03}},
     {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}},
     {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
+    {'/', {0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10}},
     {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
     {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
     {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
@@ -167,7 +168,15 @@ static void format_gps(const display_status_t *status, char *line) {
 }
 
 static void format_satellites(const display_status_t *status, char *line) {
-  snprintf(line, LINE_SIZE, "SAT %u", (unsigned)status->satellites);
+  if (status->gps > DISPLAY_GPS_HOLD) {
+    snprintf(line, LINE_SIZE, "SAT %u", (unsigned)status->satellites);
+    return;
+  }
+  // Searching. One digit for the strong ones, or it would not fit on the RGB
+  // display. A fix needs 4.
+  snprintf(line, LINE_SIZE, "SAT %u/%u",
+           (unsigned)(status->strong > 9 ? 9 : status->strong),
+           (unsigned)(status->visible > 99 ? 99 : status->visible));
 }
 
 static void format_age(const display_status_t *status, char *line) {

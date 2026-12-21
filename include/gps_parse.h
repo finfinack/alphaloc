@@ -8,6 +8,7 @@
 #include <stdbool.h>
 
 #include "gps.h"
+#include "nmea_gsv.h"
 
 #define GPS_LINE_MAX 128
 
@@ -28,6 +29,7 @@ typedef struct {
   gps_constellation_t gsa_constellations;
   bool gsa_pending;
   bool gsa_supported;
+  nmea_gsv_t gsv;
 } gps_state_t;
 
 void gps_state_init(gps_state_t *state);
@@ -44,5 +46,7 @@ bool gps_parse_set_date(gps_fix_t *fix, int year, int month, int day);
 // Sets the date and time from __DATE__ and __TIME__. Returns false, with
 // time_valid unchanged, if they are not plausible.
 bool gps_parse_build_time(gps_fix_t *fix, const char *date, const char *time);
+// Seconds since 1970 of the fix's date and time, or 0 if they are not known.
+uint32_t gps_fix_unix_time(const gps_fix_t *fix);
 
 #endif

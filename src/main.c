@@ -5,6 +5,7 @@
 #if ALPHALOC_BLE_CONFIG
 #include "ble_config_server.h"
 #endif
+#include "buttons.h"
 #include "config.h"
 #include "display.h"
 #include "driver/gpio.h"
@@ -45,6 +46,7 @@
 #endif
 
 #if ALPHALOC_WIFI_WEB
+#include "track.h"
 #include "wifi_web.h"
 #endif
 
@@ -74,6 +76,10 @@
 static const char *TAG = "main";
 static app_config_t s_cfg;
 static atomic_bool s_config_window_active = false;
+static bool s_nvs_ok;
+#if ALPHALOC_DISPLAY
+static _Atomic TaskHandle_t s_display_task; // NULL while there is no display.
+#endif
 
 static bool get_location_for_send(gps_fix_t *out_fix) {
   gps_fix_t fix;
@@ -105,7 +111,7 @@ static void log_free_stacks(void) {
   static const char *const names[] = {
       "nimble_host", "sys_evt",    "gps_task", "location_pub", "config_window",
       "battery",     "status_led", "display",  "httpd",        "wifi",
-      "esp_timer",
+      "esp_timer",   "buttons",    "track",
   };
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
     TaskHandle_t task = xTaskGetHandle(names[i]);
@@ -153,7 +159,6 @@ static void config_window_task(void *arg) {
 #if ALPHALOC_WIFI_WEB
   wifi_web_start(cfg);
 #endif
-  atomic_store(&s_config_window_active, true);
   vTaskDelay(pdMS_TO_TICKS(cfg_snapshot.config_window_s * 1000ULL));
 #if ALPHALOC_BLE_CONFIG
   ble_config_server_stop();
@@ -169,6 +174,31 @@ static void config_window_task(void *arg) {
   ble_client_set_pairing_window(false);
   atomic_store(&s_config_window_active, false);
   vTaskDelete(NULL);
+}
+
+// Does nothing while the window is open.
+static void open_config_window(void) {
+  // Without NVS, settings cannot be saved and WiFi cannot start.
+  if (!s_nvs_ok || atomic_exchange(&s_config_window_active, true)) {
+    return;
+  }
+  if (xTaskCreate(config_window_task, "config_window", 4096, &s_cfg, 5, NULL) !=
+      pdPASS) {
+    ESP_LOGE(TAG, "Failed to create config_window_task");
+    atomic_store(&s_config_window_active, false);
+  }
+}
+
+static void on_button(button_event_t event) {
+  if (event == BUTTON_LONG) {
+    open_config_window();
+  }
+#if ALPHALOC_DISPLAY
+  TaskHandle_t display = atomic_load(&s_display_task);
+  if (display != NULL) {
+    xTaskNotifyGive(display);
+  }
+#endif
 }
 
 #if ALPHALOC_BATTERY_MONITOR
@@ -328,6 +358,8 @@ static void fill_display_status(const app_config_t *cfg,
   bool gps_lock = false;
   if (gps_get_status(&gps_status)) {
     status->satellites = gps_status.satellites;
+    status->visible = gps_status.visible;
+    status->strong = gps_status.strong;
     gps_lock = gps_status.has_lock;
     if (gps_status.has_lock) {
 #if ALPHALOC_FAKE_GPS
@@ -369,7 +401,8 @@ static void fill_display_status(const app_config_t *cfg,
   status->wifi_on = atomic_load(&s_config_window_active);
   wifi_web_get_address(status->wifi_address, sizeof(status->wifi_address));
   app_config_t wifi_cfg;
-  if (wifi_web_hotspot_active() && config_get_snapshot(cfg, &wifi_cfg) &&
+  if (config_get_snapshot(cfg, &wifi_cfg) &&
+      wifi_web_password_needed(&wifi_cfg) &&
       config_ap_pass_is_generated(&wifi_cfg)) {
     strncpy(status->hotspot_pass, wifi_cfg.ap_pass,
             sizeof(status->hotspot_pass) - 1);
@@ -390,6 +423,7 @@ static void display_task(void *arg) {
     display_show_boot(i % 2 == 0);
   }
   vTaskDelay(pdMS_TO_TICKS(500));
+  atomic_store(&s_display_task, xTaskGetCurrentTaskHandle());
   while (true) {
     display_status_t status;
     fill_display_status(cfg, &status);
@@ -399,7 +433,9 @@ static void display_task(void *arg) {
       config_validate(&cfg_snapshot);
     }
     display_show_status(&status, cfg_snapshot.display_off_s);
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)) > 0) {
+      display_wake(); // A button was pressed.
+    }
   }
 }
 #endif
@@ -477,7 +513,7 @@ void app_main(void) {
   }
 #endif
   esp_err_t err = nvs_flash_init();
-  bool nvs_ok = err == ESP_OK;
+  s_nvs_ok = err == ESP_OK;
   if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
       err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 #ifdef ALPHALOC_FACTORY_RESET
@@ -486,8 +522,8 @@ void app_main(void) {
       if (err == ESP_OK) {
         err = nvs_flash_init();
       }
-      nvs_ok = err == ESP_OK;
-      if (!nvs_ok) {
+      s_nvs_ok = err == ESP_OK;
+      if (!s_nvs_ok) {
         ESP_LOGE(TAG, "Factory reset failed: %s", esp_err_to_name(err));
       }
     } else {
@@ -523,17 +559,15 @@ void app_main(void) {
     ESP_LOGE(TAG, "Failed to create location_publisher_task");
   }
 
-  // Without NVS, settings cannot be saved and WiFi cannot start. GPS and the
-  // camera link work with the built-in defaults.
-  if (!nvs_ok) {
+#if ALPHALOC_WIFI_WEB
+  track_init(&s_cfg);
+#endif
+  // GPS and the camera link work with the built-in defaults.
+  if (!s_nvs_ok) {
     ESP_LOGE(TAG, "NVS unavailable: settings use defaults, no config window");
-  } else if (s_cfg.config_window_s > 0) {
-    ret =
-        xTaskCreate(config_window_task, "config_window", 4096, &s_cfg, 5, NULL);
-    if (ret != pdPASS) {
-      ESP_LOGE(TAG, "Failed to create config_window_task");
-    }
   }
+  open_config_window();
+  buttons_init(on_button);
 #ifdef ALPHALOC_NEOPIXEL_PIN
   ret = xTaskCreate(status_led_task, "status_led", 3072, &s_cfg, 1, NULL);
   if (ret != pdPASS) {

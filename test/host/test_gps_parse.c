@@ -1,5 +1,5 @@
 // Runs on the development machine, from the project root:
-//   cc -Wall -Iinclude src/gps_parse.c src/nmea_gsa.c \
+//   cc -Wall -Iinclude src/gps_parse.c src/nmea_gsa.c src/nmea_gsv.c \
 //     test/host/test_gps_parse.c -lm -o /tmp/gps_parse_test
 //   /tmp/gps_parse_test
 
@@ -50,6 +50,23 @@ static void check_build_time(const char *date, const char *time, bool want,
   if (got != want || fix.time_valid != want ||
       (want && (fix.year != year || fix.month != month || fix.day != day))) {
     printf("FAIL build time %s %s\n", date, time);
+    s_failures++;
+  }
+}
+
+static void check_unix_time(int year, int month, int day, int hour, int minute,
+                            int second, uint32_t want) {
+  gps_fix_t fix = {.time_valid = want != 0,
+                   .year = (uint16_t)year,
+                   .month = (uint8_t)month,
+                   .day = (uint8_t)day,
+                   .hour = (uint8_t)hour,
+                   .minute = (uint8_t)minute,
+                   .second = (uint8_t)second};
+  uint32_t got = gps_fix_unix_time(&fix);
+  if (got != want) {
+    printf("FAIL unix time of %04d-%02d-%02d: got %u, want %u\n", year, month,
+           day, (unsigned)got, (unsigned)want);
     s_failures++;
   }
 }
@@ -298,6 +315,13 @@ int main(void) {
   gps_fix_t no_time = fix;
   no_time.time_valid = false;
   check_advance(no_time, 30, 2027, 12, 31, 23, 59, 30);
+
+  check_unix_time(2000, 1, 1, 0, 0, 0, 946684800);
+  check_unix_time(2026, 12, 23, 4, 26, 40, 1798000000);
+  check_unix_time(2028, 2, 29, 23, 59, 59, 1835481599);
+  check_unix_time(2028, 3, 1, 0, 0, 0, 1835481600);
+  check_unix_time(2045, 12, 31, 23, 59, 59, 2398377599);
+  check_unix_time(2026, 12, 23, 4, 26, 40, 0); // Not valid.
 
   gps_fix_t held = {.valid = true, .last_fix_time_us = 1000000};
   const int64_t now = 1000000 + 300LL * 1000000;

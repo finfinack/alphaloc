@@ -21,7 +21,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "gps.h"
+#include "mbedtls/base64.h"
 #include "timezone.h"
+#include "track.h"
 #include "web_logo.h"
 
 #ifndef ALPHALOC_BATTERY_MONITOR
@@ -164,11 +166,6 @@ static bool start_softap(void) {
     atomic_store(&s_address, ip.ip.addr);
   }
   ESP_LOGI(TAG, "Started AP fallback: ssid=%s", cfg.ap_ssid);
-  if (config_ap_pass_is_generated(&cfg)) {
-    // Not a log message: release builds drop those, and this is the only way to
-    // learn the password of a new device.
-    printf("Hotspot \"%s\" password: %s\n", cfg.ap_ssid, cfg.ap_pass);
-  }
   return true;
 }
 
@@ -377,6 +374,77 @@ static bool reject_foreign_request(httpd_req_t *req) {
   return false;
 }
 
+// Compares without telling from the time how much was right.
+static bool password_equal(const char *a, const char *b) {
+  size_t len = strlen(b);
+  if (strlen(a) != len) {
+    return false;
+  }
+  uint8_t diff = 0;
+  for (size_t i = 0; i < len; ++i) {
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
+// Checks an "Authorization: Basic base64(user:password)" header. Any user name
+// will do.
+static bool login_valid(httpd_req_t *req, const char *pass, bool *given) {
+  static const char scheme[] = "Basic ";
+  char header[192];
+  unsigned char login[144];
+  size_t len = 0;
+  *given = false;
+  if (httpd_req_get_hdr_value_str(req, "Authorization", header,
+                                  sizeof(header)) != ESP_OK ||
+      strncasecmp(header, scheme, sizeof(scheme) - 1) != 0) {
+    return false;
+  }
+  *given = true;
+  const char *encoded = header + sizeof(scheme) - 1;
+  if (mbedtls_base64_decode(login, sizeof(login) - 1, &len,
+                            (const unsigned char *)encoded,
+                            strlen(encoded)) != 0) {
+    return false;
+  }
+  login[len] = '\0';
+  const char *colon = strchr((const char *)login, ':');
+  return colon != NULL && password_equal(colon + 1, pass);
+}
+
+static bool track_exists(const app_config_t *cfg) {
+  return cfg->track_log || track_has_points();
+}
+
+// Answers requests that are not allowed. While there is a track log, everyone on
+// the user's WiFi has to know the hotspot password. This covers all pages,
+// because the settings can change that password. Users of the hotspot know it.
+static bool reject_request(httpd_req_t *req) {
+  if (reject_foreign_request(req)) {
+    return true;
+  }
+  app_config_t cfg;
+  if (!config_get_snapshot(s_cfg, &cfg)) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Busy");
+    return true;
+  }
+  if (s_ap_active || cfg.ap_pass[0] == '\0' || !track_exists(&cfg)) {
+    return false;
+  }
+  bool given;
+  if (login_valid(req, cfg.ap_pass, &given)) {
+    return false;
+  }
+  if (given) {
+    vTaskDelay(pdMS_TO_TICKS(1000)); // Slows down guessing.
+  }
+  httpd_resp_set_status(req, "401 Unauthorized");
+  httpd_resp_set_hdr(req, "WWW-Authenticate",
+                     "Basic realm=\"AlphaLoc\", charset=\"UTF-8\"");
+  httpd_resp_sendstr(req, "Log in with the hotspot password and any user name.");
+  return true;
+}
+
 static void html_escape_attr(char *dst, size_t dst_len, const char *src) {
   size_t di = 0;
   if (!dst || dst_len == 0) {
@@ -545,6 +613,14 @@ static bool render_status(char *out, size_t out_len) {
                              : !cam_accepting ? "bonded, location not accepted"
                              : !cam_delivered ? "bonded, no location sent recently"
                                               : "bonded, receiving locations";
+  char satellites[64];
+  if (gps_status.has_lock) {
+    snprintf(satellites, sizeof(satellites), "%u sats, %s",
+             (unsigned)gps_status.satellites, gps_const_str);
+  } else {
+    snprintf(satellites, sizeof(satellites), "%u satellites visible, %u strong",
+             (unsigned)gps_status.visible, (unsigned)gps_status.strong);
+  }
   // Without a lock, the last position is still sent until it is too old.
   bool held = false;
   gps_fix_t fix;
@@ -589,7 +665,7 @@ static bool render_status(char *out, size_t out_len) {
   int written = snprintf(
       out, out_len,
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>GPS: %s, %u sats, %s</span></div>"
+      "<span>GPS: %s, %s</span></div>"
       "<div class=\"statusitem\">%s</div>"
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
       "<span>Camera: %s, %s</span></div>"
@@ -598,8 +674,8 @@ static bool render_status(char *out, size_t out_len) {
       "<span>%s</span></div>"
 #endif
       "<div class=\"statusitem\">Version: %s</div>",
-      gps_dot_class, gps_lock_str, (unsigned)gps_status.satellites,
-      gps_const_str, position, cam_dot_class, cam_conn_str, cam_bond_str,
+      gps_dot_class, gps_lock_str, satellites, position, cam_dot_class,
+      cam_conn_str, cam_bond_str,
 #if ALPHALOC_BATTERY_MONITOR
       bat_dot_class, bat_text,
 #endif
@@ -612,7 +688,7 @@ static void note_request(void) {
 }
 
 static esp_err_t handle_status(httpd_req_t *req) {
-  if (reject_foreign_request(req)) {
+  if (reject_request(req)) {
     return ESP_OK;
   }
   note_request();
@@ -680,7 +756,8 @@ static esp_err_t handle_status(httpd_req_t *req) {
   "if(restarted)location.replace('/');"                                        \
   "if(!s.matches(':active'))s.innerHTML=h}" /* Keep a link being tapped. */    \
   "catch(e){s.textContent='No connection. Settings are only available for a "  \
-  "while after power-on.'}clearTimeout(t)}setTimeout(poll,3000)}"              \
+  "while after power-on or a long button press.'}"                             \
+  "clearTimeout(t)}setTimeout(poll,3000)}"                                     \
   "setTimeout(poll,3000);"                                                     \
   "if(r)r.onsubmit=async e=>{e.preventDefault();"                              \
   "try{const a=await fetch('/restart',{method:'POST'});if(!a.ok)throw 0;"      \
@@ -690,7 +767,7 @@ static esp_err_t handle_status(httpd_req_t *req) {
   "</script>"
 
 static esp_err_t handle_root(httpd_req_t *req) {
-  if (reject_foreign_request(req)) {
+  if (reject_request(req)) {
     return ESP_OK;
   }
   note_request();
@@ -699,7 +776,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
     cfg = *s_cfg;
     config_validate(&cfg);
   }
-  const size_t page_len = 12288;
+  const size_t page_len = 14336;
   char *page = malloc(page_len);
   if (!page) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -741,6 +818,29 @@ static esp_err_t handle_root(httpd_req_t *req) {
            "min=\"0\" max=\"%u\" required value=\"%u\"></label>",
            DISPLAY_OFF_MAX_S, DISPLAY_OFF_MAX_S, (unsigned)cfg.display_off_s);
 #endif
+  char track_field[640] = "";
+  if (track_available()) {
+    snprintf(track_field, sizeof(track_field),
+             "<fieldset><legend>Track log</legend>"
+             "<label>Record positions<select name=\"track_log\">"
+             "<option value=\"0\">Off</option>"
+             "<option value=\"1\"%s>On</option></select></label>"
+             "<label>Delete positions after (days, 1 to %u)"
+             "<input name=\"track_days\" type=\"number\" "
+             "inputmode=\"numeric\" min=\"1\" max=\"%u\" required "
+             "value=\"%u\"></label>"
+             "<p>With a track log, this page asks for the hotspot password when "
+             "opened over your WiFi. Any user name works.</p></fieldset>",
+             cfg.track_log ? " selected" : "", TRACK_DAYS_MAX, TRACK_DAYS_MAX,
+             (unsigned)cfg.track_days);
+  }
+  const char *track_panel =
+      track_has_points()
+          ? "<form class=\"panel\" method=\"POST\" action=\"/track/delete\" "
+            "onsubmit=\"return confirm('Delete all recorded positions?')\">"
+            "<a href=\"/track.gpx\" download>Download track (GPX)</a> "
+            "<button>Delete track</button></form>"
+          : "";
   char *zone_options = render_zone_options(cfg.tz_rule);
   if (!zone_options) {
     free(page);
@@ -790,6 +890,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "onchange=\"ap_pass.disabled=checked\">"
       "No hotspot password (anyone nearby can join)</label>"
       "</fieldset>"
+      "%s"
       "<fieldset><legend>Advanced</legend>"
       "<label>Max GPS age (seconds, %u to %u)<input name=\"max_age_s\" "
       "type=\"number\" inputmode=\"numeric\" min=\"%u\" max=\"%u\" required "
@@ -806,6 +907,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "<form class=\"panel\" method=\"POST\" action=\"/forget\" "
       "onsubmit=\"return confirm('Forget all paired cameras? Each camera must "
       "then be paired again.')\">%s <button>Forget all</button></form>"
+      "%s"
       PAGE_SCRIPT "</body></html>",
       saved ? "<form class=\"panel\" name=\"restart\" method=\"POST\" "
               "action=\"/restart\">Saved. WiFi and config window changes apply "
@@ -815,13 +917,13 @@ static esp_err_t handle_root(httpd_req_t *req) {
       camera_mac, zone_options, (int)cfg.tz_offset_min, (int)cfg.dst_offset_min,
       CONFIG_STR_MAX_32 - 1, wifi_ssid, CONFIG_STR_MAX_64 - 1, wifi_pass_hint,
       CONFIG_STR_MAX_32 - 1, ap_ssid, CONFIG_STR_MAX_64 - 1, ap_pass_hint,
-      MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S, MAX_GPS_AGE_MIN_S,
+      track_field, MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S, MAX_GPS_AGE_MIN_S,
       MAX_GPS_AGE_MAX_S, (unsigned)cfg.max_gps_age_s,
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       (unsigned)(cfg.gps_interval_ms / 1000), CONFIG_WINDOW_MIN_S,
       CONFIG_WINDOW_MAX_S, CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S,
-      (unsigned)cfg.config_window_s, display_field, bonds_text);
+      (unsigned)cfg.config_window_s, display_field, bonds_text, track_panel);
   free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);
@@ -838,7 +940,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
-  if (reject_foreign_request(req)) {
+  if (reject_request(req)) {
     return ESP_OK;
   }
   // Maximum-length strings and normal numeric fields fit when percent-encoded.
@@ -1011,6 +1113,37 @@ static esp_err_t handle_save(httpd_req_t *req) {
     next.display_off_s = display_off;
   }
 
+  // Not sent without a track partition.
+  result = form_get(body, "track_log", value, sizeof(value));
+  uint32_t track_log = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT && !parse_u32_range(value, 0, 1, &track_log))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid track log field");
+  }
+  if (result == FORM_PRESENT) {
+    next.track_log = track_log != 0;
+  }
+
+  result = form_get(body, "track_days", value, sizeof(value));
+  uint32_t track_days = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT &&
+       !parse_u32_range(value, 1, TRACK_DAYS_MAX, &track_days))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid track days field");
+  }
+  if (result == FORM_PRESENT) {
+    next.track_days = track_days;
+  }
+
+  if (next.ap_pass[0] == '\0' && track_exists(&next)) {
+    return httpd_resp_send_err(
+        req, HTTPD_400_BAD_REQUEST,
+        "The track log needs a hotspot password. To remove the password, switch "
+        "the track log off and delete the track first.");
+  }
+
   if (!config_apply(s_cfg, &next)) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                "Save failed");
@@ -1021,7 +1154,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
 }
 
 static esp_err_t handle_forget(httpd_req_t *req) {
-  if (reject_foreign_request(req)) {
+  if (reject_request(req)) {
     return ESP_OK;
   }
   if (!ble_client_forget_cameras()) {
@@ -1033,8 +1166,65 @@ static esp_err_t handle_forget(httpd_req_t *req) {
   return httpd_resp_sendstr(req, "Forgotten.\n");
 }
 
+static esp_err_t handle_track(httpd_req_t *req) {
+  if (reject_request(req)) {
+    return ESP_OK;
+  }
+  app_config_t cfg;
+  if (!config_get_snapshot(s_cfg, &cfg) || cfg.ap_pass[0] == '\0') {
+    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                               "Set a hotspot password first");
+  }
+  httpd_resp_set_type(req, "application/gpx+xml");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "Content-Disposition",
+                     "attachment; filename=\"alphaloc.gpx\"");
+  // On a failure, closing the connection shows that the file is not complete.
+  esp_err_t err = httpd_resp_sendstr_chunk(req, TRACK_GPX_START);
+  track_cursor_t cursor = {0};
+  uint32_t previous_time = 0;
+  while (err == ESP_OK) {
+    track_point_t points[16];
+    char text[sizeof(points) / sizeof(points[0]) * TRACK_GPX_POINT_MAX];
+    int count = track_read(&cursor, points, sizeof(points) / sizeof(points[0]));
+    if (count < 0) {
+      return ESP_FAIL;
+    }
+    if (count == 0) {
+      break;
+    }
+    size_t len = 0;
+    for (int i = 0; i < count; ++i) {
+      len += track_gpx_point(text + len, &points[i], previous_time);
+      previous_time = points[i].time;
+    }
+    note_request(); // WiFi stays on until the download is done.
+    err = httpd_resp_send_chunk(req, text, (ssize_t)len);
+  }
+  if (err == ESP_OK) {
+    err = httpd_resp_sendstr_chunk(req, TRACK_GPX_END);
+  }
+  if (err == ESP_OK) {
+    err = httpd_resp_send_chunk(req, NULL, 0);
+  }
+  return err;
+}
+
+static esp_err_t handle_track_delete(httpd_req_t *req) {
+  if (reject_request(req)) {
+    return ESP_OK;
+  }
+  if (!track_clear()) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "Deleting the track failed");
+  }
+  httpd_resp_set_status(req, "303 See Other");
+  httpd_resp_set_hdr(req, "Location", "/");
+  return httpd_resp_sendstr(req, "Deleted.\n");
+}
+
 static esp_err_t handle_restart(httpd_req_t *req) {
-  if (reject_foreign_request(req)) {
+  if (reject_request(req)) {
     return ESP_OK;
   }
   httpd_resp_set_type(req, "text/plain");
@@ -1158,6 +1348,10 @@ void wifi_web_start(app_config_t *cfg) {
       {.uri = "/save", .method = HTTP_POST, .handler = handle_save},
       {.uri = "/restart", .method = HTTP_POST, .handler = handle_restart},
       {.uri = "/forget", .method = HTTP_POST, .handler = handle_forget},
+      {.uri = "/track.gpx", .method = HTTP_GET, .handler = handle_track},
+      {.uri = "/track/delete",
+       .method = HTTP_POST,
+       .handler = handle_track_delete},
   };
   for (size_t i = 0; err == ESP_OK && i < sizeof(k_routes) / sizeof(k_routes[0]);
        ++i) {
@@ -1171,6 +1365,12 @@ void wifi_web_start(app_config_t *cfg) {
 
   s_started = true;
   ESP_LOGI(TAG, "WiFi web started");
+  if (config_ap_pass_is_generated(&cfg_snapshot)) {
+    // Not a log message: release builds drop those, and without a display this is
+    // the only way to learn the password of a new device.
+    printf("Hotspot \"%s\" password: %s\n", cfg_snapshot.ap_ssid,
+           cfg_snapshot.ap_pass);
+  }
 }
 
 void wifi_web_stop(void) {
@@ -1181,7 +1381,9 @@ void wifi_web_stop(void) {
   ESP_LOGI(TAG, "WiFi web stopped");
 }
 
-bool wifi_web_hotspot_active(void) { return s_ap_active; }
+bool wifi_web_password_needed(const app_config_t *cfg) {
+  return s_started && (s_ap_active || track_exists(cfg));
+}
 
 bool wifi_web_in_use(void) {
   uint32_t last = atomic_load(&s_last_request_s);

@@ -114,6 +114,15 @@ int main(int argc, char **argv) {
   held.gps = DISPLAY_GPS_HOLD;
   check_shift("held", &held);
 
+  display_status_t searching = {.visible = 64, .strong = 12};
+  check_shift("searching", &searching);
+  display_status_t searching_more = searching;
+  searching_more.strong = 8;
+  check_differs("strong satellites", &searching, &searching_more);
+  searching_more = searching;
+  searching_more.visible = 63;
+  check_differs("visible satellites", &searching, &searching_more);
+
   // The 64x32 display shows the age instead of the satellites.
   display_status_t held_longer = held;
   held_longer.position_age_s = 100;
