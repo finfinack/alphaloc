@@ -342,22 +342,34 @@ static bool form_get_password(const char *body, const char *key,
   return true;
 }
 
-// Browsers name the page that submitted a form in the Origin header. Reject
-// forms on other websites; clients that are not browsers may omit the header.
-static bool is_same_origin(httpd_req_t *req) {
-  static const char k_scheme[] = "http://";
-  char origin[128];
-  esp_err_t err =
-      httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
-  if (err == ESP_ERR_NOT_FOUND) {
+// Rejects requests that other websites can make a browser send, and answers
+// them. The Host header has to be the address of this device: another website
+// can point its own name here (DNS rebinding) and could then read the page.
+// Browsers name the page that sent a form in the Origin header; clients that
+// are not browsers may omit it.
+static bool reject_foreign_request(httpd_req_t *req) {
+  char address[16];
+  char host[32];
+  wifi_web_get_address(address, sizeof(address));
+  if (address[0] == '\0' ||
+      httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK ||
+      strcmp(host, address) != 0) {
+    httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                        "Open this page by its IP address");
     return true;
   }
-  char host[128];
-  return err == ESP_OK &&
-         httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) ==
-             ESP_OK &&
-         strncasecmp(origin, k_scheme, strlen(k_scheme)) == 0 &&
-         strcasecmp(origin + strlen(k_scheme), host) == 0;
+  char origin[48];
+  char own_origin[48];
+  snprintf(own_origin, sizeof(own_origin), "http://%s", address);
+  esp_err_t err =
+      httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
+  if (err != ESP_ERR_NOT_FOUND &&
+      (err != ESP_OK || strcasecmp(origin, own_origin) != 0)) {
+    httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                        "Request from another website");
+    return true;
+  }
+  return false;
 }
 
 static void html_escape_attr(char *dst, size_t dst_len, const char *src) {
@@ -595,6 +607,9 @@ static void note_request(void) {
 }
 
 static esp_err_t handle_status(httpd_req_t *req) {
+  if (reject_foreign_request(req)) {
+    return ESP_OK;
+  }
   note_request();
   char status[STATUS_LEN];
   if (!render_status(status, sizeof(status))) {
@@ -625,6 +640,7 @@ static esp_err_t handle_status(httpd_req_t *req) {
   ".panel{margin:0 0 16px;padding:8px 12px;border:1px solid var(--line);"      \
   "border-radius:8px;background:var(--surface)}"                               \
   "form.panel{display:flex;align-items:center;gap:12px}"                       \
+  "form+form.panel{margin-top:24px}"                                           \
   "#status{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px}"           \
   ".statusitem{display:flex;align-items:center;gap:8px}"                       \
   ".dot{flex:none;width:10px;height:10px;border-radius:50%%}"                  \
@@ -669,6 +685,9 @@ static esp_err_t handle_status(httpd_req_t *req) {
   "</script>"
 
 static esp_err_t handle_root(httpd_req_t *req) {
+  if (reject_foreign_request(req)) {
+    return ESP_OK;
+  }
   note_request();
   app_config_t cfg;
   if (!config_get_snapshot(s_cfg, &cfg)) {
@@ -693,7 +712,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
       httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
       strcmp(query, "saved") == 0;
   char camera_name[CONFIG_STR_MAX_32 * 6];
-  char camera_mac[CONFIG_STR_MAX_18 * 6];
+  char camera_mac[MAC_PREFIX_LEN * 6];
   char wifi_ssid[CONFIG_STR_MAX_32 * 6];
   char ap_ssid[CONFIG_STR_MAX_32 * 6];
   html_escape_attr(camera_name, sizeof(camera_name), cfg.camera_name_prefix);
@@ -778,7 +797,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
               "action=\"/restart\">Saved. WiFi and config window changes apply "
               "after a restart. <button>Restart</button></form>"
             : "",
-      status, CONFIG_STR_MAX_32 - 1, camera_name, CONFIG_STR_MAX_18 - 1,
+      status, CONFIG_STR_MAX_32 - 1, camera_name, MAC_PREFIX_LEN - 1,
       camera_mac, zone_options, (int)cfg.tz_offset_min, (int)cfg.dst_offset_min,
       CONFIG_STR_MAX_32 - 1, wifi_ssid, CONFIG_STR_MAX_64 - 1, wifi_pass_hint,
       CONFIG_STR_MAX_32 - 1, ap_ssid, CONFIG_STR_MAX_64 - 1, ap_pass_hint,
@@ -798,15 +817,15 @@ static esp_err_t handle_root(httpd_req_t *req) {
 
   httpd_resp_set_type(req, "text/html");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
   esp_err_t res = httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
   free(page);
   return res;
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
-  if (!is_same_origin(req)) {
-    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-                               "Request from another website");
+  if (reject_foreign_request(req)) {
+    return ESP_OK;
   }
   // Maximum-length strings and normal numeric fields fit when percent-encoded.
   char body[1024];
@@ -855,6 +874,10 @@ static esp_err_t handle_save(httpd_req_t *req) {
   if (result == FORM_PRESENT) {
     strncpy(next.camera_mac_prefix, value, sizeof(next.camera_mac_prefix) - 1);
     next.camera_mac_prefix[sizeof(next.camera_mac_prefix) - 1] = '\0';
+    if (!mac_prefix_normalize(next.camera_mac_prefix)) {
+      return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                 "Invalid camera MAC prefix field");
+    }
   }
 
   result = form_get(body, "tz_rule", value, sizeof(next.tz_rule));
@@ -971,9 +994,8 @@ static esp_err_t handle_save(httpd_req_t *req) {
 }
 
 static esp_err_t handle_forget(httpd_req_t *req) {
-  if (!is_same_origin(req)) {
-    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-                               "Request from another website");
+  if (reject_foreign_request(req)) {
+    return ESP_OK;
   }
   if (!ble_client_forget_cameras()) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -985,9 +1007,8 @@ static esp_err_t handle_forget(httpd_req_t *req) {
 }
 
 static esp_err_t handle_restart(httpd_req_t *req) {
-  if (!is_same_origin(req)) {
-    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-                               "Request from another website");
+  if (reject_foreign_request(req)) {
+    return ESP_OK;
   }
   httpd_resp_set_type(req, "text/plain");
   esp_err_t err = httpd_resp_sendstr(req, "Restarting.\n");
@@ -1095,6 +1116,8 @@ void wifi_web_start(app_config_t *cfg) {
   httpd_config_t server_cfg = HTTPD_DEFAULT_CONFIG();
   server_cfg.uri_match_fn = httpd_uri_match_wildcard;
   server_cfg.stack_size = 8192;
+  // Idle connections must not keep others out.
+  server_cfg.lru_purge_enable = true;
   err = httpd_start(&s_server, &server_cfg);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "HTTP server start failed: %s", esp_err_to_name(err));

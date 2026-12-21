@@ -1,22 +1,45 @@
 #ifndef ALPHALOC_GPS_PARSE_H
 #define ALPHALOC_GPS_PARSE_H
 
-// NMEA field parsing and date arithmetic for gps.c, and the gps.h helpers
-// gps_fix_advance_time() and gps_fix_usable(). No ESP-IDF calls, so that
-// it can be tested on the development machine, see test/host/test_gps_parse.c.
+// NMEA parsing and position state for gps.c, and the gps.h helpers
+// gps_fix_advance_time() and gps_fix_usable(). No ESP-IDF calls, so that it can
+// be tested on the development machine, see test/host/test_gps_parse.c.
 
 #include <stdbool.h>
 
 #include "gps.h"
 
-// Converts an NMEA [d]ddmm.mmmm value and its N/S or E/W hemisphere to signed
-// degrees. Returns false for anything else.
+#define GPS_LINE_MAX 128
+
+typedef struct {
+  gps_fix_t fix;       // Last accepted position, kept without a lock.
+  gps_status_t status; // Use gps_state_get_status().
+  int64_t last_rmc_us;
+  int64_t last_good_fix_us;
+  // RMC has the position and GGA its quality. They belong together if they have
+  // the same time. Receivers differ in which one they send first.
+  gps_fix_t rmc_fix;
+  int rmc_second; // Second of the day, like gga_second.
+  bool rmc_pending;
+  int gga_second;
+  bool gga_has_fix;
+  bool gga_weak;
+  // Systems from the GSA sentences since the last GGA.
+  gps_constellation_t gsa_constellations;
+  bool gsa_pending;
+  bool gsa_supported;
+} gps_state_t;
+
+void gps_state_init(gps_state_t *state);
+// Takes one line without its line ending. Returns true if it gave a lock where
+// there was none before.
+bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us);
+void gps_state_get_status(const gps_state_t *state, int64_t now_us,
+                          gps_status_t *out);
+
 bool gps_parse_deg_min(const char *value, const char *hemisphere,
                        bool is_latitude, double *out);
-
-// Sets the date of the fix, moving a date from before the GPS week rollover
-// forward by 1024 weeks. Leaves the fix unchanged and returns false if the
-// date is not plausible.
+// Leaves the fix unchanged and returns false if the date is not plausible.
 bool gps_parse_set_date(gps_fix_t *fix, int year, int month, int day);
 
 #endif

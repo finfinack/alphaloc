@@ -4,12 +4,12 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 
 ## Features
 
-- **Automatic Geotagging**: Sends GPS coordinates (Latitude, Longitude, Altitude, Time) to the camera.
+- **Automatic Geotagging**: Sends GPS coordinates (latitude, longitude, time) to the camera.
 - **BLE Connection**: Emulates a smartphone location provider for Sony cameras.
 - **Dual Configuration**: Configurable via a Web Interface (WiFi) or BLE characteristics.
 - **Status Indicators**: NeoPixel (RGB LED) feedback for Camera connection, GPS fix, Battery, and WiFi status.
 - **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED, or an Adafruit OLED FeatherWing.
-- **Low Power**: Supports disabling external peripherals (like Stemma QT) to save power.
+- **Low Power**: WiFi is only on for a while after power-on, and Bluetooth sleeps between radio events.
 
 ## Hardware Support
 
@@ -49,8 +49,11 @@ The following is a parts list of what I ended up with.
 - [Adafruit WiFi Antenna with w.FL / MHF3 / IPEX3 Connector](https://www.adafruit.com/product/5445)
     - This is optional if you don't have an ESP32 with a PCB antenna.
 - Mini sliding switch (8.5mm x 3.7mm, 3 pin, slider 4mm tall)
+- CR1220 coin cell for the holder on the GPS FeatherWing
+    - Strongly recommended: it keeps the time and satellite data of the GPS module while AlphaLoc is off. Without it, every power-on is a cold start, which takes 35 to 60 seconds under open sky instead of a few seconds after a short break. Check that it fits your case.
 - The antenna of a GY-GPS6MV2
-- 2x Panasonic NCR18650GA Battery (3450mAh)
+    - The FeatherWing switches to an external antenna only if it is an active one. With a passive antenna it keeps using the built-in one.
+- 18650 Battery, e.g. Panasonic NCR18650GA (3450mAh)
 - Wires, electrical tape and whatnot
 
 ### Models
@@ -86,7 +89,7 @@ The parts above were built with the older models, which have no display:
 1. On your Sony Alpha camera, go to **Network** -> **Bluetooth Settings**.
 2. Enable **Bluetooth Function**.
 3. Select **Pairing**.
-4. The camera should discover "AlphaLoc". Select it to pair.
+4. AlphaLoc looks for the camera and pairs with it while this menu is open. Confirm on the camera if it asks.
 5. Once paired, go to **Location Info. Link Set.** and enable it.
 6. The camera should now show the GPS icon (solid when receiving data).
 
@@ -94,7 +97,7 @@ The parts above were built with the older models, which have no display:
 
 The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multiple colors in sequence to report the status of different subsystems:
 
-**Sequence:** [Camera Status] -> [GPS Status] -> [Battery Status] -> [WiFi Status] -> [Sleep]
+**Sequence:** [Camera Status] -> [GPS Status] -> [Battery Status] -> [WiFi Status] -> [Sleep]. A status that does not apply is skipped, so there are 2 to 4 flashes.
 
 1.  **First Flash: Camera Connection**
     *   🟢 **Green**: Connected to camera, bonded, and the camera receives locations.
@@ -108,21 +111,20 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
     *   🟣 **Violet**: *Fake* GPS fix (injected when `ALPHALOC_FAKE_GPS=1`).
     *   🔴 **Red**: No position to send (searching for satellites, or no data from the GPS module for 5 seconds, and no recent position).
 3.  **Third Flash: Battery Level (Optional)**
-    *   Skipped when the battery monitor has no valid reading.
+    *   Skipped without a battery monitor (such as on the ESP32-C6) or a valid reading.
     *   🟢 **Green**: > 50%
     *   🟡 **Yellow**: > 30%
     *   🔴 **Red**: <= 30%
 4.  **Fourth Flash: WiFi/Config (Optional)**
-    *   Only appears during the startup "Config Window" (first 5 minutes).
     *   🔵 **Blue**: Web server is active.
-    *   ⚫ **(Off)**: Config window closed, WiFi disabled to save power.
+    *   Skipped once the startup "Config Window" (first 5 minutes) is over and WiFi is off.
 
 **Example**:
 *   🔴-🔴-🟢-🔵: No camera, no GPS, battery good, config mode active (just turned on).
-*   🔵-🟢-🟡-⚫: Camera connected (not bonded yet), GPS fixed, battery medium, normal operation (config closed).
-*   🟢-🟢-🔴-⚫: Camera receives locations, GPS fixed, battery low, normal operation (config closed).
-*   🟢-🟡-🟢-⚫: Camera receives locations, GPS weak or lost and the last position still sent, battery good, normal operation (config closed).
-*   🔵-🟣-🟢-⚫: Camera connected (not bonded yet), fake GPS fixed, battery good, normal operation (config closed).
+*   🔵-🟢-🟡: Camera connected (not bonded yet), GPS fixed, battery medium, normal operation (config closed).
+*   🟢-🟢-🔴: Camera receives locations, GPS fixed, battery low, normal operation (config closed).
+*   🟢-🟡-🟢: Camera receives locations, GPS weak or lost and the last position still sent, battery good, normal operation (config closed).
+*   🔵-🟣-🟢: Camera connected (not bonded yet), fake GPS fixed, battery good, normal operation (config closed).
 
 ### 4. Display
 
@@ -133,7 +135,7 @@ With a display, each line shows a label and its status:
 | `CAM` | `OK`: receives locations. `IDLE`: accepts locations, but none was sent recently. `WAIT`: bonded, but does not accept locations. `PAIR`: connected, not bonded. `OFF`: not connected. |
 | `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `HOLD`: no fix, but the last position is still sent. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
 | `SAT` | Satellites in use. |
-| `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). The dot is red once the position is too old to be sent (**Max GPS Age**). |
+| `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). On the 1.5" display, the dot is red once the position is too old to be sent (**Max GPS Age**). |
 | `BAT` | Battery level, `USB` on USB power with a full battery or none, or `--` without a reading. |
 | `WIFI` | `ON` while the settings can be changed. While WiFi is on, the 1.5" display and the OLED FeatherWing also show the address of the web page and, for the hotspot, its generated password (`PASS`). |
 
@@ -147,7 +149,7 @@ picture moves by a few pixels over time to limit burn-in.
 
 ### 5. Configuration
 
-> **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to device settings including WiFi passwords. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
+> **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to the device settings during the config window. Passwords can be replaced but not read. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
 On startup, AlphaLoc enters a **Configuration Window** (default 5 minutes). WiFi stays on longer while the web page is open in a visible browser tab, up to one hour after power-on. During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`).
 
@@ -155,14 +157,12 @@ BLE configuration uses a separate connection from the camera. After a config
 client disconnects, AlphaLoc advertises again while the configuration window
 remains open.
 
-<img width="300" alt="Web page in light mode" src="images/web-light.png" /> <img width="300" alt="Web page in dark mode" src="images/web-dark.png" />
-
 #### Configuration Parameters
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| **Camera Name Prefix** | Filter which new cameras to connect to. Cameras that are already paired always connect. Empty removes the name filter. | (Empty) |
-| **Camera MAC Prefix** | Connect only to a specific MAC address prefix. Empty matches any. | (Empty) |
+| **Camera Name Prefix** | Filter which new cameras to connect to. Cameras that are already paired always connect. A camera that sends no name does not match. Empty removes the name filter. | (Empty) |
+| **Camera MAC Prefix** | Connect only to cameras whose MAC address starts with this, such as `AA:BB:CC` or `aabbcc`. Applies to paired cameras too. Empty matches any. | (Empty) |
 | **Time Zone** | Your time zone. Daylight saving is applied automatically. Choose "Manual offsets" to use the two values below instead. | Central Europe |
 | **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). Only used with manual offsets. | `60` |
 | **DST Offset** | Daylight Savings Time offset in minutes. Only used with manual offsets. | `0` |
@@ -180,6 +180,9 @@ The page follows the light or dark mode of your phone or computer and updates th
 status by itself. The last position links to OpenStreetMap, which receives the
 position only when you open the link. After saving, it offers a restart, which WiFi and config window
 changes need. Anyone who can open the page can also restart the device.
+
+Open the page by its IP address. Other names are refused, so that other websites
+cannot reach it through your browser.
 
 When updating from a version without the time zone setting, saved TZ and DST
 offsets other than `60`/`60` (the old default) are kept as manual offsets.
@@ -221,24 +224,28 @@ To enable this, set the build flag (`ALPHALOC_WIFI_WEB=1` in `platformio.ini`).
 
 You can use a generic BLE app (like nRF Connect) to write to the configuration service.
 
-**Service UUID**: `B1F0B4D5-797B-5A9E-5B4F-4A1F01007EA1`
+**Service UUID**: `A17E0001-1F4A-4F5B-9E5A-7B79D5B4F0B1`
 
-| Characteristic Name | UUID (Base `B1F0...`) | R/W | Type (Over BLE) | Description |
+The service answers only during the config window and only to the app connected
+to it. When the window closes, the connection ends. Passwords can be written but
+not read.
+
+| Characteristic Name | UUID (`A17Exxxx-1F4A-4F5B-9E5A-7B79D5B4F0B1`) | R/W | Type (Over BLE) | Description |
 | ------------------- | --------------------- | --- | --------------- | ----------- |
-| Camera Name Prefix  | `...02007EA1`         | R/W | String          | Camera name identifier |
-| Camera MAC Prefix   | `...03007EA1`         | R/W | String          | MAC address filter |
-| Timezone Offset     | `...04007EA1`         | R/W | String (Int)    | Minutes from UTC. Writing switches to manual offsets |
-| DST Offset          | `...05007EA1`         | R/W | String (Int)    | Daylight Savings offset (minutes). Writing switches to manual offsets |
-| Wifi SSID           | `...07007EA1`         | R/W | String          | Station SSID |
-| Wifi Password       | `...08007EA1`         | R/W | String          | Station Password |
-| AP SSID             | `...09007EA1`         | R/W | String          | Access Point SSID |
-| AP Password         | `...0A007EA1`         | R/W | String          | Access Point Password |
-| Max GPS Age         | `...0B007EA1`         | R/W | String (Int)    | Max age of GPS lock in seconds |
-| GPS Lock            | `...0C007EA1`         | R   | String (0/1)    | 1 when GPS lock is valid |
-| GPS Satellites      | `...0D007EA1`         | R   | String (Int)    | Satellites in view (from GGA) |
-| GPS Constellations  | `...0E007EA1`         | R   | String (Int)    | Systems used for the position. Bitmask: 1=GPS, 2=GLONASS, 4=Galileo, 8=BeiDou |
-| Camera Connected    | `...0F007EA1`         | R   | String (0/1)    | BLE camera link active |
-| Camera Bonded       | `...10007EA1`         | R   | String (0/1)    | Link bonded (after pairing) |
+| Camera Name Prefix  | `A17E0002`         | R/W | String          | Camera name identifier |
+| Camera MAC Prefix   | `A17E0003`         | R/W | String          | MAC address filter |
+| Timezone Offset     | `A17E0004`         | R/W | String (Int)    | Minutes from UTC. Writing switches to manual offsets |
+| DST Offset          | `A17E0005`         | R/W | String (Int)    | Daylight Savings offset (minutes). Writing switches to manual offsets |
+| Wifi SSID           | `A17E0007`         | R/W | String          | Station SSID |
+| Wifi Password       | `A17E0008`         | W   | String          | Station Password |
+| AP SSID             | `A17E0009`         | R/W | String          | Access Point SSID |
+| AP Password         | `A17E000A`         | W   | String          | Access Point Password |
+| Max GPS Age         | `A17E000B`         | R/W | String (Int)    | Max age of GPS lock in seconds |
+| GPS Lock            | `A17E000C`         | R   | String (0/1)    | 1 when GPS lock is valid |
+| GPS Satellites      | `A17E000D`         | R   | String (Int)    | Satellites in use (from GGA) |
+| GPS Constellations  | `A17E000E`         | R   | String (Int)    | Systems used for the position. Bitmask: 1=GPS, 2=GLONASS, 4=Galileo, 8=BeiDou |
+| Camera Connected    | `A17E000F`         | R   | String (0/1)    | BLE camera link active |
+| Camera Bonded       | `A17E0010`         | R   | String (0/1)    | Link bonded (after pairing) |
 
 #### Build-Time Secrets (Recommended)
 
@@ -343,24 +350,26 @@ ADV (Sony) --> connect --> encrypt --> request larger MTU
   +--> discover DD00 (Location Service)
   |      +--> find DD11, DD21, DD30, DD31
   |      +--> read DD21 flag byte
-  |      +--> enable location writes on DD11
+  |      +--> enable location writes (DD30, DD31)
+  |      +--> write the first location to DD11
   |
-  +--> discover FF00 (Remote Service)
-         +--> find FF02
-         +--> find/guess CCCD (0x2902)
-         +--> enable notifications
+  +--> after the first accepted location:
+         +--> enable DD01 notifications
+         +--> discover FF00 (Remote Service), find FF02 and its CCCD (0x2902)
+         +--> enable FF02 notifications
 ```
 
 ### Sending Location
 
-Once services and characteristics are resolved:
+A location is sent once the camera is ready, when the GPS module gets or regains
+a fix, when the camera focuses, and at the **Send Interval**:
 - Builds a Sony-compatible location payload
 - Writes to `DD11` and checks the camera's answer. After three rejected writes in
   a row, or an explicit refusal, location is enabled again (`DD30`, `DD31`). If
   the camera refuses, AlphaLoc stays connected and asks again every 10 seconds.
 - Subscribes to `DD01` after the first accepted write, to learn when location
   linking is switched on or off on the camera
-- Enables FF02 notifications after first location write (if required)
+- Then looks for `FF02` and enables its notifications, to send a fresh location when the camera focuses
 
 ## Configuration Options
 
@@ -384,12 +393,12 @@ build_flags =
 
 The `platformio.ini` file defines several build environments for different purposes:
 
-*   **`env:esp32c6`**: The standard production build for the ESP32-C6. Logging is disabled for performance.
+*   **`env:esp32c6`**: The standard production build for the ESP32-C6. Optimized for size. AlphaLoc itself logs nothing, and the system only warnings and errors.
 *   **`env:esp32c6-debug`**: A debugging environment.
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
     *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock.
 *   **`env:esp32c6-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
-*   **`env:esp32s3`**: The standard production build for the ESP32-S3. Logging is disabled for performance.
+*   **`env:esp32s3`**: The same for the ESP32-S3.
 *   **`env:esp32s3-debug`**: A debugging environment.
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
     *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock.
@@ -403,7 +412,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | Flag | Description | Default |
 |------|-------------|---------|
 | `ALPHALOC_WIFI_WEB` | Enable internal settings web server. Set to `0` to remove WiFi stack and save power/flash. | `1` |
-| `ALPHALOC_BLE_CONFIG` | **Enable BLE configuration service.** Note: This allows reading and writing the config via BLE unauthenticated! | `0` (DISABLED) |
+| `ALPHALOC_BLE_CONFIG` | **Enable BLE configuration service.** Note: During the config window, anyone nearby can then read and change the settings via BLE, except for reading passwords! | `0` (DISABLED) |
 | `ALPHALOC_VERBOSE` | Enable extensive debug logging to serial UART. | `0` |
 | `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. | `0` |
 | `ALPHALOC_NEOPIXEL_PIN`| GPIO pin number for the WS2812B NeoPixel. | (Board dependent) |
@@ -422,6 +431,8 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
 | `GPS_UART_BAUD` | Baud rate of the GPS module. | `9600` |
+| `ALPHALOC_STEMMA_QT_DISABLE_PIN` | Pin that switches off the power of an unused STEMMA QT connector. Do not set it on the Feather ESP32-S3 (pin 7), where the battery monitor needs that power. | (Unset) |
+| `ALPHALOC_LIGHT_SLEEP` | Experimental, do not enable: GPS data is lost while the chip sleeps. | `0` |
 | `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. Without it, AlphaLoc then runs with the default settings and without the config window. | Undefined |
 
 Battery monitoring is optional: USB-powered operation continues without a
@@ -447,6 +458,11 @@ after power-on.
 - Only enable BLE config for initial setup in controlled environments
 - Use WiFi config (`ALPHALOC_WIFI_WEB=1`) with strong AP password instead
 - Set your own hotspot password on the web page after first boot
+
+### Tests
+
+[test/host](test/host/) has tests that run on the development machine. Each file
+starts with the command that builds and runs it.
 
 ## References
 

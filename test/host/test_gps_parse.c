@@ -1,6 +1,7 @@
 // Runs on the development machine, from the project root:
-//   cc -Wall -Iinclude src/gps_parse.c test/host/test_gps_parse.c -lm \
-//     -o /tmp/gps_parse_test && /tmp/gps_parse_test
+//   cc -Wall -Iinclude src/gps_parse.c src/nmea_gsa.c \
+//     test/host/test_gps_parse.c -lm -o /tmp/gps_parse_test
+//   /tmp/gps_parse_test
 
 #include <math.h>
 #include <stdio.h>
@@ -64,7 +65,163 @@ static void check_advance(gps_fix_t fix, uint32_t seconds, int year, int month,
   }
 }
 
+static gps_state_t s_state;
+static int64_t s_now;
+
+// Adds "$" and the checksum. Returns what gps_state_feed() returns.
+static bool feed(const char *body) {
+  char line[GPS_LINE_MAX];
+  unsigned checksum = 0;
+  for (const char *p = body; *p != '\0'; ++p) {
+    checksum ^= (unsigned char)*p;
+  }
+  snprintf(line, sizeof(line), "$%s*%02X", body, checksum);
+  return gps_state_feed(&s_state, line, s_now);
+}
+
+// One sentence of the given second. The latitude is 48 degrees and lat_min.
+static bool rmc(int second, int lat_min) {
+  char body[GPS_LINE_MAX];
+  snprintf(body, sizeof(body),
+           "GPRMC,1200%02d.000,A,48%02d.0000,N,01131.0000,E,0.1,0.0,050327,,,A",
+           second, lat_min);
+  return feed(body);
+}
+
+static bool gga(int second, int quality, int satellites) {
+  char body[GPS_LINE_MAX];
+  snprintf(body, sizeof(body),
+           "GPGGA,1200%02d.000,4800.0000,N,01131.0000,E,%d,%d,0.9,500,M,47,M,,",
+           second, quality, satellites);
+  return feed(body);
+}
+
+static void check_state(const char *name, bool lock, bool weak, int lat_min,
+                        int64_t age_us) {
+  gps_status_t status;
+  gps_state_get_status(&s_state, s_now, &status);
+  double want_lat = lat_min < 0 ? 0.0 : 48.0 + lat_min / 60.0;
+  if (status.has_lock != lock || status.weak_fix != weak ||
+      fabs(s_state.fix.lat_deg - want_lat) > 1e-9 ||
+      (lat_min >= 0 && s_now - s_state.fix.last_fix_time_us != age_us)) {
+    printf("FAIL %s: lock=%d weak=%d lat=%f age=%lld\n", name, status.has_lock,
+           status.weak_fix, s_state.fix.lat_deg,
+           (long long)(s_now - s_state.fix.last_fix_time_us));
+    s_failures++;
+  }
+}
+
+static void check(const char *name, bool ok) {
+  if (!ok) {
+    printf("FAIL %s\n", name);
+    s_failures++;
+  }
+}
+
+static void start(void) {
+  gps_state_init(&s_state);
+  s_now = 100000000;
+}
+
+static void test_state(void) {
+  const int64_t s = 1000000;
+
+  // GGA before RMC, as MediaTek receivers send them.
+  start();
+  check("no lock from GGA alone", !gga(1, 1, 8));
+  check_state("GGA only", false, false, -1, 0);
+  check("first lock is reported", rmc(1, 1));
+  check_state("GGA first", true, false, 1, 0);
+  s_now += s;
+  gga(2, 1, 8);
+  check("a lasting lock is not reported", !rmc(2, 2));
+  check_state("GGA first, next", true, false, 2, 0);
+
+  // RMC before GGA, as u-blox receivers send them.
+  start();
+  check("RMC waits for GGA", !rmc(1, 1));
+  check_state("RMC only", false, false, -1, 0);
+  check("GGA completes RMC", gga(1, 1, 8));
+  check_state("RMC first", true, false, 1, 0);
+  s_now += s;
+  rmc(2, 2);
+  gga(2, 1, 3);
+  check_state("weak fix keeps the good position and its time", true, true, 1,
+              s);
+  s_now += 9 * s;
+  rmc(11, 3);
+  gga(11, 1, 3);
+  check_state("weak fix after the hold", true, true, 3, 0);
+
+  // The quality of another second does not count.
+  start();
+  gga(1, 1, 8);
+  rmc(1, 1);
+  s_now += 20 * s;
+  rmc(21, 2);
+  check_state("GGA lost", false, false, 1, 20 * s);
+  s_now += s;
+  check("lock without GGA is reported", rmc(22, 3));
+  check_state("weak without GGA", true, true, 2, s);
+
+  // Loss of lock keeps the position.
+  start();
+  gga(1, 1, 8);
+  rmc(1, 1);
+  s_now += s;
+  gga(2, 0, 0);
+  feed("GPRMC,120002.000,V,,,,,,,050327,,,N");
+  check_state("lock lost", false, false, 1, s);
+  s_now += s;
+  gga(3, 1, 8);
+  check("regained lock is reported", rmc(3, 2));
+  check_state("lock regained", true, false, 2, 0);
+  // Extrapolated positions are not used.
+  s_now += s;
+  gga(4, 6, 0);
+  rmc(4, 3);
+  check_state("estimated", false, false, 2, s);
+
+  // A receiver that stops sending.
+  start();
+  gga(1, 1, 8);
+  rmc(1, 1);
+  s_now += 5 * s;
+  check_state("short silence", true, false, 1, 5 * s);
+  s_now += 1;
+  check_state("silence", false, false, 1, 5 * s + 1);
+  gga(7, 1, 8);
+  check("lock after silence is reported", rmc(7, 2));
+
+  // Corrupt sentences change nothing.
+  start();
+  gga(1, 1, 8);
+  rmc(1, 1);
+  gps_state_feed(&s_state, "$GPRMC,120002.000,V,,,,,,,050327,,,N*00", s_now);
+  gps_state_feed(&s_state, "$GPRMC", s_now);
+  gps_state_feed(&s_state, "$", s_now);
+  gps_state_feed(&s_state, "", s_now);
+  feed("");
+  feed("GPRMC,");
+  feed("GPGGA,120001.000,,,,,x,8,0.9");
+  check_state("truncated RMC ends the lock", false, false, 1, 0);
+
+  // Without a plausible date, there is a position but no time to send.
+  start();
+  gga(1, 1, 8);
+  feed("GPRMC,120001.000,A,4801.0000,N,01131.0000,E,0.1,0.0,,,,A");
+  check_state("no date", true, false, 1, 0);
+  check("no date, no time", !s_state.fix.time_valid);
+
+  start();
+  feed("GNGSA,A,3,70,71,,,,,,,,,,,1.50,0.90,1.20,2");
+  gga(1, 1, 8);
+  check("systems from GSA",
+        s_state.status.constellations == GPS_CONSTELLATION_GLONASS);
+}
+
 int main(void) {
+  test_state();
   check_deg("4807.038", "N", true, 48.0 + 7.038 / 60.0);
   check_deg("01131.000", "E", false, 11.0 + 31.0 / 60.0);
   check_deg("3352.1280", "S", true, -(33.0 + 52.128 / 60.0));

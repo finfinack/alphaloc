@@ -37,7 +37,8 @@ typedef enum {
 
 static app_config_t *s_cfg;
 static bool s_synced;
-// The window task requests start/stop; only the host task changes advertising.
+// The configuration window is open. The window task requests start/stop; only
+// the host task changes advertising.
 static atomic_bool s_adv_requested = false;
 static struct ble_npl_callout s_adv_update_callout;
 static bool s_adv_update_initialized;
@@ -163,8 +164,12 @@ static bool parse_u32_field(const char *buf, uint32_t max, uint32_t *out) {
 
 static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg) {
-  (void)conn_handle;
   (void)attr_handle;
+  // The service is also visible on the camera link, and a client can stay
+  // connected after the window closed.
+  if (conn_handle != s_config_conn_handle || !atomic_load(&s_adv_requested)) {
+    return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+  }
   field_id_t field = (field_id_t)(intptr_t)arg;
   char buf[CONFIG_STR_MAX_64] = {0};
   gps_status_t status;
@@ -195,14 +200,8 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
       case FIELD_WIFI_SSID:
         value = cfg.wifi_ssid;
         break;
-      case FIELD_WIFI_PASS:
-        value = cfg.wifi_pass;
-        break;
       case FIELD_AP_SSID:
         value = cfg.ap_ssid;
-        break;
-      case FIELD_AP_PASS:
-        value = cfg.ap_pass;
         break;
       case FIELD_MAX_GPS_AGE:
         snprintf(num_buf, sizeof(num_buf), "%u", (unsigned)cfg.max_gps_age_s);
@@ -256,6 +255,9 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         break;
       case FIELD_CAM_MAC:
         copy_str_field(cfg.camera_mac_prefix, sizeof(cfg.camera_mac_prefix), buf, strlen(buf));
+        if (!mac_prefix_normalize(cfg.camera_mac_prefix)) {
+          return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
         break;
       case FIELD_TZ_OFF: {
         int16_t tz;
@@ -338,7 +340,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
              .arg = (void *)FIELD_WIFI_SSID},
             {.uuid = &k_chr_wifi_pass_uuid.u,
              .access_cb = gatt_access_cb,
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+             .flags = BLE_GATT_CHR_F_WRITE,
              .arg = (void *)FIELD_WIFI_PASS},
             {.uuid = &k_chr_ap_ssid_uuid.u,
              .access_cb = gatt_access_cb,
@@ -346,7 +348,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
              .arg = (void *)FIELD_AP_SSID},
             {.uuid = &k_chr_ap_pass_uuid.u,
              .access_cb = gatt_access_cb,
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+             .flags = BLE_GATT_CHR_F_WRITE,
              .arg = (void *)FIELD_AP_PASS},
             {.uuid = &k_chr_max_gps_age_uuid.u,
              .access_cb = gatt_access_cb,
@@ -413,6 +415,13 @@ static void update_advertising(struct ble_npl_event *event) {
       int rc = ble_gap_adv_stop();
       if (rc != 0) {
         ESP_LOGW(TAG, "Adv stop failed: %d", rc);
+      }
+    }
+    if (s_config_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+      int rc = ble_gap_terminate(s_config_conn_handle,
+                                 BLE_ERR_REM_USER_CONN_TERM);
+      if (rc != 0) {
+        ESP_LOGW(TAG, "Config client disconnect failed: %d", rc);
       }
     }
     return;

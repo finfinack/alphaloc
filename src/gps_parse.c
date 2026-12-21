@@ -3,7 +3,11 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include "nmea_gsa.h"
 
 // GPS counts weeks modulo 1024. Older receivers can report a date 1024 weeks in
 // the past. Such a date is moved forward once, which is right until August 2045.
@@ -12,6 +16,15 @@
 #define LAST_PLAUSIBLE_YEAR 2045
 // [d]ddmm.mmmm with any number of decimals that NMEA receivers send.
 #define DEG_MIN_MAX_LEN 16
+// A fix is weak above this HDOP or with fewer than 4 satellites (2D only).
+#define WEAK_FIX_HDOP 5.0
+#define GOOD_FIX_MIN_SATELLITES 4
+// A weak fix replaces a good position only after this time. Keep it short: when
+// moving, an old position is soon worse than a weak fix.
+#define GOOD_FIX_HOLD_US 10000000LL
+// Without an RMC sentence for this long, the receiver is taken to be silent.
+#define GPS_DATA_TIMEOUT_US 5000000LL
+#define NO_SECOND (-1)
 
 // month must be 1..12.
 static int days_in_month(int year, int month) {
@@ -141,4 +154,301 @@ bool gps_parse_deg_min(const char *value, const char *hemisphere,
   }
   *out = parsed;
   return true;
+}
+
+static int hex_value(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  return -1;
+}
+
+static bool nmea_checksum_valid(const char *line) {
+  if (!line || line[0] != '$') {
+    return false;
+  }
+  const char *star = strchr(line, '*');
+  if (!star || !star[1] || !star[2] || star[3] != '\0') {
+    return false;
+  }
+  int high = hex_value(star[1]);
+  int low = hex_value(star[2]);
+  if (high < 0 || low < 0) {
+    return false;
+  }
+  uint8_t checksum = 0;
+  for (const char *p = line + 1; p < star; ++p) {
+    checksum ^= (uint8_t)*p;
+  }
+  return checksum == (uint8_t)((high << 4) | low);
+}
+
+static bool parse_int_range(const char *value, int min, int max, int *out) {
+  if (!value || value[0] == '\0') {
+    return false;
+  }
+  char *end = NULL;
+  long parsed = strtol(value, &end, 10);
+  if (end == value || *end != '\0' || parsed < min || parsed > max) {
+    return false;
+  }
+  *out = (int)parsed;
+  return true;
+}
+
+static bool parse_time_hms(const char *value, uint8_t *hour, uint8_t *minute,
+                           uint8_t *second) {
+  if (!value || strlen(value) < 6) {
+    return false;
+  }
+  for (int i = 0; i < 6; ++i) {
+    if (!isdigit((unsigned char)value[i])) {
+      return false;
+    }
+  }
+  if (value[6] != '\0' && value[6] != '.') {
+    return false;
+  }
+  int hh = (value[0] - '0') * 10 + (value[1] - '0');
+  int mm = (value[2] - '0') * 10 + (value[3] - '0');
+  int ss = (value[4] - '0') * 10 + (value[5] - '0');
+  if (hh > 23 || mm > 59 || ss > 60) {
+    return false;
+  }
+  *hour = (uint8_t)hh;
+  *minute = (uint8_t)mm;
+  *second = (uint8_t)ss;
+  return true;
+}
+
+static int split_csv(char *buf, const char *fields[], int max_fields) {
+  int count = 0;
+  char *p = buf;
+  while (count < max_fields) {
+    fields[count++] = p;
+    char *comma = strchr(p, ',');
+    if (!comma) {
+      break;
+    }
+    *comma = '\0';
+    p = comma + 1;
+  }
+  return count;
+}
+
+// Copies the line into buf and splits it there. Returns the number of fields.
+static int split_line(const char *line, char buf[GPS_LINE_MAX],
+                      const char *fields[], int max_fields) {
+  strncpy(buf, line, GPS_LINE_MAX - 1);
+  buf[GPS_LINE_MAX - 1] = '\0';
+  return split_csv(buf, fields, max_fields);
+}
+
+// Compares the sentence type and accepts any talker, such as GP, GL, GA or GN.
+// Proprietary sentences start with P and are not standard types.
+static bool is_sentence(const char *line, const char *type) {
+  return line[0] == '$' && line[1] != 'P' && strncmp(line + 3, type, 3) == 0 &&
+         line[6] == ',';
+}
+
+static int second_of_day(int hour, int minute, int second) {
+  return hour * 3600 + minute * 60 + second;
+}
+
+// Receivers send RMC with or without a fix. The status of one that stopped
+// sending would otherwise stay.
+static bool is_silent(const gps_state_t *state, int64_t now_us) {
+  return now_us - state->last_rmc_us > GPS_DATA_TIMEOUT_US;
+}
+
+// Without GSA, the talker of the GGA sentence is the only hint.
+static gps_constellation_t talker_constellations(const char *line) {
+  if (strncmp(line, "$GP", 3) == 0) {
+    return GPS_CONSTELLATION_GPS;
+  }
+  if (strncmp(line, "$GL", 3) == 0) {
+    return GPS_CONSTELLATION_GLONASS;
+  }
+  if (strncmp(line, "$GA", 3) == 0) {
+    return GPS_CONSTELLATION_GALILEO;
+  }
+  if (strncmp(line, "$GN", 3) == 0) {
+    // Several systems. Assume the most common pair.
+    return GPS_CONSTELLATION_GPS | GPS_CONSTELLATION_GLONASS;
+  }
+  return GPS_CONSTELLATION_NONE;
+}
+
+// Stores the position of an RMC sentence. Returns true if there was no lock
+// before.
+static bool accept_position(gps_state_t *state, const gps_fix_t *fix,
+                            bool weak) {
+  bool locked = !state->status.has_lock;
+  state->status.has_lock = true;
+  state->status.weak_fix = weak;
+  if (weak && state->last_good_fix_us != 0 &&
+      fix->last_fix_time_us - state->last_good_fix_us < GOOD_FIX_HOLD_US) {
+    // Keep the good position together with its own time, so its age is right.
+    return locked;
+  }
+  if (!weak) {
+    state->last_good_fix_us = fix->last_fix_time_us;
+  }
+  state->fix = *fix;
+  return locked;
+}
+
+static bool accept_pending(gps_state_t *state, bool weak) {
+  if (!state->rmc_pending) {
+    return false;
+  }
+  state->rmc_pending = false;
+  return accept_position(state, &state->rmc_fix, weak);
+}
+
+static bool feed_gga(gps_state_t *state, const char *line) {
+  // GGA fields: 1=time, 6=fix quality, 7=satellites, 8=HDOP
+  char buf[GPS_LINE_MAX];
+  const char *fields[12] = {0};
+  int quality = 0;
+  int sats = 0;
+  if (split_line(line, buf, fields, 12) < 9 ||
+      !parse_int_range(fields[6], 0, 8, &quality) ||
+      !parse_int_range(fields[7], 0, 64, &sats)) {
+    return false;
+  }
+  char *end = NULL;
+  double hdop = strtod(fields[8], &end);
+  bool hdop_known = end != fields[8] && *end == '\0';
+
+  uint8_t hour = 0;
+  uint8_t minute = 0;
+  uint8_t second = 0;
+  state->gga_second = parse_time_hms(fields[1], &hour, &minute, &second)
+                          ? second_of_day(hour, minute, second)
+                          : NO_SECOND;
+  // Quality 6 is estimated, see parse_rmc().
+  state->gga_has_fix = quality > 0 && quality != 6;
+  state->gga_weak = sats < GOOD_FIX_MIN_SATELLITES ||
+                    (hdop_known && !(hdop <= WEAK_FIX_HDOP));
+  state->status.satellites = (uint8_t)sats;
+  if (state->gsa_supported) {
+    // GGA comes once per position, so all GSA sentences of the last one are in.
+    if (state->gsa_pending) {
+      state->status.constellations = state->gsa_constellations;
+      state->gsa_constellations = GPS_CONSTELLATION_NONE;
+      state->gsa_pending = false;
+    }
+  } else {
+    state->status.constellations = talker_constellations(line);
+  }
+
+  if (!state->gga_has_fix) {
+    state->status.has_lock = false;
+  }
+  // Some receivers send RMC first. Its position waits for this GGA.
+  if (state->rmc_pending && state->rmc_second == state->gga_second) {
+    if (!state->gga_has_fix) {
+      state->rmc_pending = false;
+      return false;
+    }
+    return accept_pending(state, state->gga_weak);
+  }
+  return false;
+}
+
+static bool parse_rmc(const char *line, gps_fix_t *out) {
+  // RMC fields: 1=time, 2=status, 3-6=position, 9=date, 12=mode
+  char buf[GPS_LINE_MAX];
+  const char *fields[20] = {0};
+  int field_count = split_line(line, buf, fields, 20);
+  if (field_count < 10 || fields[2][0] != 'A') {
+    return false;
+  }
+  // Mode (NMEA 2.3 and later): E is extrapolated without satellites, N is no
+  // fix. The last real position is kept instead.
+  if (field_count > 12 && (fields[12][0] == 'E' || fields[12][0] == 'N')) {
+    return false;
+  }
+
+  *out = (gps_fix_t){0};
+  // Without a time or date, the position is known but not sent.
+  int dd = 0;
+  int mm = 0;
+  int yy = 0;
+  char extra = '\0';
+  out->time_valid =
+      parse_time_hms(fields[1], &out->hour, &out->minute, &out->second) &&
+      sscanf(fields[9], "%2d%2d%2d%c", &dd, &mm, &yy, &extra) == 3 &&
+      gps_parse_set_date(out, 2000 + yy, mm, dd);
+  out->valid =
+      gps_parse_deg_min(fields[3], fields[4], true, &out->lat_deg) &&
+      gps_parse_deg_min(fields[5], fields[6], false, &out->lon_deg);
+  return out->valid;
+}
+
+static bool feed_rmc(gps_state_t *state, const char *line, int64_t now_us) {
+  if (is_silent(state, now_us)) {
+    state->status.has_lock = false; // It is only now that data is back.
+  }
+  state->last_rmc_us = now_us;
+  // A position still waiting never got its GGA, so its quality is unknown.
+  bool locked = accept_pending(state, true);
+
+  gps_fix_t fix;
+  if (!parse_rmc(line, &fix)) {
+    // Retain the last position; senders enforce its maximum age.
+    state->status.has_lock = false;
+    return false;
+  }
+  fix.last_fix_time_us = now_us;
+  int second = second_of_day(fix.hour, fix.minute, fix.second);
+  if (second != state->gga_second) {
+    state->rmc_fix = fix;
+    state->rmc_second = second;
+    state->rmc_pending = true;
+    return locked;
+  }
+  if (!state->gga_has_fix) {
+    state->status.has_lock = false;
+    return false;
+  }
+  return accept_position(state, &fix, state->gga_weak) || locked;
+}
+
+void gps_state_init(gps_state_t *state) {
+  *state = (gps_state_t){.gga_second = NO_SECOND};
+}
+
+bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us) {
+  if (!nmea_checksum_valid(line)) {
+    return false;
+  }
+  if (is_sentence(line, "GGA")) {
+    return feed_gga(state, line);
+  }
+  if (is_sentence(line, "RMC")) {
+    return feed_rmc(state, line, now_us);
+  }
+  if (is_sentence(line, "GSA")) {
+    state->gsa_constellations |= nmea_gsa_constellations(line);
+    state->gsa_pending = true;
+    state->gsa_supported = true;
+  }
+  return false;
+}
+
+void gps_state_get_status(const gps_state_t *state, int64_t now_us,
+                          gps_status_t *out) {
+  if (is_silent(state, now_us)) {
+    *out = (gps_status_t){0};
+  } else {
+    *out = state->status;
+  }
 }

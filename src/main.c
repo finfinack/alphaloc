@@ -77,37 +77,29 @@ static bool get_location_for_send(gps_fix_t *out_fix) {
   return false;
 }
 
-static void focus_update_cb(void *ctx) {
-  app_config_t *cfg = (app_config_t *)ctx;
+// Without a lock, the last position is sent until it is too old.
+static void send_latest_location(void *ctx) {
+  const app_config_t *cfg = (const app_config_t *)ctx;
   app_config_t cfg_snapshot;
   if (!config_get_snapshot(cfg, &cfg_snapshot)) {
     cfg_snapshot = *cfg;
     config_validate(&cfg_snapshot);
   }
   gps_fix_t fix;
-  if (!get_location_for_send(&fix)) {
-    return;
+  if (get_location_for_send(&fix) &&
+      gps_fix_usable(&fix, esp_timer_get_time(), cfg_snapshot.max_gps_age_s)) {
+    ble_client_send_location(&fix);
   }
-  if (!gps_fix_usable(&fix, esp_timer_get_time(), cfg_snapshot.max_gps_age_s)) {
-    return;
-  }
-  ble_client_send_location(&fix);
 }
 
 static void location_publisher_task(void *arg) {
   const app_config_t *cfg = (const app_config_t *)arg;
   while (true) {
+    send_latest_location(arg);
     app_config_t cfg_snapshot;
     if (!config_get_snapshot(cfg, &cfg_snapshot)) {
       cfg_snapshot = *cfg;
       config_validate(&cfg_snapshot);
-    }
-    gps_fix_t fix;
-    // Without a lock, the last position is sent until it is too old.
-    if (get_location_for_send(&fix) &&
-        gps_fix_usable(&fix, esp_timer_get_time(),
-                       cfg_snapshot.max_gps_age_s)) {
-      ble_client_send_location(&fix);
     }
     vTaskDelay(pdMS_TO_TICKS(cfg_snapshot.gps_interval_ms));
   }
@@ -321,8 +313,8 @@ static void fill_display_status(const app_config_t *cfg,
   status->usb_power = bat.usb_power;
 #endif
 
-  status->wifi_on = atomic_load(&s_config_window_active);
 #if ALPHALOC_WIFI_WEB
+  status->wifi_on = atomic_load(&s_config_window_active);
   wifi_web_get_address(status->wifi_address, sizeof(status->wifi_address));
   app_config_t wifi_cfg;
   if (wifi_web_hotspot_active() && config_get_snapshot(cfg, &wifi_cfg) &&
@@ -429,12 +421,13 @@ void app_main(void) {
       .tx_pin = GPS_UART_TX_PIN,
       .rx_pin = GPS_UART_RX_PIN,
       .baud_rate = GPS_UART_BAUD,
-      .update_interval_ms = s_cfg.gps_interval_ms,
+      .on_lock = send_latest_location,
+      .on_lock_ctx = &s_cfg,
   };
   gps_init(&gps_cfg);
 
   ble_client_init(&s_cfg);
-  ble_client_set_focus_callback(focus_update_cb, &s_cfg);
+  ble_client_set_focus_callback(send_latest_location, &s_cfg);
 
   BaseType_t ret;
 #if ALPHALOC_BATTERY_MONITOR || ALPHALOC_DISPLAY_I2C

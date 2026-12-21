@@ -1,6 +1,5 @@
 #include "ble_client.h"
 
-#include <math.h>
 #include <string.h>
 
 #include "ble_config_server.h"
@@ -14,6 +13,7 @@
 #include "host/ble_hs_mbuf.h"
 #include "host/ble_sm.h"
 #include "host/ble_store.h"
+#include "location_payload.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "services/gap/ble_svc_gap.h"
@@ -109,12 +109,9 @@ static int64_t s_search_started_us;
 
 // Paired cameras get this head start before an unpaired one is tried.
 #define PAIRED_HEAD_START_US (10LL * 1000000LL)
-// The name may arrive in another packet; wait for it before ignoring the filter.
-#define CAMERA_NAME_WAIT_US (5LL * 1000000LL)
 #define SEEN_DEVICES_MAX 16
 typedef struct {
   ble_addr_t addr;
-  int64_t first_seen_us;
   int64_t last_seen_us; // 0 marks a free entry.
   int64_t ignore_until_us;
   uint8_t failed_attempts;
@@ -240,6 +237,7 @@ static void schedule_dsc_retry(void);
 static void try_start_ff02_dsc(uint16_t conn_handle);
 static void try_start_pending_dsc(uint16_t conn_handle);
 static void enable_location_updates(uint16_t conn_handle);
+static void subscribe_after_location(void);
 static void retry_camera_setup(void);
 static void schedule_camera_setup_retry(void);
 static void reset_camera_setup_state(void);
@@ -449,7 +447,6 @@ static seen_device_t *remember_device(const ble_addr_t *addr, int64_t now) {
   }
   memset(slot, 0, sizeof(*slot));
   slot->addr = *addr;
-  slot->first_seen_us = now;
   slot->last_seen_us = now;
   return slot;
 }
@@ -497,11 +494,11 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
 
   if (cfg.camera_name_prefix[0] != '\0') {
     if (dev->name[0] == '\0') {
-      if (now - dev->first_seen_us < CAMERA_NAME_WAIT_US) {
-        VLOGI("ADV deferred: no name yet from %s", addr_str);
-        return false;
-      }
-    } else if (!str_prefix_match(dev->name, cfg.camera_name_prefix)) {
+      // The name may arrive in another packet.
+      VLOGI("ADV deferred: no name yet from %s", addr_str);
+      return false;
+    }
+    if (!str_prefix_match(dev->name, cfg.camera_name_prefix)) {
       VLOGI("ADV ignored: name does not match %s", cfg.camera_name_prefix);
       return false;
     }
@@ -703,6 +700,20 @@ static int start_char_discovery(uint16_t conn_handle, uint16_t start,
 
 static void start_all_char_discovery(uint16_t conn_handle) {
   start_char_discovery(conn_handle, 1, 0xFFFF, DISC_ALL_CHR);
+}
+
+// Once per connection, for the FF02 focus notifications.
+static void discover_remote_service(uint16_t conn_handle) {
+  if (s_remote_disc_started) {
+    return;
+  }
+  s_remote_disc_started = true;
+  if (s_handles.rem_svc_start != 0) {
+    start_char_discovery(conn_handle, s_handles.rem_svc_start,
+                         s_handles.rem_svc_end, DISC_REM_CHR);
+  } else {
+    start_remote_service_discovery(conn_handle);
+  }
 }
 
 static int start_all_service_discovery(uint16_t conn_handle) {
@@ -1384,36 +1395,17 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
     if (s_disc_state == DISC_LOC_CHR || s_disc_state == DISC_ALL_CHR) {
       s_handles.loc_chrs_complete = true;
     }
-    if (s_disc_state == DISC_LOC_CHR) {
-      if (s_handles.chr_dd11 == 0) {
-        VLOGI("DD11 not found in service range, scanning all characteristics");
-        start_all_char_discovery(conn_handle);
-        return 0;
-      }
-      if (s_handles.rem_svc_start != 0) {
-        return start_char_discovery(
-            conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-            DISC_REM_CHR);
-      }
-      if (!s_remote_disc_started) {
-        s_remote_disc_started = true;
-        start_remote_service_discovery(conn_handle);
-      }
+    if (s_disc_state == DISC_LOC_CHR && s_handles.chr_dd11 == 0) {
+      VLOGI("DD11 not found in service range, scanning all characteristics");
+      start_all_char_discovery(conn_handle);
       return 0;
     }
-    if (s_disc_state == DISC_ALL_CHR) {
+    if (s_disc_state == DISC_LOC_CHR || s_disc_state == DISC_ALL_CHR) {
       if (s_handles.chr_dd11 == 0) {
         ESP_LOGW(TAG, "DD11 not found in full characteristic scan");
       }
-      if (s_handles.rem_svc_start != 0) {
-        return start_char_discovery(
-            conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-            DISC_REM_CHR);
-      }
-      if (!s_remote_disc_started) {
-        s_remote_disc_started = true;
-        start_remote_service_discovery(conn_handle);
-      }
+      // Location first, the remote service in subscribe_after_location().
+      enable_location_updates(conn_handle);
       return 0;
     }
     if (s_disc_state == DISC_REM_CHR) {
@@ -1464,6 +1456,7 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
     if (!s_ff02_cccd_deferred) {
       ESP_LOGW(TAG, "FF02 CCCD not found; notifications unavailable");
     }
+    subscribe_after_location();
   } else if (error->status != 0) {
     ESP_LOGW(TAG, "FF02 descriptor discovery failed: %d", error->status);
     finish_discovery();
@@ -1473,64 +1466,6 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
     schedule_dsc_retry();
   }
   return error->status;
-}
-
-static bool build_location_payload(const gps_fix_t *fix, bool send_tz_dst,
-                                   int16_t tz_off_min, int16_t dst_off_min,
-                                   uint8_t *out, size_t *out_len) {
-  // Cameras may set their clock from this, so never send a made-up time.
-  if (!fix || !fix->valid || !fix->time_valid || fix->year == 0) {
-    return false;
-  }
-
-  const size_t total_len = send_tz_dst ? 95 : 91;
-
-  int32_t lat_scaled = (int32_t)llround(fix->lat_deg * 1e7);
-  int32_t lon_scaled = (int32_t)llround(fix->lon_deg * 1e7);
-
-  out[0] = (uint8_t)((send_tz_dst ? 0x5D : 0x59) >> 8);
-  out[1] = (uint8_t)((send_tz_dst ? 0x5D : 0x59) & 0xFF);
-
-  out[2] = 0x08;
-  out[3] = 0x02;
-  out[4] = 0xFC;
-  out[5] = send_tz_dst ? 0x03 : 0x00;
-  out[6] = 0x00;
-  out[7] = 0x00;
-  out[8] = 0x10;
-  out[9] = 0x10;
-  out[10] = 0x10;
-
-  out[11] = (uint8_t)((uint32_t)lat_scaled >> 24);
-  out[12] = (uint8_t)((uint32_t)lat_scaled >> 16);
-  out[13] = (uint8_t)((uint32_t)lat_scaled >> 8);
-  out[14] = (uint8_t)((uint32_t)lat_scaled);
-  out[15] = (uint8_t)((uint32_t)lon_scaled >> 24);
-  out[16] = (uint8_t)((uint32_t)lon_scaled >> 16);
-  out[17] = (uint8_t)((uint32_t)lon_scaled >> 8);
-  out[18] = (uint8_t)((uint32_t)lon_scaled);
-
-  out[19] = (uint8_t)(fix->year >> 8);
-  out[20] = (uint8_t)(fix->year & 0xFF);
-  out[21] = fix->month;
-  out[22] = fix->day;
-  out[23] = fix->hour;
-  out[24] = fix->minute;
-  out[25] = fix->second;
-
-  memset(out + 26, 0, (send_tz_dst ? 95 : 91) - 26);
-
-  if (send_tz_dst) {
-    uint16_t tz = (uint16_t)tz_off_min;
-    uint16_t dst = (uint16_t)dst_off_min;
-    out[91] = (uint8_t)(tz >> 8);
-    out[92] = (uint8_t)(tz & 0xFF);
-    out[93] = (uint8_t)(dst >> 8);
-    out[94] = (uint8_t)(dst & 0xFF);
-  }
-
-  *out_len = total_len;
-  return true;
 }
 
 static int dd01_cccd_write_cb(uint16_t conn_handle,
@@ -1597,6 +1532,22 @@ static void subscribe_dd01(void) {
   }
 }
 
+// Location comes first, as the subscriptions are of no use without it. Called
+// for each accepted location and again after the FF02 discovery it starts.
+static void subscribe_after_location(void) {
+  // Written only by this task.
+  if (s_client.last_accept_us == 0) {
+    return;
+  }
+  subscribe_dd01();
+  discover_remote_service(s_handles.conn_handle);
+  if (s_ff02_cccd_deferred && !s_ff02_cccd_sent && s_encrypted &&
+      s_handles.cccd_ff02 != 0) {
+    ESP_LOGI(TAG, "Enabling FF02 notifications after first location write");
+    enable_notifications(s_handles.conn_handle);
+  }
+}
+
 static void handle_dd01_notification(const struct os_mbuf *om) {
   static const uint8_t prefix[] = {0x03, 0x01, 0x02};
   if (om->om_len != sizeof(prefix) + 1 ||
@@ -1632,7 +1583,7 @@ static int location_write_cb(uint16_t conn_handle,
       s_location_state.write_failures = 0;
       publish_camera_status(false);
     }
-    subscribe_dd01();
+    subscribe_after_location();
     return 0;
   }
   bool refused = location_refused(error->status);
@@ -1705,9 +1656,9 @@ static bool send_location_on_host(const gps_fix_t *fix) {
                             &tz_off_min, &dst_off_min)) {
     ESP_LOGW(TAG, "Time zone rule failed; using manual offsets");
   }
-  uint8_t payload[95];
+  uint8_t payload[LOCATION_PAYLOAD_MAX];
   size_t payload_len = 0;
-  if (!build_location_payload(&current, s_require_tz_dst, tz_off_min,
+  if (!location_payload_build(&current, s_require_tz_dst, tz_off_min,
                               dst_off_min, payload, &payload_len)) {
     ESP_LOGW(TAG, "Location payload unavailable");
     return false;
@@ -1743,11 +1694,6 @@ static bool send_location_on_host(const gps_fix_t *fix) {
         (unsigned)payload_len);
   if (rc != 0) {
     ESP_LOGW(TAG, "Location write start failed: %d", rc);
-  }
-  if (rc == 0 && s_ff02_cccd_deferred && !s_ff02_cccd_sent && s_encrypted &&
-      s_handles.cccd_ff02 != 0) {
-    ESP_LOGI(TAG, "Enabling FF02 notifications after first location write");
-    enable_notifications(s_handles.conn_handle);
   }
   return rc == 0;
 }

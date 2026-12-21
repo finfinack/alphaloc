@@ -7,9 +7,8 @@
 typedef struct {
   double lat_deg;
   double lon_deg;
-  double altitude_m;
   bool valid; // A saved position exists; check last_fix_time_us before sending.
-  bool time_valid;
+  bool time_valid; // The time and the date are known.
   uint16_t year;
   uint8_t month;
   uint8_t day;
@@ -17,7 +16,6 @@ typedef struct {
   uint8_t minute;
   uint8_t second;
   int64_t last_fix_time_us;
-  int64_t last_update_time_us;
 } gps_fix_t;
 
 typedef enum {
@@ -40,7 +38,10 @@ typedef struct {
   int tx_pin;
   int rx_pin;
   int baud_rate;
-  uint32_t update_interval_ms;
+  // Called by the GPS task when there is a lock where there was none before, so
+  // that the position need not wait for the next regular update. May be NULL.
+  void (*on_lock)(void *ctx);
+  void *on_lock_ctx;
 } gps_config_t;
 
 void gps_init(const gps_config_t *cfg);

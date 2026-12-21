@@ -4,9 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "mac_prefix.h"
+
 #define CONFIG_STR_MAX_32 32
 #define CONFIG_STR_MAX_64 64
-#define CONFIG_STR_MAX_18 18
 
 #define GPS_INTERVAL_MIN_MS 1000U
 #define GPS_INTERVAL_MAX_MS 60000U
@@ -24,7 +25,7 @@ typedef struct
   uint32_t max_gps_age_s;
   uint32_t config_window_s;
   char camera_name_prefix[CONFIG_STR_MAX_32];
-  char camera_mac_prefix[CONFIG_STR_MAX_18];
+  char camera_mac_prefix[MAC_PREFIX_LEN];
   char tz_rule[CONFIG_STR_MAX_64]; // See timezone.h; empty uses the offsets.
   int16_t tz_offset_min;
   int16_t dst_offset_min;

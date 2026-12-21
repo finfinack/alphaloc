@@ -182,6 +182,11 @@ void config_validate(app_config_t *cfg)
   config_terminate_str(cfg->camera_name_prefix,
                        sizeof(cfg->camera_name_prefix));
   config_terminate_str(cfg->camera_mac_prefix, sizeof(cfg->camera_mac_prefix));
+  if (!mac_prefix_normalize(cfg->camera_mac_prefix))
+  {
+    // Kept, because without the filter any camera could connect.
+    ESP_LOGW(TAG, "Camera MAC prefix is not valid and matches no camera");
+  }
   config_terminate_str(cfg->wifi_ssid, sizeof(cfg->wifi_ssid));
   config_terminate_str(cfg->wifi_pass, sizeof(cfg->wifi_pass));
   config_terminate_str(cfg->ap_ssid, sizeof(cfg->ap_ssid));
