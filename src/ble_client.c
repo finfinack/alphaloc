@@ -20,6 +20,7 @@
 #include "nimble/nimble_port_freertos.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "sony_adv.h"
 #include "store/config/ble_store_config.h"
 #include "timezone.h"
 
@@ -112,8 +113,9 @@ static struct ble_npl_callout s_watchdog_callout;
 static esp_task_wdt_user_handle_t s_watchdog_user;
 
 // Each scan round clears the controller's duplicate filter, so devices that
-// were passed over are reported again and judged anew.
-#define SCAN_ROUND_MS 10000
+// were passed over are reported again and judged anew. Short, to notice soon
+// when the pairing menu of a camera is opened.
+#define SCAN_ROUND_MS 3000
 // Scan at the full rate this long after boot or a lost camera.
 #define SCAN_FAST_PERIOD_US (10LL * 60LL * 1000000LL)
 static int64_t s_search_started_us;
@@ -126,6 +128,7 @@ typedef struct {
   int64_t last_seen_us; // 0 marks a free entry.
   int64_t ignore_until_us;
   bool is_camera;
+  bool pairing_closed; // Its pairing menu is not open.
   bool mtu_unanswered; // It never answered the MTU request, so stop asking.
   char name[CONFIG_STR_MAX_32];
 } seen_device_t;
@@ -487,6 +490,8 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
   }
   if (is_camera) {
     dev->is_camera = true;
+    dev->pairing_closed =
+        sony_adv_pairing_closed(fields->mfg_data, fields->mfg_data_len);
     log_mfg_data(fields->mfg_data, fields->mfg_data_len);
   }
   if (!dev->is_camera) {
@@ -514,6 +519,11 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
   }
   if (!pairing_allowed()) {
     VLOGI("ADV ignored: %s is not paired, pairing window closed", addr_str);
+    return false;
+  }
+  // It would not answer, and block the link until pairing times out after 30 s.
+  if (dev->pairing_closed) {
+    VLOGI("ADV ignored: pairing menu of %s is not open", addr_str);
     return false;
   }
 

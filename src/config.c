@@ -81,7 +81,7 @@ void config_set_defaults(app_config_t *cfg)
   cfg->gps_interval_ms = 5000;
   cfg->max_gps_age_s = 300;
   cfg->config_window_s = 300;
-  cfg->display_off_s = 300;
+  cfg->display_off_s = 30;
   cfg->track_log = false;
   cfg->track_days = 7;
   config_set_str_default(cfg->tz_rule, sizeof(cfg->tz_rule), DEFAULT_TZ_RULE);
@@ -261,7 +261,8 @@ static void load_generated_ap_pass(void)
     if (opened)
     {
       err = nvs_set_str(nvs, "ap_gen", s_generated_ap_pass);
-      if (err == ESP_OK) err = nvs_commit(nvs);
+      if (err == ESP_OK)
+        err = nvs_commit(nvs);
     }
     if (err != ESP_OK)
     {
@@ -372,21 +373,36 @@ static bool config_save_unlocked(const app_config_t *cfg)
   }
 
   err = nvs_set_u32(nvs, "gps_int_ms", cfg->gps_interval_ms);
-  if (err == ESP_OK) err = nvs_set_u32(nvs, "max_age_s", cfg->max_gps_age_s);
-  if (err == ESP_OK) err = nvs_set_u32(nvs, "cfg_win_s", cfg->config_window_s);
-  if (err == ESP_OK) err = nvs_set_u32(nvs, "disp_off_s", cfg->display_off_s);
-  if (err == ESP_OK) err = nvs_set_u8(nvs, "track_log", cfg->track_log);
-  if (err == ESP_OK) err = nvs_set_u32(nvs, "track_days", cfg->track_days);
-  if (err == ESP_OK) err = nvs_set_str(nvs, "tz_rule", cfg->tz_rule);
-  if (err == ESP_OK) err = nvs_set_i16(nvs, "tz_off", cfg->tz_offset_min);
-  if (err == ESP_OK) err = nvs_set_i16(nvs, "dst_off", cfg->dst_offset_min);
-  if (err == ESP_OK) err = nvs_set_str(nvs, "cam_name", cfg->camera_name_prefix);
-  if (err == ESP_OK) err = nvs_set_str(nvs, "cam_mac", cfg->camera_mac_prefix);
-  if (err == ESP_OK) err = nvs_set_str(nvs, "wifi_ssid", cfg->wifi_ssid);
-  if (err == ESP_OK) err = nvs_set_str(nvs, "wifi_pass", cfg->wifi_pass);
-  if (err == ESP_OK) err = nvs_set_str(nvs, "ap_ssid", cfg->ap_ssid);
-  if (err == ESP_OK) err = nvs_set_str(nvs, "ap_pass", cfg->ap_pass);
-  if (err == ESP_OK) {
+  if (err == ESP_OK)
+    err = nvs_set_u32(nvs, "max_age_s", cfg->max_gps_age_s);
+  if (err == ESP_OK)
+    err = nvs_set_u32(nvs, "cfg_win_s", cfg->config_window_s);
+  if (err == ESP_OK)
+    err = nvs_set_u32(nvs, "disp_off_s", cfg->display_off_s);
+  if (err == ESP_OK)
+    err = nvs_set_u8(nvs, "track_log", cfg->track_log);
+  if (err == ESP_OK)
+    err = nvs_set_u32(nvs, "track_days", cfg->track_days);
+  if (err == ESP_OK)
+    err = nvs_set_str(nvs, "tz_rule", cfg->tz_rule);
+  if (err == ESP_OK)
+    err = nvs_set_i16(nvs, "tz_off", cfg->tz_offset_min);
+  if (err == ESP_OK)
+    err = nvs_set_i16(nvs, "dst_off", cfg->dst_offset_min);
+  if (err == ESP_OK)
+    err = nvs_set_str(nvs, "cam_name", cfg->camera_name_prefix);
+  if (err == ESP_OK)
+    err = nvs_set_str(nvs, "cam_mac", cfg->camera_mac_prefix);
+  if (err == ESP_OK)
+    err = nvs_set_str(nvs, "wifi_ssid", cfg->wifi_ssid);
+  if (err == ESP_OK)
+    err = nvs_set_str(nvs, "wifi_pass", cfg->wifi_pass);
+  if (err == ESP_OK)
+    err = nvs_set_str(nvs, "ap_ssid", cfg->ap_ssid);
+  if (err == ESP_OK)
+    err = nvs_set_str(nvs, "ap_pass", cfg->ap_pass);
+  if (err == ESP_OK)
+  {
     err = nvs_commit(nvs);
   }
   nvs_close(nvs);

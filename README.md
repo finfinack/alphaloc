@@ -494,7 +494,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_DISPLAY_COLUMN_OFFSET` | First column of the 64x32 or 128x32 display. On the 64x32 display, try `0` if the picture is cut off or shifted. | `32` (64x32), `0` (128x32) |
 | `ALPHALOC_DISPLAY_SSD1351` | Enable the 128x128 RGB display. | `0` |
 | `ALPHALOC_DISPLAY_MOSI_PIN`, `_SCK_PIN`, `_CS_PIN`, `_DC_PIN`, `_RST_PIN` | Pins of the RGB display. | (Board dependent) |
-| `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the one-colour displays. | `0` (`1` in `esp32s3-rgb`) |
+| `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the one-colour displays. | `0` (`3` in `esp32s3-rgb`) |
 | `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
 | `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
 | `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |

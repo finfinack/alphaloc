@@ -27,6 +27,7 @@ run nmea_gsa src/nmea_gsa.c $t/test_nmea_gsa.c
 run nmea_gsv src/nmea_gsv.c $t/test_nmea_gsv.c
 run timezone src/timezone.c $t/test_timezone.c
 run mac_prefix src/mac_prefix.c $t/test_mac_prefix.c
+run sony_adv src/sony_adv.c $t/test_sony_adv.c
 run location_payload src/location_payload.c $t/test_location_payload.c
 run battery_low src/battery_low.c $t/test_battery_low.c
 run button_press src/button_press.c $t/test_button_press.c
