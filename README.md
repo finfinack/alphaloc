@@ -152,10 +152,10 @@ there is no fix but a last position, and `WIFI` instead of `BAT` while WiFi is o
 FeatherWing shows the address, taking turns with the password, instead of `BAT`
 while WiFi is connected or the hotspot is on.
 
-The display is bright for one minute after a status change of the camera, GPS or
-WiFi, then dim, and off after five minutes (**Display Off**, see
-[Configuration](#6-configuration)). The next change or a [button](#5-buttons)
-switches it on again.
+The display goes off 30 seconds after the last status change of the camera, GPS or
+WiFi (**Display Off**, see [Configuration](#6-configuration)). The next change or
+a [button](#5-buttons) switches it on again. If it stays on longer, it gets dim
+after one minute.
 A dark display means that nothing changed; the LED still shows the status. The
 display stays on while WiFi is on. The picture moves by a few pixels over time to
 limit burn-in.
@@ -200,7 +200,7 @@ remains open.
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 5 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
 | **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on or a long button press, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
-| **Display Off** | How long (seconds) after the last status change the display goes off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `300` |
+| **Display Off** | How long (seconds) after the last status change the display goes off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `30` |
 | **Record Positions** | Switches the [track log](#7-track-log) on. Needs a hotspot password. Web interface only. | Off |
 | **Delete Positions After** | How long (days) the track log keeps positions, 1 to 90. Web interface only. | `7` |
 
@@ -336,12 +336,18 @@ AlphaLoc acts as a BLE client to Sony cameras
 - **Manufacturer data**: company ID `0x012D`, product ID `0x0003`
 - **Optional name prefix filter**: `camera_name_prefix` (if set)
 - **Optional MAC prefix filter**: `camera_mac_prefix` (if set)
+- **Pairing menu** (unpaired cameras only): tag `0x22` in the manufacturer data,
+  bit `0x40`, is set while the menu is open
 
 Paired cameras connect as soon as they are seen, whatever their name. The MAC
 filter applies to all cameras. Unpaired cameras are ignored, except during the
 configuration window or if nothing is paired yet. If a camera is already paired,
 AlphaLoc looks for it for 10 seconds before trying an unpaired one. A camera that
 does not complete pairing is ignored for 15 seconds.
+
+AlphaLoc waits until the pairing menu of an unpaired camera is open. Before that,
+the camera would not answer and block the connection until pairing times out. A
+camera that does not send the tag is tried anyway.
 
 If a paired camera no longer accepts its key, for example because AlphaLoc was
 deleted on it, AlphaLoc pairs again only during the configuration window. At other
