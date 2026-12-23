@@ -7,24 +7,38 @@ from mounts import S3_HOLES
 
 PCB = 1.6
 PEG = 1.3
+HOOK_WIDTH = 2.2
+ROOT_WIDTH = 3.4
+ROOT_FLOOR = 1.0
+FLARE = (ROOT_WIDTH-HOOK_WIDTH)/2
 
 
 def board_catch(body, edge, side, y):
-    # Recess the root to lengthen the flexure while keeping the back closed.
-    floor = 1.2
+    # Keep the 0.9 mm spring thickness and the original tip between boards.
+    # Flare the sides toward the recessed foot to spread bending at the root.
+    floor = ROOT_FLOOR
+    start = y-FLARE
     x = edge-2.8 if side < 0 else edge-.2
-    body = body.cut(box(x, y-.6, floor, 3, 3.4, BACK-floor))
+    body = body.cut(box(x, start-.5, floor, 3, ROOT_WIDTH+1, BACK-floor))
     shoulder = BOARD_Z+PCB+FIT
     profile = [(.3, floor), (1.2, floor), (1.2, shoulder+1.3),
                (.5, shoulder+1.3), (-.45, shoulder+.35), (-.45, shoulder), (.3, shoulder)]
-    arm = prism([V(edge+side*dx, y, z) for dx, z in profile], V(0, 2.2, 0))
+    arm = prism([V(edge+side*dx, start, z) for dx, z in profile], V(0, ROOT_WIDTH, 0))
+    for end, direction in ((y, -1), (y+HOOK_WIDTH, 1)):
+        trim = [(end+direction*FLARE, floor+.8), (end, BOARD_Z+PCB),
+                (end, shoulder+2), (end+direction*FLARE, shoulder+2)]
+        arm = arm.cut(prism([V(edge-2, a, b) for a, b in trim], V(4, 0, 0)))
     body = join(body, arm)
-    roots = [e for e in body.Edges if abs(e.CenterOfMass.z-floor) < 1e-5
-             and abs(e.CenterOfMass.y-y-1.1) < 1e-5 and abs(e.BoundBox.YLength-2.2) < 1e-5
-             and abs(e.CenterOfMass.x-edge) < 1.3]
-    if len(roots) != 2:
-        raise ValueError("Missing S3 catch roots")
-    return body.makeFillet(.35, roots)
+    # The pad limits the inside radius. The outside has room for a larger one.
+    for offset, radius in ((.3, .45), (1.2, .7)):
+        roots = [e for e in body.Edges if abs(e.CenterOfMass.z-floor) < 1e-5
+                 and abs(e.CenterOfMass.y-y-HOOK_WIDTH/2) < 1e-5
+                 and abs(e.BoundBox.YLength-ROOT_WIDTH) < 1e-5
+                 and abs(e.CenterOfMass.x-edge-side*offset) < 1e-5]
+        if len(roots) != 1:
+            raise ValueError("Missing S3 catch root")
+        body = body.makeFillet(radius, roots)
+    return body
 
 
 @dataclass(frozen=True)
@@ -68,7 +82,7 @@ class FeatherMount:
         # Empty space over the corner edges between the S3 and GPS boards.
         for edge, side, y in self.catches():
             x = edge-2 if side < 0 else edge-1
-            stack = stack.cut(box(x, y-.25, BOARD_Z+PCB, 3, 2.7, 4))
+            stack = stack.cut(box(x, y-.25, BOARD_Z+PCB, 3, HOOK_WIDTH+.5, 4))
         return stack
 
     def spread_catches(self, base, stack):
@@ -77,12 +91,13 @@ class FeatherMount:
         spread = base
         for edge, side, y in self.catches():
             x = edge-2.0 if side < 0 else edge-.6
-            region = box(x, y-.1, BOARD_Z+PCB, 2.6, 2.4, 2)
+            region = box(x, y-.1, BOARD_Z+PCB, 2.6, HOOK_WIDTH+.2, 2)
             tip = base.common(region)
             spread = spread.cut(region)
             travel = .7
             x = edge-1.2-travel if side < 0 else edge+1.2
-            if base.common(box(x, y, BACK, travel, 2.2, 6)).Volume > 1e-5:
+            # Check the full flare, including the recessed section above the fillets.
+            if base.common(box(x, y-FLARE, ROOT_FLOOR+.8, travel, ROOT_WIDTH, 6.5)).Volume > 1e-5:
                 raise ValueError("Blocked S3 catch travel")
             for lift, blocked in ((FIT-.05, False), (FIT+.05, True)):
                 board = stack.copy()

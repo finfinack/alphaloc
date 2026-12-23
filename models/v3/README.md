@@ -27,10 +27,15 @@ keeper measures 29.2 mm. Use the shorter one with Compact.
 
 ## Screwless S3 mount
 
-All v3 bases now have four short tapered pins and four flexible corner
-hooks. **Reprint only the base** to upgrade a matching v3 case with screw
-holes. Keep the lid, display frame and cable keeper. Compact needs no
-screws. The RGB display still uses four screws in its spacers.
+The four hooks grip the bottom PCB. No screws pass through the stack.
+The RGB display still uses four screws in its spacers.
+
+Each hook now widens from 2.2 mm at the tip to 3.4 mm at the foot, with
+larger radii on both sides. The recess leaves 1 mm of floor below each
+hook. The spring stays 0.9 mm thick and the hook overlaps the S3 edge
+by 0.45 mm. The round locating pins are unchanged. Print the base flat
+and keep the recesses free of supports and strings. If PLA hooks cracked,
+try plain PETG. Check all four hooks before fitting the upper boards.
 
 For Compact, RGB and both battery sizes, fit the angled USB-C lead to the
 S3 with the power bank disconnected. Keep header tails under 2.3 mm.
