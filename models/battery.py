@@ -3,7 +3,7 @@ from argparse import ArgumentParser
 from dataclasses import dataclass, replace
 from math import sqrt
 
-from cases import (BACK, RGB_OFFSET, WALL, Part, V, box, cylinder, join,
+from cases import (BACK, FACE, RGB_OFFSET, WALL, Part, V, box, cylinder, join,
                    prism, rounded, write_plate)
 from mounts import RADIO_HEIGHT, RADIO_LENGTH
 from pockets import END_GAP, SLOT, STRIP, V3, PocketCase
@@ -117,6 +117,17 @@ class BatteryCase(PocketCase):
 
     def radio_cap(self, frame):
         return frame  # The lid rib now closes the radio pocket.
+
+    def finish_latches(self, lid):
+        lid = super().finish_latches(lid)
+        # Keep 0.4 mm around the front socket and the Wi-Fi lead beside it.
+        socket = cylinder(*FRONT, self.tray, 4.4, self.depth-FACE-self.tray)
+        feed = box(RADIO_X-6.4, WALL, self.tray, 2, STRIP+4.4,
+                   self.radio_floor+RADIO_HEIGHT+.4-self.tray)
+        # Taper behind the rear hook to clear the offset GPS guide by 0.3 mm.
+        profile = [(4.9, 3.1), (4.05, 5.1), (4.05, 15), (6, 15), (6, 3.1)]
+        gps = prism([V(x, self.height-17, self.depth-z) for x, z in profile], V(0, 12, 0))
+        return lid.cut(socket).cut(feed).cut(gps).removeSplitter()
 
     def carrier(self):
         # Extend the frame around the two relocated blind sockets.

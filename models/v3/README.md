@@ -46,11 +46,11 @@ insertion path because its USB socket goes through the end wall.
 
 ## Wing assembly
 
-Print just [wing.3mf](wing.3mf) at 100% in the supplied orientations.
-It contains the screwless base and lid with two flush inlays. If you printed
-either 70.5 mm long Wing, **reprint only the base**. The older 90 mm Wing
-uses a different lid. Print the base flat as supplied. Inspect the small
-hooks and keep their gaps clear of supports and strings. The screwless
+Print [wing.3mf](wing.3mf) at 100% in the supplied orientations. It
+contains the screwless base and the lid with both flush inlays. If you
+already have a 70.5 mm Wing base, print just the lid group for the thicker
+tabs. The older 90 mm Wing uses a different lid. Inspect the small hooks
+and keep their gaps clear of supports and strings. The screwless
 mount still needs a physical fit test.
 
 ![Four assembly stages from the S3 and antennas to the closed Wing case](wing.png)
@@ -100,26 +100,6 @@ ease the hooks out just far enough to clear the edges. Hold them clear
 while lifting the board level about 1.6 mm, then slide it toward GPS
 to withdraw the socket. Avoid levering against the USB port or OLED.
 
-## Reprint only the lid
-
-All plates include the deeper catches. Open the matching case
-and print only the lid group, keeping the lettering and dot together
-with the lid. In the combined project choose **RGB lid** or **Compact lid**.
-Both battery lengths use the same 56 mm lid.
-
-The two snaps on the right side engage 0.9 mm into the wall instead
-of 0.6 mm. The left hooks, arm thickness and 0.3 mm vertical clearance
-stay the same. Existing bases and frames need no changes.
-
-Print face down as supplied at 100%. Check that the flat shoulders under
-the catches are clean. Test on the empty base first. Hook the left side
-in, then press above each right tab. Gently lift the right edge without
-pressing the tabs. It should stay caught until you depress both tabs
-through the slots. Stop if the tabs bind or show stress marks. Repeat
-with the frame installed to check for interference.
-
-Retention force still needs a physical test.
-
 ## Check the Compact and RGB fit
 
 Print at 100% with the same filament and settings as the cases. For the
@@ -152,7 +132,11 @@ CAD checks and slicer previews cannot establish grip or durability.
 
 ## Rebuild
 
-Run [wing.py](../wing.py) with FreeCAD's Python to rebuild Wing.
+Run [wing.py](../wing.py) with FreeCAD's Python to rebuild the full
+Wing plate and the assembled STEP. The optional flags
+`--wide-lid`, `--rail-lid` and `--flex-lid` export the thinner wide tabs,
+continuous rails and tabs with backstops respectively. `--thick-lid`
+exports the default lid alone under its earlier filename.
 Run [pockets.py](../pockets.py) for the Compact and RGB plates and STEP files. Use
 [battery.py](../battery.py) for both battery cases. Add `--extras` only
 if you want the fit and upgrade plates or the saddle sample.

@@ -16,6 +16,59 @@ FLANGE = 5.5  # distance from outside wall to inside face of keeper
 class PocketCase(RetainedCase):
     deep_snaps = True
     board = FeatherMount()
+    lid_style = "thick"
+    arm_depth = 12  # end the wide section 0.4 mm above the display frame
+    tip_relief = .25
+
+    def latch_spans(self):
+        return [(side, y-5, 10) for side, y in self.clips()]
+
+    def finish_latches(self, lid):
+        """Reinforce the arms behind the original 6 mm catches and ramps."""
+        if self.lid_style == "standard":
+            return super().finish_latches(lid)
+        w, d = self.width, self.depth
+        spans = self.latch_spans()
+        # Fixed arm, moving arm at the root and moving arm at the catch.
+        left, right, tip = {
+            "flex": (1.65, 1.35, 1),
+            "rail": (1.65, 1.35, 1),
+            "wide": (1.9, 1.6, 1.15),
+            "thick": (2.4, 2, 1.6),
+        }[self.lid_style]
+        for side, y, length in spans:
+            if self.lid_style != "flex":
+                x, thickness = (2.5, left) if side < 0 else (w-2.5-right, right)
+                lid = join(lid, box(x, y, d-self.arm_depth, thickness, length, self.arm_depth-FACE))
+                if self.lid_style == "thick":
+                    # Continue the backing only behind the hook through the frame slot.
+                    start = x+.5 if side < 0 else x
+                    lid = join(lid, box(start, y+2, d-14.9, thickness-.5, 6, 14.9-self.arm_depth))
+            # Recess the rim for a second root radius and restore it before the seam.
+            relief = [(1.1, FACE), (1.1, 3.1), (WALL, 4.2), (WALL, FACE)]
+            points = [V(x if side < 0 else w-x, y-1, d-z) for x, z in relief]
+            lid = lid.cut(prism(points, V(0, length+2, 0)))
+        lid = lid.removeSplitter()
+        for radius, xs in ((1, (2.5+left, w-2.5-right)), (.9, (2.5, w-2.5))):
+            roots = [e for e in lid.Edges if abs(e.CenterOfMass.z-(d-FACE)) < 1e-5
+                     and abs(e.BoundBox.YLength-spans[0][2]) < 1e-5
+                     and any(abs(e.CenterOfMass.x-x) < 1e-5 for x in xs)]
+            if len(roots) != len(spans):
+                raise ValueError(f"Missing {self.name} latch roots")
+            lid = lid.makeFillet(radius, roots)
+        for side, y, length in spans:
+            if side < 0:
+                continue
+            # Taper the moving arm. Ease the last 1.9 mm inside the 5.7 mm
+            # frame recess so the end can travel farther than the shoulder.
+            back = 2.5+tip
+            end = back-self.tip_relief
+            cut = [(2.5+right, 3), (back, 12.05), (back, 13), (end, 14.9),
+                   (end, 15), (5, 15), (5, 3)]
+            lid = lid.cut(prism([V(w-x, y, d-z) for x, z in cut], V(0, length, 0)))
+            if self.lid_style == "flex":
+                lid = join(lid, box(w-6.7, y, d-14.9, 1.4, length, 14.9-FACE))
+        return lid.removeSplitter()
 
     def board_mounts(self, body):
         # Narrow the foot of the rear left frame post beside the S3 clip.
@@ -125,7 +178,7 @@ class PocketCase(RetainedCase):
         for side, y in self.clips():
             if side < 0:
                 continue
-            region = box(self.width-5, y-3.1, self.depth-15, 5, 6.2, 5)
+            region = box(self.width-5, y-5, self.depth-15, 5, 10, 5)
             tip = parts["Lid"].common(region)
             # A 0.5 mm lift takes the shoulder 0.2 mm past the slot edge.
             # It should catch until depressed past 0.9 mm of engagement.
@@ -137,7 +190,11 @@ class PocketCase(RetainedCase):
 
             # Leave room behind the entire tab for the release stroke, including
             # the tip moving farther than the shoulder as the arm bends.
-            space = box(self.width-5.3, y-3, self.depth-15, 3.1, 6, 10)
+            space = box(self.width-5.4, y-3, self.depth-15, 5.4-WALL, 6, 10)
+            if "Frame" in parts:
+                # The 10 mm arm ends above the frame. Only its 6 mm tip enters the recess.
+                space = join(space, box(self.width-5.4, y-5, self.depth-self.arm_depth,
+                                        5.4-WALL, 10, self.arm_depth-5))
             for name, obj in obstacles.items():
                 if space.common(obj).Volume > 1e-5:
                     raise ValueError(f"{name} blocks release at y={y}")

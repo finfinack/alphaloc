@@ -24,7 +24,9 @@ lid and the standard RGB keeper.
 | Ø18.4 × 65 mm, measured size | [65 mm plate](rgb-battery-65.3mf) | [STEP](rgb-battery-65.step) |
 | Ø19 × 69 mm allowance | [69 mm plate](rgb-battery.3mf) | [STEP](rgb-battery.step) |
 
-Both plates include the same [deeper lid catches](../README.md#reprint-only-the-lid).
+Both plates include the same [thicker lid tabs](../README.md#reprint-only-the-lid).
+Print just the lid group to upgrade an existing 56 mm battery case.
+The left tabs have clearance for the frame socket, Wi-Fi lead and GPS guide.
 To check tie fit separately, run `battery.py --extras` to generate
 `saddle-test.3mf` from the 69 mm base. Both sizes use the same curved
 3.6 × 1.5 mm through-hole. Try a 2.5 × 1 mm nylon tie and an inert cylinder.

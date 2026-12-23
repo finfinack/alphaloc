@@ -244,15 +244,19 @@ class Case:
             profile = [(2.5, 2), *catch, (2.65, 14.9), (2.5+width, 14.9), (2.5+width, 2)]
             points = [V(x if side < 0 else w-x, y-3, d-a) for x, a in profile]
             lid = join(lid, prism(points, V(0, 6, 0)))
+        lid = self.finish_latches(lid)
+        word, dot = logo(w/2, h-21, d-.6, logo_width, dot_diameter)
+        return lid.cut(word).cut(dot).removeSplitter(), word, dot
+
+    def finish_latches(self, lid):
+        w, d = self.width, self.depth
         # Radius on the loaded side of each tab root, clear of the rim.
         roots = [e for e in lid.Edges if abs(e.CenterOfMass.z-(d-FACE)) < 1e-5
                  and abs(e.Length-6) < 1e-5 and e.BoundBox.YLength > 5.99
                  and min(abs(e.CenterOfMass.x-x) for x in (4.15, w-3.85)) < 1e-5]
         if len(roots) != 4:
             raise ValueError("Expected four latch roots")
-        lid = lid.makeFillet(1, roots)
-        word, dot = logo(w/2, h-21, d-.6, logo_width, dot_diameter)
-        return lid.cut(word).cut(dot).removeSplitter(), word, dot
+        return lid.makeFillet(1, roots)
 
     def envelopes(self):
         """Clearance gauges only, never included in the print."""

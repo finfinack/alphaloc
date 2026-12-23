@@ -1,4 +1,7 @@
 """USB-only FeatherWing stack. Run with FreeCAD's Python."""
+from argparse import ArgumentParser
+from dataclasses import dataclass, replace
+
 from cases import (BACK, BOARD_Z, DISPLAY_Y, FACE, FIT, PATCH, PATCH_HEIGHT, V, WALL,
                    Part, box, join, rounded, write_plate)
 from feather import FeatherMount
@@ -22,16 +25,22 @@ PORT_Z = BOARD_Z + 1.6 + 1.65
 SLIDE = 1.15  # start behind the USB wall
 LIFT = 1.6    # slide above the locating pins, then seat the board
 MOUNT = FeatherMount(CX, START)
+LATCH_Y = (12, 44)
 
 
+@dataclass(frozen=True)
 class WingCase(PocketCase):
+    lid_style: str = "thick"
+    arm_depth = 14.4  # no display frame, stop at the antenna cap height
+    tip_relief = 0
+
     @property
     def patch_x(self):
         return 17.5  # split shelf near the GPS Wing's u.FL connector
 
     def clips(self):
         for side in (-1, 1):
-            for y in (12, 44):
+            for y in LATCH_Y:
                 yield side, y
 
     def carrier(self):
@@ -51,8 +60,18 @@ class WingCase(PocketCase):
 
     def lid(self, logo_width, dot_diameter):
         lid, word, dot = super().lid(logo_width, dot_diameter)
-        stop = box(WALL+.3, 23, self.tray, 1.6, 12, self.depth-FACE-self.tray)
-        return join(lid.cut(self.end_relief()), stop).removeSplitter(), word, dot
+        lid = lid.cut(self.end_relief())
+        if self.lid_style != "rail":  # The left rail itself caps the Wi-Fi pocket.
+            stop = box(WALL+.3, 23, self.tray, 1.6, 12, self.depth-FACE-self.tray)
+            lid = join(lid, stop)
+        return lid.removeSplitter(), word, dot
+
+    def latch_spans(self):
+        """Start and length along each side. Only the 6 mm hooks enter the slots."""
+        if self.lid_style == "rail":
+            return [(side, LATCH_Y[0]-5, LATCH_Y[1]-LATCH_Y[0]+10) for side in (-1, 1)]
+        half = 5 if self.lid_style in ("wide", "thick") else 3
+        return [(side, y-half, 2*half) for side, y in self.clips()]
 
     def usb_bay(self, body):
         # Rounded end opening like v0, centred on the S3 rather than the OLED.
@@ -76,6 +95,29 @@ class WingCase(PocketCase):
         base = parts["Base"]
         gauges = self.envelopes()
         self.check_release(parts, gauges)
+        if self.lid_style in ("wide", "thick", "rail"):
+            for side, y, length in self.latch_spans():
+                x = WALL if side < 0 else self.width-7
+                section = box(x, y, self.depth-11, 7-WALL, length, 1)
+                arms = parts["Lid"].common(section).Solids
+                if len(arms) != 1 or abs(arms[0].BoundBox.YLength-length) > 1e-5:
+                    raise ValueError(f"Invalid {self.lid_style} arm at x={x}, y={y}")
+                if side < 0:
+                    continue
+                # Check clearance between hooks too, including extra tip travel.
+                reach = 6.3 if self.lid_style == "thick" else 5.3
+                space = box(self.width-reach, y, self.depth-15, reach-WALL, length, 10)
+                for name, obj in gauges.items():
+                    if space.common(obj).Volume > 1e-5:
+                        raise ValueError(f"{name} blocks the {self.lid_style} arm at y={y}")
+        if self.lid_style == "flex":
+            # At full release the tip moves farther than the catch shoulder.
+            for side, y in self.clips():
+                if side > 0:
+                    section = box(self.width-7, y-3, self.depth-15, 7, 6, 1)
+                    ends = parts["Lid"].common(section).Solids
+                    if len(ends) != 2 or abs(ends[0].distToShape(ends[1])[0]-1.8) > 1e-5:
+                        raise ValueError(f"Unexpected snap travel at y={y}")
         MOUNT.check_seating(base, gauges, self.depth, slide_by=SLIDE, lift_by=LIFT)
         for name, gap in (("WiFi", .7), ("GPS", .5)):
             antenna = gauges[name].copy()
@@ -99,8 +141,19 @@ class WingCase(PocketCase):
 WING = WingCase("wing", WIDTH, 70.5, DEPTH, False, (9.6, 26.4), (0, SCREEN_Y-DISPLAY_Y))
 
 if __name__ == "__main__":
-    pieces = WING.build(34.5, 2.25)
-    WING.check_mounts(pieces)
+    parser = ArgumentParser()
+    lids = parser.add_mutually_exclusive_group()
+    for style in ("flex", "wide", "thick", "rail"):
+        lids.add_argument(f"--{style}-lid", dest="lid_style", action="store_const", const=style,
+                          help=f"Export only the {style} lid")
+    style = parser.parse_args().lid_style
+    case = replace(WING, lid_style=style) if style else WING
+    pieces = case.build(34.5, 2.25)
+    case.check_mounts(pieces)
     V3.mkdir(exist_ok=True)
-    Part.makeCompound(list(pieces.values())).exportStep(str(V3 / "wing.step"))
-    write_plate(V3 / "wing.3mf", pieces, offsets={"Base": (84, 93), "Lid": (133, 93)})
+    if style:
+        del pieces["Base"]
+        write_plate(V3 / f"wing-{style}-lid.3mf", pieces, offsets={"Lid": (108, 93)})
+    else:
+        Part.makeCompound(list(pieces.values())).exportStep(str(V3 / "wing.step"))
+        write_plate(V3 / "wing.3mf", pieces, offsets={"Base": (84, 93), "Lid": (133, 93)})
