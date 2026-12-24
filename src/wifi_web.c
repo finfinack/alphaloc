@@ -631,14 +631,6 @@ static bool render_status(char *out, size_t out_len) {
     cam_dot_class = "dot-green";
     cam_text = "connected, bonded, receiving locations";
   }
-  char satellites[64];
-  if (gps_status.has_lock) {
-    snprintf(satellites, sizeof(satellites), "%u sats, %s",
-             (unsigned)gps_status.satellites, gps_const_str);
-  } else {
-    snprintf(satellites, sizeof(satellites), "%u satellites visible, %u strong",
-             (unsigned)gps_status.visible, (unsigned)gps_status.strong);
-  }
   // Without a lock, the last position is still sent until it is too old.
   bool held = false;
   gps_fix_t fix;
@@ -655,10 +647,20 @@ static bool render_status(char *out, size_t out_len) {
                                                          : "dot-green")
                               : held ? "dot-yellow"
                                      : "dot-red";
-  const char *gps_lock_str = gps_status.has_lock
-                                 ? (gps_status.weak_fix ? "weak fix" : "lock")
-                             : held ? "no lock, holding last position"
-                                    : "no lock";
+  const char *gps_lock_str;
+  char satellites[64];
+  if (gps_status.has_lock) {
+    gps_lock_str = gps_status.weak_fix ? "weak fix" : "lock";
+    snprintf(satellites, sizeof(satellites), "%u sats, %s",
+             (unsigned)gps_status.satellites, gps_const_str);
+  } else if (gps_status.no_data) {
+    gps_lock_str = "no data from GPS module";
+    snprintf(satellites, sizeof(satellites), "check wiring and baud rate");
+  } else {
+    gps_lock_str = held ? "no lock, holding last position" : "no lock";
+    snprintf(satellites, sizeof(satellites), "%u satellites visible, %u strong",
+             (unsigned)gps_status.visible, (unsigned)gps_status.strong);
+  }
   char battery[160] = "";
 #if ALPHALOC_BATTERY_MONITOR
   battery_status_t bat = {0};

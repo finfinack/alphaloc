@@ -16,6 +16,7 @@ typedef struct {
   gps_fix_t fix;       // Last accepted position, kept without a lock.
   gps_status_t status; // Use gps_state_get_status().
   int64_t last_rmc_us;
+  int64_t last_line_us; // Any sentence with a valid checksum.
   int64_t last_good_fix_us;
   // Time of day in the last dated RMC and when it last changed.
   int clock_second;

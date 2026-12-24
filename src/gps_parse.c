@@ -29,7 +29,7 @@
 // Allow two seconds for the next fix to arrive after the hold ends.
 _Static_assert(GOOD_FIX_HOLD_US + 2000000LL <= MAX_GPS_AGE_MIN_S * 1000000LL,
                "Max GPS Age must cover the good fix hold and the next fix");
-// Without an RMC sentence for this long, the receiver is taken to be silent.
+// Time out the lock on missing RMC and the data link on missing sentences.
 #define GPS_DATA_TIMEOUT_US 5000000LL
 // A fix this recent fits every Max GPS Age setting (MAX_GPS_AGE_MIN_S).
 #define SENDABLE_MAX_AGE_S 5U
@@ -312,7 +312,7 @@ static int second_of_day(int hour, int minute, int second) {
 
 // Receivers send RMC with or without a fix. The status of one that stopped
 // sending would otherwise stay.
-static bool is_silent(const gps_state_t *state, int64_t now_us) {
+static bool rmc_timed_out(const gps_state_t *state, int64_t now_us) {
   return now_us - state->last_rmc_us > GPS_DATA_TIMEOUT_US;
 }
 
@@ -444,8 +444,8 @@ static bool parse_rmc(const char *line, gps_fix_t *out) {
 }
 
 static bool feed_rmc(gps_state_t *state, const char *line, int64_t now_us) {
-  if (is_silent(state, now_us)) {
-    state->status.has_lock = false; // It is only now that data is back.
+  if (rmc_timed_out(state, now_us)) {
+    state->status.has_lock = false; // The first RMC after a gap.
   }
   state->last_rmc_us = now_us;
   // A position still waiting never got its GGA, so its quality is unknown.
@@ -489,6 +489,7 @@ bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us) {
   if (!nmea_checksum_valid(line)) {
     return false;
   }
+  state->last_line_us = now_us;
   bool locked = false;
   if (is_sentence(line, "GGA")) {
     locked = feed_gga(state, line);
@@ -512,10 +513,11 @@ bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us) {
 
 void gps_state_get_status(const gps_state_t *state, int64_t now_us,
                           gps_status_t *out) {
-  if (is_silent(state, now_us)) {
+  if (rmc_timed_out(state, now_us)) {
     *out = (gps_status_t){0};
   } else {
     *out = state->status;
     nmea_gsv_get(&state->gsv, now_us, &out->visible, &out->strong);
   }
+  out->no_data = now_us - state->last_line_us > GPS_DATA_TIMEOUT_US;
 }

@@ -34,6 +34,7 @@ typedef struct {
   // The search: satellites in the sky, and those received well enough.
   uint8_t visible;
   uint8_t strong;
+  bool no_data; // No sentence with a valid checksum for over five seconds.
 } gps_status_t;
 
 typedef struct {

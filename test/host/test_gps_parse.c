@@ -279,6 +279,39 @@ static void test_state(void) {
         s_state.status.constellations == GPS_CONSTELLATION_GLONASS);
 }
 
+static bool no_data(void) {
+  gps_status_t status;
+  gps_state_get_status(&s_state, s_now, &status);
+  return status.no_data;
+}
+
+static void test_receiver_data(void) {
+  const int64_t s = 1000000;
+  start();
+  s_now = 5 * s;
+  check("startup grace period", !no_data());
+  s_now++;
+  check("nothing received", no_data());
+  gps_state_feed(&s_state, "$GPGGA,120002.000,,,,,0,0,,,M,,M,,*00", s_now);
+  check("bad checksum ignored", no_data());
+  gga(1, 0, 0);
+  check("searching without RMC", !no_data());
+  check_state("searching", false, false, -1, 0);
+  s_now += 5 * s;
+  check("short pause", !no_data());
+  s_now++;
+  check("receiver stopped", no_data());
+  gga(7, 1, 8);
+  rmc(7, 1);
+  check("data with a lock", !no_data());
+  check_state("lock after silence", true, false, 1, 0);
+  s_now += 6 * s;
+  check("silent with a held fix", no_data());
+  feed("GPGSV,1,1,01,01,40,083,42");
+  check("GSV alone counts as data", !no_data());
+  check_state("GSV alone cannot restore lock", false, false, 1, 6 * s);
+}
+
 static void test_first_sendable_position(void) {
   const int64_t s = 1000000;
   // The old RMC was still waiting for its GGA when the receiver fell silent.
@@ -368,6 +401,7 @@ static void test_receiver_clock(void) {
 
 int main(void) {
   test_state();
+  test_receiver_data();
   test_first_sendable_position();
   test_receiver_clock();
   check_deg("4807.038", "N", true, 48.0 + 7.038 / 60.0);

@@ -136,7 +136,7 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
     *   🟢 **Green**: Good GPS fix.
     *   🟡 **Yellow**: Weak GPS fix (HDOP above 5 or fewer than 4 satellites). It is still sent, but can be off by tens of meters or more. Also: no fix right now, but the last position is still sent (up to **Max GPS Age**).
     *   🟣 **Violet**: *Fake* GPS fix (injected when `ALPHALOC_FAKE_GPS=1`).
-    *   🔴 **Red**: No position to send (searching for satellites, or no data from the GPS module for 5 seconds, and no recent position).
+    *   🔴 **Red**: No position to send. The web page shows `no lock` with satellite counts while the receiver searches. If more than 5 seconds pass without a GPS sentence with a valid checksum, it shows `no data from GPS module`. Check the wiring and baud rate.
 3.  **Third Flash: Battery Level (Optional)**
     *   Skipped without a battery monitor (such as on the ESP32-C6) or a valid reading.
     *   🟢 **Green**: > 50%
