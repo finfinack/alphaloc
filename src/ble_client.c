@@ -165,6 +165,9 @@ static int64_t s_scan_round_started_us;
 #define PAIRED_HEAD_START_US (10LL * 1000000LL)
 static int64_t s_search_started_us;
 
+// A camera may report a service change on every connection. Give discovery
+// a chance to finish even if the reports keep coming.
+#define SERVICE_CHANGE_RECONNECTS_MAX 2
 #define SEEN_DEVICES_MAX 16
 typedef struct {
   ble_addr_t addr;
@@ -175,6 +178,7 @@ typedef struct {
   bool retried_link_loss; // One immediate retry until encryption succeeds.
   bool mtu_unanswered; // It never answered the MTU request, so stop asking.
   bool default_conn_params; // A previous attempt failed during fast setup.
+  uint8_t service_changes; // Reconnects since the last accepted location.
   char name[CONFIG_STR_MAX_32];
 } seen_device_t;
 static seen_device_t s_seen_devices[SEEN_DEVICES_MAX];
@@ -1856,6 +1860,7 @@ static bool schedule_location_send(void) {
 static void location_write_result(const struct ble_gatt_error *error) {
   if (error->status == 0) {
     VLOGI("Location accepted");
+    current_camera()->service_changes = 0;
     portENTER_CRITICAL(&s_client_lock);
     s_client.last_accept_us = esp_timer_get_time();
     portEXIT_CRITICAL(&s_client_lock);
@@ -2208,6 +2213,27 @@ static void close_untracked_link(const struct ble_gap_conn_desc *desc) {
   }
 }
 
+// The Service Changed handle varies by camera. On handles other than DD01
+// and FF02, recognize the full attribute range in notifications or indications.
+static void handle_service_change(const struct os_mbuf *om) {
+  static const uint8_t all_handles[] = {0x01, 0x00, 0xFF, 0xFF};
+  uint8_t value[sizeof(all_handles)];
+  uint16_t len;
+  if (s_discovery_reconnect_pending ||
+      ble_hs_mbuf_to_flat(om, value, sizeof(value), &len) != 0 ||
+      len != sizeof(value) || memcmp(value, all_handles, sizeof(value)) != 0) {
+    return;
+  }
+  seen_device_t *dev = current_camera();
+  if (dev->service_changes >= SERVICE_CHANGE_RECONNECTS_MAX) {
+    VLOGW("Ignoring repeated GATT service change");
+    return;
+  }
+  dev->service_changes++;
+  ESP_LOGW(TAG, "Camera reported GATT service change");
+  reconnect_camera_discovery();
+}
+
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
   (void)arg;
   if (!client_active()) {
@@ -2318,32 +2344,20 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     return 0;
   }
   case BLE_GAP_EVENT_NOTIFY_RX: {
-    if (event->notify_rx.conn_handle != s_handles.conn_handle) {
+    if (event->notify_rx.conn_handle != s_handles.conn_handle ||
+        !event->notify_rx.attr_handle || !event->notify_rx.om) {
       return 0;
     }
 #if ALPHALOC_VERBOSE
-    ESP_LOGI(TAG, "Notify rx handle=%u len=%u", event->notify_rx.attr_handle,
-             (unsigned)event->notify_rx.om->om_len);
+    ESP_LOGI(TAG, "Notify rx handle=%u len=%u indication=%u",
+             event->notify_rx.attr_handle, (unsigned)event->notify_rx.om->om_len,
+             (unsigned)event->notify_rx.indication);
     ESP_LOG_BUFFER_HEX(TAG, event->notify_rx.om->om_data,
                        event->notify_rx.om->om_len);
 #endif
-    if (event->notify_rx.attr_handle == 3 && event->notify_rx.om->om_len == 4 &&
-        event->notify_rx.om->om_data[0] == 0x01 &&
-        event->notify_rx.om->om_data[1] == 0x00 &&
-        event->notify_rx.om->om_data[2] == 0xFF &&
-        event->notify_rx.om->om_data[3] == 0xFF) {
-      ESP_LOGW(TAG, "Camera reported GATT service change");
-      if (!s_discovery_reconnect_pending) {
-        reconnect_camera_discovery();
-      }
-      return 0;
-    }
-    if (s_handles.chr_dd01 != 0 &&
-        event->notify_rx.attr_handle == s_handles.chr_dd01) {
+    if (event->notify_rx.attr_handle == s_handles.chr_dd01) {
       handle_dd01_notification(event->notify_rx.om);
-      return 0;
-    }
-    if (event->notify_rx.attr_handle == s_handles.chr_ff02) {
+    } else if (event->notify_rx.attr_handle == s_handles.chr_ff02) {
       uint8_t focus_msg[] = {0x02, 0x3F, 0x20};
       if (event->notify_rx.om->om_len == sizeof(focus_msg) &&
           memcmp(event->notify_rx.om->om_data, focus_msg, sizeof(focus_msg)) ==
@@ -2351,6 +2365,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         ESP_LOGI(TAG, "Focus acquired notification");
         run_focus_callback();
       }
+    } else {
+      handle_service_change(event->notify_rx.om);
     }
     return 0;
   }

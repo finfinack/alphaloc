@@ -1362,23 +1362,25 @@ static void start_camera(uint16_t mtu) {
   check("write type matches MTU", s_camera.long_writes == (mtu == 23));
 }
 
-static void notify(uint16_t handle, uint8_t *data, uint16_t len) {
+static void notify(uint16_t handle, uint8_t *data, uint16_t len,
+                   bool indication) {
   struct os_mbuf om = {.om_data = data, .om_len = len};
   struct ble_gap_event event = {.type = BLE_GAP_EVENT_NOTIFY_RX};
   event.notify_rx.conn_handle = CONN;
   event.notify_rx.attr_handle = handle;
   event.notify_rx.om = &om;
+  event.notify_rx.indication = indication;
   deliver(&event);
 }
 
 static void focus(void) {
   uint8_t data[] = {0x02, 0x3F, 0x20};
-  notify(FF02, data, sizeof(data));
+  notify(FF02, data, sizeof(data), false);
 }
 
 static void linking(bool on) {
   uint8_t data[] = {0x03, 0x01, 0x02, on};
-  notify(DD01, data, sizeof(data));
+  notify(DD01, data, sizeof(data), false);
 }
 
 static void test_mtu_unanswered(void) {
@@ -1570,6 +1572,60 @@ static void test_camera_stall(uint16_t mtu) {
   connect_camera();
 }
 
+static void test_service_change(uint16_t handle, bool indication) {
+  prepare_camera(256);
+  uint8_t changed[] = {1, 0, 0xFF, 0xFF};
+  uint8_t partial[] = {0x10, 0, 0x20, 0};
+  uint8_t longer[] = {1, 0, 0xFF, 0xFF, 0};
+  for (int i = 0; i < 10; ++i) {
+    if (!s_host.linked) {
+      check("camera reconnects after service change", camera_advert());
+      connected();
+      encryption_result(0);
+    }
+    notify(handle, partial, sizeof(partial), indication);
+    check("partial service change keeps link", !s_host.terminating);
+    notify(handle, longer, sizeof(longer), indication);
+    check("matching prefix alone keeps link", !s_host.terminating);
+    notify(handle, changed, sizeof(changed), indication);
+    if (s_host.terminating) {
+      // A duplicate before disconnect must not use up the next retry.
+      notify(handle, changed, sizeof(changed), indication);
+      link_lost();
+    }
+  }
+  check("keep third link despite repeated service changes",
+        s_host.connects == 3 && s_host.terminates == 2 && s_host.linked);
+  if (!s_host.linked) {
+    return;
+  }
+  mtu_answered();
+  run_for(2 * SECOND);
+  check("location after repeated service changes",
+        ble_client_location_delivered());
+  notify(DD01, changed, sizeof(changed), indication);
+  notify(FF02, changed, sizeof(changed), indication);
+  check("Sony messages never trigger rediscovery", !s_host.terminating);
+  notify(handle, changed, sizeof(changed), indication);
+  check("accepted location resets service change count", s_host.terminating);
+}
+
+static void test_service_change_per_camera(void) {
+  boot(true);
+  add_bond(&CAMERA_B);
+  uint8_t changed[] = {1, 0, 0xFF, 0xFF};
+  const ble_addr_t *peers[] = {&CAMERA, &CAMERA, &CAMERA_B, &CAMERA};
+  for (size_t i = 0; i < sizeof(peers) / sizeof(peers[0]); ++i) {
+    check("select camera", advert(peers[i], SONY_ADV, sizeof(SONY_ADV)));
+    connected();
+    encryption_result(0);
+    notify(3, changed, sizeof(changed), true);
+    check("each camera has its own reconnect limit",
+          s_host.terminating == (i < 3));
+    link_lost();
+  }
+}
+
 static void test_interrupted_write(void) {
   start_camera(23);
   send_fix(NULL);
@@ -1582,7 +1638,7 @@ static void test_interrupted_write(void) {
   send_fix(NULL);
   run_for(10000);
   uint8_t changed[] = {1, 0, 0xFF, 0xFF};
-  notify(3, changed, sizeof(changed));
+  notify(3, changed, sizeof(changed), false);
   check("service change ends link", s_host.terminating);
   link_lost();
   connect_camera();
@@ -2148,6 +2204,9 @@ int main(void) {
   test_location_queue(256);
   test_camera_stall(23);
   test_camera_stall(256);
+  test_service_change(3, false);
+  test_service_change(7, true);
+  test_service_change_per_camera();
   test_interrupted_write();
   test_link_off_during_enable(DD30);
   test_link_off_during_enable(DD31);
