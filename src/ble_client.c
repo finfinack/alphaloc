@@ -115,6 +115,16 @@ static struct ble_npl_callout s_scan_check_callout;
 static bool s_scan_check_initialized;
 static uint8_t s_connect_idle_checks;
 
+// NimBLE can repeat a 30 s connection attempt three times. A disconnect
+// normally completes within the link supervision timeout (at most 32 s).
+#define CONNECT_STUCK_US (180LL * 1000000LL)
+#define DISCONNECT_STUCK_US (60LL * 1000000LL)
+#define SCAN_FAILED_CHECKS_MAX 6
+static int64_t s_connect_active_since_us;
+static int64_t s_disconnect_deadline_us;
+static uint8_t s_scan_failed_checks;
+static bool s_restart_wanted;
+
 // Well below the 5 s of the task watchdog.
 #define WATCHDOG_INTERVAL_MS 1000
 static struct ble_npl_callout s_watchdog_callout;
@@ -132,6 +142,8 @@ static RTC_NOINIT_ATTR uint32_t s_host_restarts;
 // were passed over are reported again and judged anew. Short, to notice soon
 // when the pairing menu of a camera is opened.
 #define SCAN_ROUND_MS 3000
+#define SCAN_STUCK_US (30LL * 1000000LL)
+static int64_t s_scan_round_started_us;
 
 // Paired cameras get this head start before an unpaired one is tried.
 #define PAIRED_HEAD_START_US (10LL * 1000000LL)
@@ -282,6 +294,7 @@ static void subscribe_ff02(void);
 static void retry_camera_setup(void);
 static void schedule_camera_setup_retry(void);
 static void reset_camera_setup_state(void);
+static void camera_link_closed(void);
 static bool enc_failure_needs_rebond(int status);
 static int dd21_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
@@ -682,6 +695,7 @@ static void reconnect_camera_discovery(void) {
   }
   if (!s_discovery_reconnect_pending) {
     s_discovery_reconnect_pending = true;
+    s_disconnect_deadline_us = esp_timer_get_time() + DISCONNECT_STUCK_US;
     s_discovery_generation++;
     s_location_enabled = false;
     s_loc_enable_in_flight = false;
@@ -695,7 +709,12 @@ static void reconnect_camera_discovery(void) {
   // Keep discovery blocked until DISCONNECT; old procedures may still be live.
   s_last_disc_attempt_us = esp_timer_get_time();
   int rc = ble_gap_terminate(s_handles.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-  if (rc != 0) {
+  if (rc == BLE_HS_ENOTCONN) {
+    ESP_LOGW(TAG, "Camera link already gone");
+    camera_link_closed();
+    return;
+  }
+  if (rc != 0 && rc != BLE_HS_EALREADY) {
     ESP_LOGW(TAG, "Camera discovery reconnect failed: %d", rc);
   }
   schedule_camera_setup_retry();
@@ -1318,6 +1337,9 @@ static void camera_setup_retry_cb(struct ble_npl_event *event) {
   // and their first write is queued for the next host event.
   bool idle = s_location_enabled && !s_location_state.write_started;
   retry_camera_setup();
+  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+    return; // The retry found the link gone. Do not start a new deadline.
+  }
   if (s_encrypted && s_location_enabled && s_dd21_ready &&
       location_characteristics_discovered() && !s_discovery_in_progress &&
       !s_dsc_in_progress && !s_dsc_pending_ff02 &&
@@ -2017,12 +2039,8 @@ static void forget_cameras_cb(struct ble_npl_event *event) {
     ESP_LOGI(TAG, "Forgot paired devices: %d before, %d left", num,
              load_bonded_peers(peers));
   }
-  if (s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-    int rc = ble_gap_terminate(s_handles.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-    if (rc != 0) {
-      ESP_LOGW(TAG, "Disconnect after forgetting failed: %d", rc);
-    }
-  }
+  // Stop sending locations while waiting for the disconnect.
+  reconnect_camera_discovery();
 }
 
 bool ble_client_forget_cameras(void) {
@@ -2030,6 +2048,62 @@ bool ble_client_forget_cameras(void) {
   return s_forget_callout_initialized &&
          ble_npl_callout_reset(&s_forget_callout,
                                ble_npl_time_ms_to_ticks32(1)) == 0;
+}
+
+// The camera link is gone, with or without a disconnect event.
+static void camera_link_closed(void) {
+  if (s_dsc_retry_initialized) {
+    ble_npl_callout_stop(&s_dsc_retry_callout);
+  }
+  memset(&s_handles, 0, sizeof(s_handles));
+  s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
+  s_disc_state = DISC_NONE;
+  s_discovery_in_progress = false;
+  s_discovery_generation++;
+  s_discovery_reconnect_pending = false;
+  s_dd21_in_progress = false;
+  if (s_setup_retry_initialized) {
+    ble_npl_callout_stop(&s_setup_retry_callout);
+  }
+  s_connecting_camera = false;
+  s_location_enabled = false;
+  s_loc_enable_in_flight = false;
+  s_loc_enable_generation++;
+  s_loc_write_in_flight = false;
+  s_dd21_retry = 0;
+  s_dd21_ready = false;
+  s_dd21_pending = false;
+  s_encrypted = false;
+  s_notify_pending = false;
+  s_remote_disc_started = false;
+  s_dsc_pending_ff02 = false;
+  s_dsc_in_progress = false;
+  s_dsc_target = DSC_NONE;
+  s_dsc_retry_count = 0;
+  s_last_chr_interest = 0;
+  s_last_security_attempt_us = 0;
+  s_last_disc_attempt_us = 0;
+  s_setup_deadline_us = 0;
+  s_ff02_cccd_deferred = false;
+  s_ff02_cccd_sent = false;
+  s_bonded_camera = false;
+  s_rebond_attempted = false;
+  s_retried_disc_after_enc = false;
+  memset(&s_location_state, 0, sizeof(s_location_state));
+  publish_camera_status(true);
+  ble_start_scan();
+}
+
+// An abandoned link prevents the camera from advertising again.
+static void close_untracked_link(const struct ble_gap_conn_desc *desc) {
+  if (desc->role != BLE_GAP_ROLE_MASTER) {
+    return; // A configuration client.
+  }
+  ESP_LOGW(TAG, "Closing unexpected camera link");
+  int rc = ble_gap_terminate(desc->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+  if (rc != 0 && rc != BLE_HS_EALREADY) {
+    ESP_LOGW(TAG, "Closing unexpected link failed: %d", rc);
+  }
 }
 
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
@@ -2062,6 +2136,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       ble_start_scan();
       return 0;
     }
+    // Time each accepted attempt separately, even for rapid retries.
+    s_connect_active_since_us = 0;
     VLOGI("Connecting to Sony camera");
     return 0;
   }
@@ -2087,7 +2163,10 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         s_connecting_camera = false;
         schedule_camera_setup_retry();
       } else {
-        ESP_LOGI(TAG, "Config client connected");
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
+          close_untracked_link(&desc);
+        }
       }
     } else {
       ESP_LOGW(TAG, "Connect failed: %d", event->connect.status);
@@ -2101,46 +2180,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     if (event->disconnect.conn.conn_handle == s_handles.conn_handle) {
       ESP_LOGI(TAG, "Camera disconnected");
       ignore_unpaired_camera(&event->disconnect.conn.peer_id_addr);
-      if (s_dsc_retry_initialized) {
-        ble_npl_callout_stop(&s_dsc_retry_callout);
-      }
-      memset(&s_handles, 0, sizeof(s_handles));
-      s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
-      s_disc_state = DISC_NONE;
-      s_discovery_in_progress = false;
-      s_discovery_generation++;
-      s_discovery_reconnect_pending = false;
-      s_dd21_in_progress = false;
-      if (s_setup_retry_initialized) {
-        ble_npl_callout_stop(&s_setup_retry_callout);
-      }
-      s_connecting_camera = false;
-      s_location_enabled = false;
-      s_loc_enable_in_flight = false;
-      s_loc_enable_generation++;
-      s_loc_write_in_flight = false;
-      s_dd21_retry = 0;
-      s_dd21_ready = false;
-      s_dd21_pending = false;
-      s_encrypted = false;
-      s_notify_pending = false;
-      s_remote_disc_started = false;
-      s_dsc_pending_ff02 = false;
-      s_dsc_in_progress = false;
-      s_dsc_target = DSC_NONE;
-      s_dsc_retry_count = 0;
-      s_last_chr_interest = 0;
-      s_last_security_attempt_us = 0;
-      s_last_disc_attempt_us = 0;
-      s_setup_deadline_us = 0;
-      s_ff02_cccd_deferred = false;
-      s_ff02_cccd_sent = false;
-      s_bonded_camera = false;
-      s_rebond_attempted = false;
-      s_retried_disc_after_enc = false;
-      memset(&s_location_state, 0, sizeof(s_location_state));
-      publish_camera_status(true);
-      ble_start_scan();
+      camera_link_closed();
     } else if (s_connecting_camera) {
       // NimBLE reports CONNECT only after its initial exchange. A link lost
       // before that ends here with a handle that was never stored.
@@ -2150,7 +2190,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       s_connecting_camera = false;
       ble_start_scan();
     } else {
-      ESP_LOGI(TAG, "Config client disconnected");
+      ESP_LOGI(TAG, "Untracked link closed");
     }
     return 0;
   }
@@ -2265,6 +2305,10 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     }
     return 0;
   }
+  case BLE_GAP_EVENT_TERM_FAILURE:
+    // The setup timer retries termination without moving its deadline.
+    ESP_LOGW(TAG, "Disconnect failed: %d", event->term_failure.status);
+    return 0;
   default:
     return 0;
   }
@@ -2286,6 +2330,9 @@ static void start_scan_round(void) {
                         ble_client_gap_event_cb, NULL);
   if (rc != 0) {
     ESP_LOGW(TAG, "BLE scan start failed: %d", rc);
+  } else {
+    s_scan_round_started_us = esp_timer_get_time();
+    s_scan_failed_checks = 0;
   }
 }
 
@@ -2306,15 +2353,54 @@ static void schedule_scan_check(void) {
   }
 }
 
+// Request a watchdog restart so the configuration window stays closed.
+static void restart_stuck(const char *what) {
+  ESP_LOGE(TAG, "%s made no progress, restarting", what);
+  s_restart_wanted = true;
+}
+
 static void scan_check_cb(struct ble_npl_event *event) {
   (void)event;
   if (!client_active()) {
     return;
   }
   schedule_scan_check();
-  if (s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE ||
-      ble_gap_disc_active() || ble_gap_conn_active()) {
+  if (!ble_hs_synced()) {
+    return; // The watchdog handles a controller that fails to sync.
+  }
+  int64_t now = esp_timer_get_time();
+  bool connecting = ble_gap_conn_active();
+  if (!connecting) {
+    s_connect_active_since_us = 0;
+  } else if (s_connect_active_since_us == 0) {
+    s_connect_active_since_us = now;
+  } else if (now - s_connect_active_since_us > CONNECT_STUCK_US) {
+    restart_stuck("Connecting");
+    return;
+  }
+  if (s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
     s_connect_idle_checks = 0;
+    if (ble_gap_conn_find(s_handles.conn_handle, NULL) == BLE_HS_ENOTCONN) {
+      ESP_LOGW(TAG, "Camera link gone without a disconnect");
+      camera_link_closed();
+    } else if (s_discovery_reconnect_pending &&
+               now > s_disconnect_deadline_us) {
+      restart_stuck("Disconnecting");
+    }
+    return;
+  }
+  if (connecting) {
+    s_connect_idle_checks = 0;
+    return;
+  }
+  if (ble_gap_disc_active()) {
+    s_connect_idle_checks = 0;
+    if (now - s_scan_round_started_us > SCAN_STUCK_US) {
+      // NimBLE already retries stopping the round. Limit resets if it persists.
+      ESP_LOGW(TAG, "Scan round did not end, resetting the BLE host");
+      s_scan_round_started_us = now;
+      ble_hs_sched_reset(BLE_HS_ECONTROLLER);
+    }
     return;
   }
   if (s_connecting_camera &&
@@ -2322,9 +2408,19 @@ static void scan_check_cb(struct ble_npl_event *event) {
     return;
   }
   ESP_LOGW(TAG, "No scan or camera connection active; restarting scan");
+  if (s_connecting_camera) {
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find_by_addr(&s_camera_addr, &desc) == 0) {
+      close_untracked_link(&desc);
+    }
+  }
   s_connect_idle_checks = 0;
   s_connecting_camera = false;
   ble_start_scan();
+  if (!ble_gap_disc_active() &&
+      ++s_scan_failed_checks >= SCAN_FAILED_CHECKS_MAX) {
+    restart_stuck("Scanning");
+  }
 }
 
 static void ble_on_sync(void) {
@@ -2370,6 +2466,9 @@ static bool host_needs_restart(void) {
 // Restarts AlphaLoc if the host task no longer handles its events.
 static void watchdog_cb(struct ble_npl_event *event) {
   (void)event;
+  if (s_restart_wanted) {
+    return;
+  }
   if (host_needs_restart()) {
     // Let the watchdog expire so startup recognizes a fault reset.
     ESP_LOGE(TAG, "BLE controller does not answer, restarting");
@@ -2421,6 +2520,11 @@ void ble_client_init(const app_config_t *cfg) {
   s_dst_off_min = cfg ? cfg->dst_offset_min : 0;
   s_connecting_camera = false;
   s_connect_idle_checks = 0;
+  s_connect_active_since_us = 0;
+  s_disconnect_deadline_us = 0;
+  s_scan_failed_checks = 0;
+  s_scan_round_started_us = 0;
+  s_restart_wanted = false;
   s_unsynced_since_us = 0;
   memset(s_seen_devices, 0, sizeof(s_seen_devices));
   s_dd21_retry = 0;

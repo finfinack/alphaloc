@@ -89,6 +89,7 @@ static struct {
   int scan_rc;     // What ble_gap_disc() returns.
   bool connecting; // ble_gap_conn_active().
   bool linked;     // The host has a link to the peer.
+  bool peripheral;
   bool terminating;
   bool reset_pending;
   ble_addr_t peer;
@@ -126,7 +127,7 @@ static void deliver(struct ble_gap_event *event) {
 static void fill_conn_desc(struct ble_gap_conn_desc *desc) {
   memset(desc, 0, sizeof(*desc));
   desc->conn_handle = CONN;
-  desc->role = BLE_GAP_ROLE_MASTER;
+  desc->role = s_host.peripheral ? BLE_GAP_ROLE_SLAVE : BLE_GAP_ROLE_MASTER;
   desc->peer_ota_addr = s_host.peer;
   desc->peer_id_addr = s_host.peer;
   desc->peer_id_addr.type &= 1;
@@ -1576,6 +1577,254 @@ static void test_controller_dead(void) {
   check("sync restores restart budget", s_restart_at_us != 0);
 }
 
+// The camera does not answer the MTU request, so the client ends the link.
+static void force_reconnect(void) {
+  struct ble_gatt_error error = {.status = BLE_HS_ETIMEOUT};
+  assert(s_host.mtu_cb);
+  s_host.mtu_cb(CONN, &error, 0, s_host.mtu_arg);
+}
+
+// The controller never reports the end of a connection attempt.
+static void test_connect_stuck(void) {
+  boot(true);
+  camera_advert();
+  run_for(195 * SECOND);
+  check("allow 180 s from first active check", s_restart_at_us == 0);
+  run_for(15 * SECOND);
+  check("restart when connecting never ends", s_restart_at_us != 0);
+}
+
+// A paired camera that advertises but cannot be connected: every attempt ends
+// with an event and the next one starts at once. That is not one stuck
+// attempt.
+static void test_connect_retries(void) {
+  boot(true);
+  bool tried = true;
+  for (int i = 0; i < 40; ++i) {
+    tried = camera_advert() && tried;
+    run_for(30 * SECOND);
+    connect_failed(BLE_HS_ETIMEOUT);
+    run_for(SECOND / 2);
+  }
+  check("camera tried again after each failure", tried);
+  check("20 min of failed connection attempts",
+        s_restart_at_us == 0 && s_host.host_resets == 0);
+  // The last attempt never ends.
+  camera_advert();
+  run_for(210 * SECOND);
+  check("a stuck attempt after that is still noticed", s_restart_at_us != 0);
+}
+
+// The controller never reports the end of a link that was told to end.
+static void test_disconnect_stuck(bool term_failure) {
+  boot(true);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  force_reconnect();
+  check("link told to end", s_host.terminates == 1);
+  if (term_failure) {
+    struct ble_gap_event event = {.type = BLE_GAP_EVENT_TERM_FAILURE};
+    event.term_failure.conn_handle = CONN;
+    event.term_failure.status = BLE_HS_HCI_ERR(0x0C);
+    deliver(&event);
+  }
+  run_for(60 * SECOND);
+  check("60 s to end a link is not stuck", s_restart_at_us == 0);
+  run_for(20 * SECOND);
+  check("restart when the link never ends", s_restart_at_us != 0);
+}
+
+static void test_disconnect_late(void) {
+  boot(true);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  force_reconnect();
+  run_for(5 * SECOND);
+  int scans = s_host.scans;
+  link_lost();
+  check("scan after a late disconnect",
+        s_host.scans == scans + 1 && !ble_client_is_connected());
+  run_for(600 * SECOND);
+  check("no restart after a late disconnect", s_restart_at_us == 0);
+}
+
+// NimBLE dropped the link without telling the client.
+static void test_link_vanished(void) {
+  boot(true);
+  camera_advert();
+  connected();
+  s_host.linked = false;
+  run_for(10 * SECOND);
+  check("vanished link noticed by the scan check",
+        !ble_client_is_connected() && s_host.scanning);
+  check("vanished link needs no terminate", s_host.terminates == 0);
+
+  boot(true);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  s_host.linked = false;
+  force_reconnect();
+  check("vanished link noticed when ending it",
+        s_host.terminates == 1 && !ble_client_is_connected() &&
+            s_host.scanning);
+  run_for(600 * SECOND);
+  check("no restart for a vanished link",
+        s_restart_at_us == 0 && s_host.terminates == 1);
+}
+
+static void test_scan_start_fails(void) {
+  boot(true);
+  s_host.scanning = false;
+  s_host.scan_rc = BLE_HS_ECONTROLLER;
+  run_for(55 * SECOND);
+  check("5 failed scan starts are not stuck", s_restart_at_us == 0);
+  run_for(15 * SECOND);
+  check("restart when no scan can be started", s_restart_at_us != 0);
+}
+
+// NimBLE cannot stop a scan round, which then counts as active forever.
+static void test_scan_round_stuck(void) {
+  boot(true);
+  s_host.scan_stuck = true;
+  run_for(35 * SECOND);
+  check("30 s scan round is not stuck", s_host.host_resets == 0);
+  run_for(10 * SECOND);
+  check("host reset for a stuck scan round", s_host.host_resets == 1);
+  check("scan after the host reset", s_host.scanning);
+  // The reset did not help: one reset per 30 to 40 s, no restart.
+  run_for(200 * SECOND);
+  check("stuck scan round resets the host again",
+        s_host.host_resets >= 5 && s_host.host_resets <= 7);
+  check("no restart for a stuck scan round", s_restart_at_us == 0);
+  s_host.scan_stuck = false;
+  int resets = s_host.host_resets;
+  run_for(600 * SECOND);
+  check("no host reset once rounds end again", s_host.host_resets == resets);
+}
+
+// A link is reported although no connection attempt is waiting for it.
+static void test_unexpected_link(void) {
+  boot(true);
+  s_host.peer = CAMERA;
+  connected();
+  check("unexpected link closed",
+        s_host.terminates == 1 && !ble_client_is_connected());
+  link_lost();
+  check("still scanning", s_host.scanning);
+
+  boot(true);
+  s_host.peripheral = true;
+  connected();
+  check("leave peripheral link alone", !s_host.terminates);
+}
+
+// NimBLE set up a link but never reported it.
+static void test_unreported_link(void) {
+  boot(true);
+  camera_advert();
+  s_host.connecting = false;
+  s_host.linked = true;
+  int scans = s_host.scans;
+  run_for(61 * SECOND);
+  check("unreported link closed",
+        s_host.terminates == 1 && s_host.scans == scans + 1);
+}
+
+static void test_forget(void) {
+  start_camera(256);
+  check("forget accepted", ble_client_forget_cameras());
+  run_for(SECOND);
+  check("forget stops location delivery immediately",
+        !ble_client_is_accepting_location() &&
+        !ble_client_send_location(&s_fix));
+  int count, max;
+  ble_client_get_bond_count(&count, &max);
+  check("pairings deleted", count == 0 && s_host.bonded_count == 0);
+  check("link told to end after forgetting", s_host.terminates == 1);
+  // As for every link that was told to end: restart if it never ends.
+  run_for(80 * SECOND);
+  check("restart when the forgotten link never ends", s_restart_at_us != 0);
+}
+
+static void test_host_reset_while_connected(void) {
+  start_camera(256);
+  host_reset();
+  check("host reset clears camera", !ble_client_is_connected() &&
+        !ble_client_is_accepting_location() && s_host.scanning);
+  connect_camera();
+  run_for(600 * SECOND);
+  check("camera survives after host reset", ble_client_is_connected() &&
+        !s_host.terminates && !s_restart_at_us && !s_host.host_resets);
+}
+
+static void test_no_false_restart(void) {
+  boot(true);
+  run_for(12 * 3600 * SECOND);
+  check("12 h of scanning", s_restart_at_us == 0 && s_host.host_resets == 0);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  mtu_answered();
+  run_for(59 * SECOND);
+  check("59 s of setup", s_restart_at_us == 0 && s_host.terminates == 0);
+  run_for(30 * SECOND);
+  check("setup deadline ends the link", s_host.terminates >= 1);
+  run_for(2 * SECOND);
+  link_lost();
+  run_for(3600 * SECOND);
+  check("1 h after a setup timeout",
+        s_restart_at_us == 0 && !ble_client_is_connected());
+  // NimBLE repeats a failed attempt up to 3 times, 30 s each.
+  s_host.scanning = false;
+  check("camera seen again", camera_advert());
+  run_for(125 * SECOND);
+  connect_failed(BLE_HS_ETIMEOUT);
+  run_for(600 * SECOND);
+  check("125 s connection attempt that ends with an event",
+        s_restart_at_us == 0 && s_host.host_resets == 0);
+}
+
+// The link vanishes after it was told to end. The next link must get the full
+// time for its setup.
+static void test_link_vanished_while_ending(void) {
+  boot(true);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  force_reconnect();
+  s_host.linked = false;
+  run_for(5 * SECOND);
+  check("vanished link noticed by the retry",
+        s_host.terminates == 2 && !ble_client_is_connected());
+  run_for(100 * SECOND);
+  s_host.scanning = false;
+  check("camera seen again", camera_advert());
+  connected();
+  encryption_result(0);
+  int terminates = s_host.terminates;
+  run_for(30 * SECOND);
+  check("next link not ended early", s_host.terminates == terminates);
+}
+
+// A successful round can start and finish between two scan checks.
+static void test_scan_start_recovers(void) {
+  boot(true);
+  s_host.scan_rc = BLE_HS_ECONTROLLER;
+  run_for(55 * SECOND);
+  s_host.scan_rc = 0;
+  run_for(6 * SECOND);
+  check("scan start recovered", s_host.scanning);
+  s_host.scan_rc = BLE_HS_ECONTROLLER;
+  run_for(50 * SECOND);
+  check("successful start cleared earlier failures", !s_restart_at_us);
+  s_host.scan_rc = 0;
+  run_for(60 * SECOND);
+  check("scanning continues", s_host.scanning && !s_restart_at_us);
+}
+
 int main(void) {
   test_adverts();
   test_scan_rounds();
@@ -1614,6 +1863,21 @@ int main(void) {
   test_reenable_with_fix();
   test_controller_silent();
   test_controller_dead();
+  test_connect_stuck();
+  test_connect_retries();
+  test_disconnect_stuck(false);
+  test_disconnect_stuck(true);
+  test_disconnect_late();
+  test_link_vanished();
+  test_scan_start_fails();
+  test_scan_round_stuck();
+  test_unexpected_link();
+  test_unreported_link();
+  test_forget();
+  test_host_reset_while_connected();
+  test_no_false_restart();
+  test_link_vanished_while_ending();
+  test_scan_start_recovers();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;
 }
