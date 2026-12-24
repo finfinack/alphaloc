@@ -234,12 +234,42 @@ static void test_state(void) {
   feed("GPGGA,120001.000,,,,,x,8,0.9");
   check_state("truncated RMC ends the lock", false, false, 1, 0);
 
-  // Without a plausible date, there is a position but no time to send.
+  // Wait for a dated position before reporting the first lock.
   start();
   gga(1, 1, 8);
-  feed("GPRMC,120001.000,A,4801.0000,N,01131.0000,E,0.1,0.0,,,,A");
-  check_state("no date", true, false, 1, 0);
-  check("no date, no time", !s_state.fix.time_valid);
+  check("no lock without a date",
+        !feed("GPRMC,120001.000,A,4801.0000,N,01131.0000,E,0.1,0.0,,,,A"));
+  check_state("no date", false, false, -1, 0);
+  check("no date, no saved position", !s_state.fix.valid);
+  s_now += s;
+  gga(2, 1, 8);
+  check("first dated position reported", rmc(2, 2));
+  check_state("date arrived", true, false, 2, 0);
+  s_now += s;
+  gga(3, 1, 8);
+  check("dated position reported once", !rmc(3, 3));
+
+  // Missing, malformed and implausible dates must not replace a usable fix.
+  static const char *const bad_dates[] = {
+      "", "05039", "0503+9", "310427", "060180", "010146"};
+  for (size_t i = 0; i < sizeof(bad_dates) / sizeof(bad_dates[0]); ++i) {
+    char body[GPS_LINE_MAX];
+    snprintf(body, sizeof(body),
+             "GPRMC,120002.000,A,4802.0000,N,01131.0000,E,0.1,0.0,%s,,,A",
+             bad_dates[i]);
+    start();
+    gga(1, 1, 8);
+    rmc(1, 1);
+    s_now += s;
+    gga(2, 1, 8);
+    check("date lost, no lock event", !feed(body));
+    check_state("date lost", false, false, 1, s);
+    check("date lost, time kept", s_state.fix.time_valid);
+    s_now += s;
+    gga(3, 1, 8);
+    check("date back, lock reported", rmc(3, 3));
+    check_state("date back", true, false, 3, 0);
+  }
 
   start();
   feed("GNGSA,A,3,70,71,,,,,,,,,,,1.50,0.90,1.20,2");

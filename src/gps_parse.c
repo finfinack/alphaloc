@@ -12,6 +12,8 @@
 // GPS counts weeks modulo 1024. Older receivers can report a date 1024 weeks in
 // the past. Such a date is moved forward once, which is right until August 2045.
 // A wrong date before 2026 can look like a rollover and land far in the future.
+// Dates outside the corrected range prevent a lock. Move both limits forward
+// together before the rollover window ends.
 #define GPS_ROLLOVER_DAYS (1024 * 7)
 #define FIRST_PLAUSIBLE_YEAR 2026
 #define LAST_PLAUSIBLE_YEAR 2045
@@ -419,14 +421,15 @@ static bool parse_rmc(const char *line, gps_fix_t *out) {
   }
 
   *out = (gps_fix_t){0};
-  // Without a time or date, the position is known but not sent.
+  // RMC dates are exactly six digits (DDMMYY). A short year can otherwise
+  // look plausible after rollover correction.
   int dd = 0;
   int mm = 0;
   int yy = 0;
-  char extra = '\0';
   out->time_valid =
       parse_time_hms(fields[1], &out->hour, &out->minute, &out->second) &&
-      sscanf(fields[9], "%2d%2d%2d%c", &dd, &mm, &yy, &extra) == 3 &&
+      strlen(fields[9]) == 6 && strspn(fields[9], "0123456789") == 6 &&
+      sscanf(fields[9], "%2d%2d%2d", &dd, &mm, &yy) == 3 &&
       gps_parse_set_date(out, 2000 + yy, mm, dd);
   out->valid =
       gps_parse_deg_min(fields[3], fields[4], true, &out->lat_deg) &&
@@ -443,8 +446,8 @@ static bool feed_rmc(gps_state_t *state, const char *line, int64_t now_us) {
   bool locked = accept_pending(state, true);
 
   gps_fix_t fix;
-  if (!parse_rmc(line, &fix)) {
-    // Retain the last position; senders enforce its maximum age.
+  if (!parse_rmc(line, &fix) || !fix.time_valid) {
+    // The camera needs a date and time. Keep the last usable position and age.
     state->status.has_lock = false;
     return false;
   }
@@ -452,14 +455,12 @@ static bool feed_rmc(gps_state_t *state, const char *line, int64_t now_us) {
   int second = second_of_day(fix.hour, fix.minute, fix.second);
   // Repeated sentences from a frozen receiver must not refresh the position.
   // Several updates in the same second are normal on faster receivers.
-  if (fix.time_valid) {
-    if (second != state->clock_second) {
-      state->clock_second = second;
-      state->clock_changed_us = now_us;
-    } else if (now_us - state->clock_changed_us > GPS_DATA_TIMEOUT_US) {
-      state->status.has_lock = false;
-      return false;
-    }
+  if (second != state->clock_second) {
+    state->clock_second = second;
+    state->clock_changed_us = now_us;
+  } else if (now_us - state->clock_changed_us > GPS_DATA_TIMEOUT_US) {
+    state->status.has_lock = false;
+    return false;
   }
   if (second != state->gga_second) {
     state->rmc_fix = fix;
