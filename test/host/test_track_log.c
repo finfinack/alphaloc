@@ -290,6 +290,34 @@ static void test_clock(void) {
   expect("steady again", track_clock_now(&clock, 4050) == T0 + 3951);
 }
 
+static void test_log_clock(void) {
+  const uint32_t day = 86400;
+  const uint32_t five_years = 5 * 365 * day;
+  reset(0xFF);
+  expect("no clock", !track_log_clock_plausible(&s_log, 0, 0));
+  expect("empty log", track_log_clock_plausible(&s_log, T0, 0));
+  expect("build time zone", track_log_clock_plausible(&s_log, T0, T0 + day));
+  expect("before build", !track_log_clock_plausible(&s_log, T0, T0 + day + 1));
+
+  append(0, 300);
+  const uint32_t newest = T0 + 299;
+  expect("normal retention",
+         track_log_clock_plausible(&s_log, newest + 9 * day, T0));
+  expect("five years unused",
+         track_log_clock_plausible(&s_log, newest + five_years, T0));
+  expect("longer than five years",
+         !track_log_clock_plausible(&s_log, newest + five_years + 1, T0));
+  expect("wrong rollover",
+         !track_log_clock_plausible(&s_log, newest + 1024 * 7 * day, T0));
+  expect("future points can expire",
+         track_log_clock_plausible(&s_log, T0 - 2 * day, 0));
+  s_read_fails = true;
+  expect("unreadable log", !track_log_clock_plausible(&s_log, newest, T0));
+  s_read_fails = false;
+  check("clock checks preserve points", 0, 300);
+  expect("read recovered", track_log_clock_plausible(&s_log, newest, T0));
+}
+
 static void check_gpx(track_point_t point, uint32_t previous,
                       const char *want) {
   char got[TRACK_GPX_POINT_MAX];
@@ -329,6 +357,7 @@ int main(void) {
   test_read_while_writing();
   test_due();
   test_clock();
+  test_log_clock();
   test_gpx();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;

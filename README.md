@@ -332,6 +332,12 @@ because a lost or stolen device would show where you have been.
   after you switch the log off. AlphaLoc deletes them from the flash memory once an
   hour. It needs the time from GPS for this, so nothing is deleted while it is
   switched off or before it had a fix.
+- **Clock checks**: recording and automatic deletion pause if GPS time is more
+  than a day before the firmware build time or more than five years after the
+  newest saved point. The one-day allowance covers time zones. If the device
+  really has been unused that long, download the track and use **Delete track**
+  to resume recording. These checks protect the log only. A receiver reporting
+  a wrong date can still send that date to the camera.
 - **Space**: about 65,000 points, enough for a week of moving without a break.
   When it is full, the oldest are overwritten.
 - **Download and deletion**: once something is recorded, the web page has a link
@@ -491,12 +497,12 @@ The `platformio.ini` file defines several build environments for different purpo
 *   **`env:esp32c6`**: The standard production build for the ESP32-C6. Optimized for size. AlphaLoc itself logs nothing, and the system only warnings and errors.
 *   **`env:esp32c6-debug`**: A debugging environment.
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
-    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`.
+    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`. Track recording and automatic deletion are disabled.
 *   **`env:esp32c6-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
 *   **`env:esp32s3`**: The same for the ESP32-S3.
 *   **`env:esp32s3-debug`**: A debugging environment.
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
-    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`.
+    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`. Track recording and automatic deletion are disabled.
 *   **`env:esp32s3-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
 *   **`env:esp32s3-compact`**, **`env:esp32s3-oledwing`** and **`env:esp32s3-rgb`**: `esp32s3` with the 0.49" display, the OLED FeatherWing or the 1.5" RGB display. For another environment, add the matching `${common.display_..._build_flags}` to its `build_flags`.
 
@@ -509,7 +515,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_WIFI_WEB` | Enable internal settings web server. Set to `0` to remove WiFi stack and save power/flash. | `1` |
 | `ALPHALOC_BLE_CONFIG` | **Enable BLE configuration service.** Note: During the config window, anyone nearby can then read and change the settings via BLE, except for reading passwords! | `0` (DISABLED) |
 | `ALPHALOC_VERBOSE` | Enable extensive debug logging to serial UART. | `0` |
-| `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. The time is the build time plus the time since power-on, so it is wrong. Switch off the automatic time correction of the camera, or check its clock afterwards. | `0` |
+| `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. The time is the build time plus the time since power-on, so it is wrong. Switch off the automatic time correction of the camera, or check its clock afterwards. Track recording and automatic deletion are disabled. Download and **Delete track** still work. | `0` |
 | `ALPHALOC_NEOPIXEL_PIN`| GPIO pin number for the WS2812B NeoPixel. | (Board dependent) |
 | `ALPHALOC_BUTTON_PIN`, `ALPHALOC_BUTTON_2_PIN` | GPIO pins of buttons that connect to ground. Both do the same. | BOOT button; button A in `esp32s3-oledwing` |
 | `ALPHALOC_BATTERY_MONITOR` | Enable MAX17048 / LC709203F battery monitor over I2C. | `0` |

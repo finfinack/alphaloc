@@ -20,6 +20,10 @@
 
 #define CLOCK_TOLERANCE_S 2
 #define CLOCK_STEADY_S 30u
+// The compiler reports local time, GPS reports UTC.
+#define BUILD_TOLERANCE_S 86400u
+// Allow long breaks between uses, but catch a 1024-week GPS rollover error.
+#define MAX_UNUSED_S (5u * 365u * 86400u)
 
 #define SEGMENT_GAP_S 900u
 
@@ -283,6 +287,27 @@ void track_clock_update(track_clock_t *clock, uint32_t gps_time,
 
 uint32_t track_clock_now(const track_clock_t *clock, uint32_t uptime) {
   return clock->trusted ? (uint32_t)(clock->offset + uptime) : 0;
+}
+
+bool track_log_clock_plausible(const track_log_t *log, uint32_t now,
+                               uint32_t built) {
+  if (now == 0 || (built > now && built - now > BUILD_TOLERANCE_S)) {
+    return false;
+  }
+  track_cursor_t cursor = {0};
+  track_point_t points[BATCH];
+  uint32_t newest = 0;
+  int count;
+  while ((count = track_log_read(log, &cursor, points, BATCH)) > 0) {
+    for (int i = 0; i < count; ++i) {
+      if (points[i].time > newest) {
+        newest = points[i].time;
+      }
+    }
+  }
+  // A plausible clock can still expire points incorrectly dated in the future.
+  return count == 0 &&
+         (newest == 0 || now < newest || now - newest <= MAX_UNUSED_S);
 }
 
 // printf() for coordinates without floating point rounding.

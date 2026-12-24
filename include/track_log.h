@@ -68,6 +68,10 @@ void track_clock_update(track_clock_t *clock, uint32_t gps_time,
                         uint32_t uptime);
 // 0 while the time is not known.
 uint32_t track_clock_now(const track_clock_t *clock, uint32_t uptime);
+// Check a steady clock against the build time (0 if unknown) and saved points.
+// On a read failure or an implausible date, skip both expiry and appends.
+bool track_log_clock_plausible(const track_log_t *log, uint32_t now,
+                               uint32_t built);
 
 #define TRACK_GPX_START                                                        \
   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"                               \

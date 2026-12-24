@@ -11,6 +11,7 @@
 
 // GPS counts weeks modulo 1024. Older receivers can report a date 1024 weeks in
 // the past. Such a date is moved forward once, which is right until August 2045.
+// A wrong date before 2026 can look like a rollover and land far in the future.
 #define GPS_ROLLOVER_DAYS (1024 * 7)
 #define FIRST_PLAUSIBLE_YEAR 2026
 #define LAST_PLAUSIBLE_YEAR 2045

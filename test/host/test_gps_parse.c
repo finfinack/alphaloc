@@ -279,6 +279,8 @@ int main(void) {
   check_date(2045, 12, 31, 2045, 12, 31);
   // 1024 weeks later.
   check_date(2007, 5, 22, 2027, 1, 5);
+  // The same correction also applies to a receiver only one year behind.
+  check_date(2025, 12, 24, 2045, 8, 9);
   check_date_invalid(2027, 2, 29);
   check_date_invalid(2027, 13, 1);
   check_date_invalid(2027, 0, 1);

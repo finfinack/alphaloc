@@ -13,6 +13,10 @@
 #include "gps.h"
 #include "gps_parse.h"
 
+#ifndef ALPHALOC_FAKE_GPS
+#define ALPHALOC_FAKE_GPS 0
+#endif
+
 // See partitions.csv.
 #define PARTITION_SUBTYPE 0x40
 #define PARTITION_NAME "track"
@@ -64,10 +68,20 @@ static void update_has_points(void) {
                               sizeof(points) / sizeof(points[0])) != 0);
 }
 
-static bool expire(uint32_t now, uint32_t days) {
+static uint32_t build_time(void) {
+  gps_fix_t fix = {0};
+  return gps_parse_build_time(&fix, __DATE__, __TIME__)
+             ? gps_fix_unix_time(&fix)
+             : 0;
+}
+
+static bool expire(uint32_t now, uint32_t days, uint32_t built) {
   xSemaphoreTake(s_mutex, portMAX_DELAY);
-  bool ok = track_log_expire(&s_log, now - days * 86400u, now + FUTURE_MAX_S);
-  update_has_points();
+  bool ok = track_log_clock_plausible(&s_log, now, built);
+  if (ok) {
+    ok = track_log_expire(&s_log, now - days * 86400u, now + FUTURE_MAX_S);
+    update_has_points();
+  }
   xSemaphoreGive(s_mutex);
   return ok;
 }
@@ -106,6 +120,9 @@ static void track_task(void *arg) {
   track_point_t last = {0};
   uint32_t expired_at = 0;
   uint32_t expired_days = 0;
+  const uint32_t built = build_time();
+  bool ready = false;
+  bool warned = false;
   while (true) {
     track_point_t point;
     uint32_t point_uptime;
@@ -116,14 +133,22 @@ static void track_task(void *arg) {
     uint32_t now = track_clock_now(
         &clock, (uint32_t)(esp_timer_get_time() / 1000000));
     app_config_t cfg;
-    if (now != 0 && config_get_snapshot(shared_cfg, &cfg)) {
-      if ((cfg.track_days != expired_days ||
-           now - expired_at >= EXPIRE_INTERVAL_S) &&
-          expire(now, cfg.track_days)) {
-        expired_at = now;
-        expired_days = cfg.track_days;
+    if (now == 0) {
+      ready = false; // Recheck after a clock jump, even within the same hour.
+    } else if (config_get_snapshot(shared_cfg, &cfg)) {
+      if (!ready || cfg.track_days != expired_days ||
+          now - expired_at >= EXPIRE_INTERVAL_S) {
+        ready = expire(now, cfg.track_days, built);
+        if (ready) {
+          expired_at = now;
+          expired_days = cfg.track_days;
+        } else if (!warned) {
+          ESP_LOGW(TAG, "Track recording paused: implausible time or flash error");
+        }
+        warned = !ready;
       }
-      if (cfg.track_log && live && track_point_due(&last, &point) &&
+      // A bad timestamp written now would make the next clock check pass.
+      if (ready && cfg.track_log && live && track_point_due(&last, &point) &&
           append(&point)) {
         last = point;
       }
@@ -149,7 +174,10 @@ void track_init(const app_config_t *cfg) {
     return;
   }
   update_has_points();
-  if (xTaskCreate(track_task, "track", 4096, (void *)cfg, 2, NULL) != pdPASS) {
+  // Fake GPS must never drive expiry or recording. Keep download and manual
+  // deletion available without starting the background task.
+  if (!ALPHALOC_FAKE_GPS &&
+      xTaskCreate(track_task, "track", 4096, (void *)cfg, 2, NULL) != pdPASS) {
     ESP_LOGE(TAG, "Failed to create track task");
     return;
   }
