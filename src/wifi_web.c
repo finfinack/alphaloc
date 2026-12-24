@@ -1391,7 +1391,8 @@ void wifi_web_start(app_config_t *cfg) {
 
   httpd_config_t server_cfg = HTTPD_DEFAULT_CONFIG();
   server_cfg.uri_match_fn = httpd_uri_match_wildcard;
-  server_cfg.stack_size = 8192;
+  // handle_root() needs about 8 KB, most of it for the parts of the page.
+  server_cfg.stack_size = 10240;
   // Idle connections must not keep others out.
   server_cfg.lru_purge_enable = true;
   err = httpd_start(&s_server, &server_cfg);
