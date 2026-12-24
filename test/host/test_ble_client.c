@@ -6,6 +6,7 @@
 // controller would cause. The fake does not answer GATT requests, so a camera
 // link never gets past the start of discovery here.
 
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -94,6 +95,15 @@ static struct {
   ble_addr_t peer;
   ble_addr_t bonded[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
   int bonded_count;
+  // The records with the key of each peer. NimBLE keeps them apart from its
+  // list of our own key records, which is bonded[] above.
+  struct ble_store_value_sec peer_keys[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+  int peer_key_count;
+  int bonded_rc;   // What ble_store_util_bonded_peers() returns.
+  int peer_key_rc;
+  int delete_rc;
+  int security_rc; // What ble_gap_security_initiate() returns, if not 0.
+  bool encrypted;  // The link is encrypted.
   ble_gatt_mtu_fn *mtu_cb;
   void *mtu_arg;
   int svc_rc; // What ble_gattc_disc_svc_by_uuid() returns.
@@ -102,6 +112,8 @@ static struct {
   int connects;
   int terminates;
   int security_starts;
+  int pairings; // Security starts without a key of the peer: NimBLE pairs.
+  int callout_resets;
   int svc_discoveries;
   int host_resets;
 } s_host;
@@ -118,8 +130,10 @@ static void fill_conn_desc(struct ble_gap_conn_desc *desc) {
   desc->role = BLE_GAP_ROLE_MASTER;
   desc->peer_ota_addr = s_host.peer;
   desc->peer_id_addr = s_host.peer;
+  desc->peer_id_addr.type &= 1;
+  desc->sec_state.encrypted = s_host.encrypted;
   for (int i = 0; i < s_host.bonded_count; ++i) {
-    if (memcmp(&s_host.bonded[i], &s_host.peer, sizeof(s_host.peer)) == 0) {
+    if (ble_addr_cmp(&s_host.bonded[i], &desc->peer_id_addr) == 0) {
       desc->sec_state.bonded = 1;
     }
   }
@@ -209,9 +223,25 @@ int ble_gap_conn_find_by_addr(const ble_addr_t *addr,
   return 0;
 }
 
+// As NimBLE: encrypts with the key of the peer and pairs without one. Pairing
+// is refused when no bond slot is free.
 int ble_gap_security_initiate(uint16_t conn_handle) {
   (void)conn_handle;
   s_host.security_starts++;
+  if (s_host.security_rc != 0) {
+    return s_host.security_rc;
+  }
+  struct ble_store_key_sec key = {.peer_addr = s_host.peer};
+  key.peer_addr.type &= 1;
+  struct ble_store_value_sec value;
+  if (ble_store_read_peer_sec(&key, &value) == 0 && value.ltk_present) {
+    return 0;
+  }
+  if (s_host.bonded_count >= MYNEWT_VAL(BLE_STORE_MAX_BONDS) ||
+      s_host.peer_key_count >= MYNEWT_VAL(BLE_STORE_MAX_BONDS)) {
+    return BLE_HS_ENOTSUP;
+  }
+  s_host.pairings++;
   return 0;
 }
 
@@ -240,20 +270,52 @@ int ble_store_util_bonded_peers(ble_addr_t *out_peer_id_addrs,
   if (s_host.bonded_count > max_peers) {
     return BLE_HS_ENOMEM;
   }
+  if (s_host.bonded_rc != 0) {
+    return s_host.bonded_rc;
+  }
   memcpy(out_peer_id_addrs, s_host.bonded,
          sizeof(ble_addr_t) * (size_t)s_host.bonded_count);
   *out_num_peers = s_host.bonded_count;
   return 0;
 }
 
-int ble_store_util_delete_peer(const ble_addr_t *addr) {
-  for (int i = 0; i < s_host.bonded_count; ++i) {
-    if (memcmp(&s_host.bonded[i], addr, sizeof(*addr)) == 0) {
-      s_host.bonded[i] = s_host.bonded[--s_host.bonded_count];
+// As NimBLE's bond store: the all-zero address as a key matches every record.
+static bool store_addr_matches(const ble_addr_t *stored,
+                               const ble_addr_t *key) {
+  return ble_addr_cmp(key, BLE_ADDR_ANY) == 0 || ble_addr_cmp(stored, key) == 0;
+}
+
+int ble_store_read_peer_sec(const struct ble_store_key_sec *key_sec,
+                            struct ble_store_value_sec *value_sec) {
+  if (s_host.peer_key_rc) {
+    return s_host.peer_key_rc;
+  }
+  for (int i = 0; i < s_host.peer_key_count; ++i) {
+    if (store_addr_matches(&s_host.peer_keys[i].peer_addr,
+                           &key_sec->peer_addr)) {
+      *value_sec = s_host.peer_keys[i];
       return 0;
     }
   }
   return BLE_HS_ENOENT;
+}
+
+// As NimBLE: deletes every record of the peer. None is not an error.
+int ble_store_util_delete_peer(const ble_addr_t *addr) {
+  if (s_host.delete_rc) {
+    return s_host.delete_rc;
+  }
+  for (int i = s_host.bonded_count - 1; i >= 0; --i) {
+    if (store_addr_matches(&s_host.bonded[i], addr)) {
+      s_host.bonded[i] = s_host.bonded[--s_host.bonded_count];
+    }
+  }
+  for (int i = s_host.peer_key_count - 1; i >= 0; --i) {
+    if (store_addr_matches(&s_host.peer_keys[i].peer_addr, addr)) {
+      s_host.peer_keys[i] = s_host.peer_keys[--s_host.peer_key_count];
+    }
+  }
+  return 0;
 }
 
 // The test passes the parsed fields as the advertisement data.
@@ -426,6 +488,7 @@ int ble_npl_callout_init(struct ble_npl_callout *callout,
 
 int ble_npl_callout_reset(struct ble_npl_callout *callout,
                           ble_npl_time_t ticks) {
+  s_host.callout_resets++;
   callout->armed = true;
   callout->due_us = s_now + (int64_t)ticks * 1000;
   return 0;
@@ -453,6 +516,7 @@ static void link_lost(void) {
   event.disconnect.reason = BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO);
   // As NimBLE: the link is gone before the application hears of it.
   s_host.linked = false;
+  s_host.encrypted = false;
   s_host.terminating = false;
   deliver(&event);
 }
@@ -531,12 +595,20 @@ static void run_until(int64_t t) {
 
 static void run_for(int64_t duration_us) { run_until(s_now + duration_us); }
 
+// Stores a complete pairing: our own key record and the key of the peer.
+static void add_bond(const ble_addr_t *addr) {
+  assert(s_host.bonded_count < MYNEWT_VAL(BLE_STORE_MAX_BONDS));
+  assert(s_host.peer_key_count < MYNEWT_VAL(BLE_STORE_MAX_BONDS));
+  s_host.bonded[s_host.bonded_count++] = *addr;
+  s_host.peer_keys[s_host.peer_key_count++] = (struct ble_store_value_sec){
+      .peer_addr = *addr, .ltk_present = 1, .sc = 1};
+}
+
 // Starts AlphaLoc anew, with the camera paired and the pairing window closed.
 static void boot(bool synced) {
   memset(&s_host, 0, sizeof(s_host));
   s_host.synced = synced;
-  s_host.bonded[0] = CAMERA;
-  s_host.bonded_count = 1;
+  add_bond(&CAMERA);
   for (size_t i = 0; i < s_callout_count; ++i) {
     s_callouts[i]->armed = false;
   }
@@ -591,6 +663,7 @@ static void encryption_result(int status) {
   struct ble_gap_event event = {.type = BLE_GAP_EVENT_ENC_CHANGE};
   event.enc_change.conn_handle = CONN;
   event.enc_change.status = status;
+  s_host.encrypted = status == 0; // As NimBLE: set before the event.
   deliver(&event);
 }
 
@@ -698,6 +771,177 @@ static void test_key_failure(void) {
   check("tried again after 15 s", camera_advert());
 }
 
+// ---- Pairing ----
+
+static const ble_addr_t CAMERA_B = {0, {2, 2, 2, 2, 2, 2}};
+// As SONY_ADV, but the tag says that the pairing menu is open.
+static const uint8_t SONY_ADV_OPEN[] = {0x2D, 0x01, 0x03, 0x00, 0x64, 0x00,
+                                        0x45, 0x31, 0x22, 0xEF, 0x00};
+
+// An unpaired Sony camera with its pairing menu open.
+static bool stranger_advert(void) {
+  return advert(&STRANGER, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN));
+}
+
+// The number of paired cameras that the web page shows.
+static int shown_bonds(void) {
+  int count;
+  int max;
+  ble_client_get_bond_count(&count, &max);
+  return count;
+}
+
+// A further camera pairs only while the pairing window is open.
+static void test_pairing_window(void) {
+  boot(true);
+  add_bond(&CAMERA_B);
+  run_for(11 * SECOND); // The first 10 s belong to paired cameras.
+  check("unpaired camera, window closed", !stranger_advert());
+  check("two cameras counted", shown_bonds() == 2);
+  ble_client_set_pairing_window(true);
+  check("unpaired camera, window open", stranger_advert());
+  connected();
+  check("pairing started", s_host.pairings == 1);
+}
+
+// Paired means that NimBLE has the key of the camera, not only our own record.
+static void test_bond_without_key(void) {
+  boot(true);
+  s_host.peer_key_count = 0; // The key of the camera was never saved.
+  check("no key, window closed: not connected", !camera_advert());
+  check("no key: still counted", shown_bonds() == 1);
+  run_for(11 * SECOND);
+  check("no key: pairing stays locked", !stranger_advert());
+
+  boot(true);
+  s_host.peer_keys[0].ltk_present = 0;
+  check("empty key, window closed: not connected", !camera_advert());
+
+  boot(true);
+  s_host.peer_key_count = 0;
+  ble_client_set_pairing_window(true);
+  run_for(11 * SECOND);
+  check("no key, window open: connected",
+        advert(&CAMERA, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+  connected();
+  check("no key, window open: leftover deleted, then paired",
+        s_host.bonded_count == 0 && s_host.pairings == 1);
+  add_bond(&CAMERA);
+  encryption_result(0);
+  check("repaired pairing counted", shown_bonds() == 1);
+  link_lost();
+  ble_client_set_pairing_window(false);
+  check("repaired pairing reconnects outside window", camera_advert());
+  connected();
+  check("stored key reused", s_host.security_starts == 2 && s_host.pairings == 1);
+}
+
+static void test_first_pairing(void) {
+  boot(true);
+  s_host.bonded_count = 0;
+  s_host.peer_key_count = 0;
+  check("nothing paired: connected with the window closed", stranger_advert());
+  connected();
+  check("nothing paired: pairs", s_host.pairings == 1);
+  // The user confirms on the camera, which takes longer than the retry.
+  run_for(4500000);
+  check("pairing survives the security retry",
+        s_host.security_starts == 2 && s_host.terminates == 0);
+}
+
+static void test_bond_list_unreadable(void) {
+  boot(true);
+  s_host.bonded_rc = BLE_HS_ENOMEM;
+  run_for(11 * SECOND);
+  check("list unreadable: pairing stays locked", !stranger_advert());
+  check("list unreadable: no camera counts as paired", !camera_advert());
+  check("last good count retained", shown_bonds() == 1);
+}
+
+static void test_partial_bond_recovery(void) {
+  boot(true);
+  s_host.bonded_count = 0; // Only the peer key was restored.
+  run_for(11 * SECOND);
+  check("peer key alone keeps pairing closed", !stranger_advert());
+  check("peer key alone needs a window to repair",
+        !advert(&CAMERA, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+  check("forget queued", ble_client_forget_cameras());
+  run_for(SECOND);
+  check("forget clears orphan peer key", s_host.peer_key_count == 0);
+  check("first pairing possible after forget", stranger_advert());
+
+  boot(true);
+  check("camera seen with both keys", camera_advert());
+  s_host.peer_key_count = 0;
+  connected();
+  check("key rechecked at connection",
+        s_host.terminates == 1 && s_host.security_starts == 0);
+
+  boot(true);
+  ble_client_set_pairing_window(true);
+  check("camera seen before read error", camera_advert());
+  s_host.peer_key_rc = BLE_HS_ENOMEM;
+  connected();
+  check("read error preserves bond even in window",
+        s_host.bonded_count == 1 && s_host.peer_key_count == 1 &&
+            s_host.terminates == 1 && s_host.security_starts == 0);
+
+  boot(true);
+  ble_client_set_pairing_window(true);
+  run_for(11 * SECOND);
+  s_host.peer_key_count = 0;
+  s_host.delete_rc = BLE_HS_EBUSY;
+  check("incomplete bond selected in window",
+        advert(&CAMERA, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+  connected();
+  check("cleanup failure stops pairing",
+        s_host.terminates == 1 && s_host.security_starts == 0);
+}
+
+static void test_identity_address(void) {
+  boot(true);
+  ble_addr_t resolved = CAMERA;
+  resolved.type = 2;
+  check("resolved identity matches stored camera",
+        advert(&resolved, SONY_ADV, sizeof(SONY_ADV)));
+  connected();
+  check("resolved identity uses stored key",
+        s_host.security_starts == 1 && s_host.pairings == 0);
+  encryption_result(0);
+  check("resolved identity bonded", ble_client_is_bonded());
+}
+
+static void test_encryption_reported_but_off(void) {
+  boot(true);
+  camera_advert();
+  connected();
+  // Status 0, but the link is not encrypted.
+  struct ble_gap_event event = {.type = BLE_GAP_EVENT_ENC_CHANGE};
+  event.enc_change.conn_handle = CONN;
+  s_host.encrypted = false;
+  deliver(&event);
+  check("unencrypted link is not taken as paired", !ble_client_is_bonded());
+  check("unencrypted link is ended", s_host.terminates == 1);
+  check("unencrypted link never starts discovery", s_host.mtu_cb == NULL);
+}
+
+// NimBLE's bond store takes the all-zero address as "any peer".
+static void test_all_zero_address(void) {
+  static const ble_addr_t ZERO = {0, {0, 0, 0, 0, 0, 0}};
+  boot(true);
+  add_bond(&CAMERA_B);
+  ble_client_set_pairing_window(true);
+  run_for(11 * SECOND);
+  check("all-zero address ignored even in the window",
+        !advert(&ZERO, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+  check("valid camera accepted", camera_advert());
+  connected();
+  s_host.peer = ZERO; // The controller reports a wildcard during rebonding.
+  encryption_result(BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING));
+  check("all-zero address: no pairing deleted",
+        s_host.bonded_count == 2 && s_host.peer_key_count == 2);
+}
+
 int main(void) {
   test_adverts();
   test_scan_rounds();
@@ -706,6 +950,14 @@ int main(void) {
   test_connect_dropped();
   test_setup_deadline();
   test_key_failure();
+  test_pairing_window();
+  test_bond_without_key();
+  test_first_pairing();
+  test_bond_list_unreadable();
+  test_partial_bond_recovery();
+  test_identity_address();
+  test_encryption_reported_but_off();
+  test_all_zero_address();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;
 }

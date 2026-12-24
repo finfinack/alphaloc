@@ -73,6 +73,13 @@ typedef struct {
   uint8_t val[6];
 } ble_addr_t;
 
+// As NimBLE: the all-zero public address stands for "any address".
+#define BLE_ADDR_ANY (&(ble_addr_t){0, {0, 0, 0, 0, 0, 0}})
+static inline int ble_addr_cmp(const ble_addr_t *a, const ble_addr_t *b) {
+  int type_diff = a->type - b->type;
+  return type_diff != 0 ? type_diff : memcmp(a->val, b->val, sizeof(a->val));
+}
+
 #define BLE_UUID_TYPE_16 16
 #define BLE_UUID_TYPE_128 128
 typedef struct {
@@ -296,6 +303,19 @@ void ble_hs_sched_reset(int reason);
 int ble_hs_id_infer_auto(int privacy, uint8_t *out_addr_type);
 int ble_store_util_bonded_peers(ble_addr_t *out_peer_id_addrs,
                                 int *out_num_peers, int max_peers);
+
+// A key record of the bond store. Only the fields that ble_client.c reads.
+struct ble_store_key_sec {
+  ble_addr_t peer_addr;
+  uint8_t idx;
+};
+struct ble_store_value_sec {
+  ble_addr_t peer_addr;
+  unsigned ltk_present : 1;
+  unsigned sc : 1;
+};
+int ble_store_read_peer_sec(const struct ble_store_key_sec *key_sec,
+                            struct ble_store_value_sec *value_sec);
 void ble_svc_gap_init(void);
 void ble_svc_gatt_init(void);
 int ble_svc_gap_device_name_set(const char *name);

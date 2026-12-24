@@ -256,7 +256,6 @@ static bool enc_failure_needs_rebond(int status);
 static int dd21_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg);
-static void delete_camera_bond(const struct ble_gap_conn_desc *desc);
 static int cccd_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg);
@@ -271,12 +270,14 @@ typedef struct {
 
 static cccd_ctx_t s_cccd_ff02_ctx = {"FF02", 0, 0};
 // Host task only. Also updates the count that ble_client_get_bond_count()
-// reports.
+// reports. Keep the last good count on error.
 static int load_bonded_peers(ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)]) {
   int num = 0;
-  if (ble_store_util_bonded_peers(peers, &num,
-                                  MYNEWT_VAL(BLE_STORE_MAX_BONDS)) != 0) {
-    num = 0;
+  int rc = ble_store_util_bonded_peers(peers, &num,
+                                       MYNEWT_VAL(BLE_STORE_MAX_BONDS));
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Bond list unavailable: %d", rc);
+    return -1;
   }
   portENTER_CRITICAL(&s_client_lock);
   s_client.bond_count = num;
@@ -289,26 +290,55 @@ static void refresh_bond_count(void) {
   load_bonded_peers(peers);
 }
 
-static bool has_bonded_peer(void) {
-  ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
-  return load_bonded_peers(peers) > 0;
+// An interrupted restore can also leave a peer key without our own record.
+static int first_peer_key(struct ble_store_value_sec *value) {
+  struct ble_store_key_sec key = {.peer_addr = *BLE_ADDR_ANY};
+  int rc = ble_store_read_peer_sec(&key, value);
+  if (rc != 0 && rc != BLE_HS_ENOENT) {
+    ESP_LOGW(TAG, "Peer key list unavailable: %d", rc);
+  }
+  return rc;
 }
 
-static bool peer_is_bonded(const ble_addr_t *addr) {
-  if (!addr) {
-    return false;
+static bool has_bonded_peer(void) {
+  ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+  struct ble_store_value_sec value;
+  // First pairing outside the window requires both lists to be empty.
+  return load_bonded_peers(peers) != 0 ||
+         first_peer_key(&value) != BLE_HS_ENOENT;
+}
+
+enum peer_bond { BOND_ERROR, BOND_MISSING, BOND_INCOMPLETE, BOND_READY };
+
+// The list contains our own records. NimBLE needs the separately saved peer
+// key to encrypt the link. Without it, security initiation starts pairing.
+static enum peer_bond peer_bond_status(const ble_addr_t *addr) {
+  struct ble_store_key_sec key = {.peer_addr = *addr};
+  key.peer_addr.type &= 1; // Resolved identity types 2/3 are stored as 0/1.
+  if (ble_addr_cmp(&key.peer_addr, BLE_ADDR_ANY) == 0) {
+    return BOND_ERROR;
   }
   ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
   int num = load_bonded_peers(peers);
+  if (num < 0) {
+    return BOND_ERROR;
+  }
+  struct ble_store_value_sec value;
+  int rc = ble_store_read_peer_sec(&key, &value);
+  if (rc != 0 && rc != BLE_HS_ENOENT) {
+    ESP_LOGW(TAG, "Camera key unavailable: %d", rc);
+    return BOND_ERROR;
+  }
   for (int i = 0; i < num; ++i) {
-    // Resolved addresses are reported as identity types (2/3), which differ
-    // from the stored public/random types (0/1) only in the upper bit.
-    if (memcmp(peers[i].val, addr->val, sizeof(addr->val)) == 0 &&
-        (peers[i].type & 1) == (addr->type & 1)) {
-      return true;
+    if (ble_addr_cmp(&peers[i], &key.peer_addr) == 0) {
+      return rc == 0 && value.ltk_present ? BOND_READY : BOND_INCOMPLETE;
     }
   }
-  return false;
+  return rc == 0 ? BOND_INCOMPLETE : BOND_MISSING;
+}
+
+static bool peer_is_bonded(const ble_addr_t *addr) {
+  return addr && peer_bond_status(addr) == BOND_READY;
 }
 
 // Anyone can pose as a Sony camera, or copy the address of a paired one, and
@@ -323,25 +353,27 @@ static bool addr_equal(const ble_addr_t *a, const ble_addr_t *b) {
          memcmp(a->val, b->val, sizeof(a->val)) == 0;
 }
 
-static void delete_peer_bond(const ble_addr_t *addr) {
-  if (!addr) {
-    return;
+static bool delete_peer_bond(const ble_addr_t *addr) {
+  // In the store the all-zero public address matches every peer.
+  if (ble_addr_cmp(addr, BLE_ADDR_ANY) == 0) {
+    ESP_LOGW(TAG, "Refusing wildcard bond deletion");
+    return false;
   }
   int rc = ble_store_util_delete_peer(addr);
   if (rc != 0) {
     ESP_LOGW(TAG, "Bond delete failed: %d", rc);
   }
   refresh_bond_count();
+  return rc == 0;
 }
 
-static void delete_camera_bond(const struct ble_gap_conn_desc *desc) {
-  if (!desc) {
-    return;
+static bool delete_camera_bond(const struct ble_gap_conn_desc *desc) {
+  if (ble_addr_cmp(&desc->peer_id_addr, BLE_ADDR_ANY) == 0 ||
+      !delete_peer_bond(&desc->peer_ota_addr)) {
+    return false;
   }
-  delete_peer_bond(&desc->peer_ota_addr);
-  if (!addr_equal(&desc->peer_id_addr, &desc->peer_ota_addr)) {
-    delete_peer_bond(&desc->peer_id_addr);
-  }
+  return addr_equal(&desc->peer_id_addr, &desc->peer_ota_addr) ||
+         delete_peer_bond(&desc->peer_id_addr);
 }
 
 static bool enc_failure_needs_rebond(int status) {
@@ -500,7 +532,11 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
     VLOGI("ADV ignored: %s failed recently", addr_str);
     return false;
   }
-  if (peer_is_bonded(&desc->addr)) {
+  enum peer_bond bond = peer_bond_status(&desc->addr);
+  if (bond == BOND_ERROR) {
+    return false;
+  }
+  if (bond == BOND_READY) {
     VLOGI("ADV matched paired camera: %s", addr_str);
     return true;
   }
@@ -644,8 +680,19 @@ static void start_security(void) {
   struct ble_gap_conn_desc desc;
   int rc = ble_gap_conn_find(s_handles.conn_handle, &desc);
   if (rc == 0) {
-    if (!peer_is_bonded(&desc.peer_id_addr) && !pairing_allowed()) {
+    enum peer_bond bond = peer_bond_status(&desc.peer_id_addr);
+    if (bond == BOND_ERROR) {
+      drop_unencrypted_camera();
+      return;
+    }
+    if (bond != BOND_READY && !pairing_allowed()) {
       ESP_LOGW(TAG, "Camera is not paired and the pairing window is closed");
+      drop_unencrypted_camera();
+      return;
+    }
+    // The NVS store persists new records only when the record count changes.
+    // Remove just this incomplete identity before pairing again.
+    if (bond == BOND_INCOMPLETE && !delete_peer_bond(&desc.peer_id_addr)) {
       drop_unencrypted_camera();
       return;
     }
@@ -1840,8 +1887,17 @@ static void forget_cameras_cb(struct ble_npl_event *event) {
   for (int i = 0; i < num; ++i) {
     delete_peer_bond(&peers[i]);
   }
-  ESP_LOGI(TAG, "Forgot paired devices: %d before, %d left", num,
-           load_bonded_peers(peers));
+  // Forget peer keys left without a local record, too.
+  for (int i = 0; num >= 0 && i < MYNEWT_VAL(BLE_STORE_MAX_BONDS); ++i) {
+    struct ble_store_value_sec value;
+    if (first_peer_key(&value) != 0 || !delete_peer_bond(&value.peer_addr)) {
+      break;
+    }
+  }
+  if (num >= 0) {
+    ESP_LOGI(TAG, "Forgot paired devices: %d before, %d left", num,
+             load_bonded_peers(peers));
+  }
   if (s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
     int rc = ble_gap_terminate(s_handles.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
     if (rc != 0) {
@@ -2021,33 +2077,39 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       return BLE_GAP_REPEAT_PAIRING_IGNORE;
     }
     struct ble_gap_conn_desc desc;
-    if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-      delete_camera_bond(&desc);
-      ESP_LOGW(TAG, "Repeat pairing requested; deleted existing bond");
+    if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0 ||
+        !delete_camera_bond(&desc)) {
+      return BLE_GAP_REPEAT_PAIRING_IGNORE;
     }
+    ESP_LOGW(TAG, "Repeat pairing requested; deleted existing bond");
     return BLE_GAP_REPEAT_PAIRING_RETRY;
   }
-  case BLE_GAP_EVENT_ENC_CHANGE:
+  case BLE_GAP_EVENT_ENC_CHANGE: {
     if (event->enc_change.conn_handle != s_handles.conn_handle ||
         s_discovery_reconnect_pending) {
       return 0;
     }
-    s_encrypted = (event->enc_change.status == 0);
+    struct ble_gap_conn_desc desc;
+    int rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
+    s_encrypted = event->enc_change.status == 0 && rc == 0 &&
+                  desc.sec_state.encrypted;
     if (!s_encrypted) {
-      ESP_LOGW(TAG, "Encryption failed: %d", event->enc_change.status);
+      ESP_LOGW(TAG, "Link not encrypted: status=%d lookup=%d",
+               event->enc_change.status, rc);
       schedule_camera_setup_retry();
     }
     if (!s_encrypted && !s_rebond_attempted &&
         enc_failure_needs_rebond(event->enc_change.status) &&
         pairing_allowed()) {
-      struct ble_gap_conn_desc desc;
-      int rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
       if (rc == 0) {
         // Avoid repeated bond deletion and immediate pairing loops.
         s_rebond_attempted = true;
-        delete_camera_bond(&desc);
-        ESP_LOGW(TAG, "Retrying pairing after missing or invalid camera key");
-        start_security();
+        if (delete_camera_bond(&desc)) {
+          ESP_LOGW(TAG, "Retrying pairing after missing or invalid camera key");
+          start_security();
+        } else {
+          drop_unencrypted_camera();
+        }
       } else {
         ESP_LOGW(TAG, "Camera connection lookup failed: %d", rc);
       }
@@ -2057,12 +2119,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       drop_unencrypted_camera();
     }
     if (s_encrypted) {
-      struct ble_gap_conn_desc desc;
-      if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0) {
-        s_bonded_camera = desc.sec_state.bonded;
-      } else {
-        s_bonded_camera = false;
-      }
+      s_bonded_camera = desc.sec_state.bonded;
       refresh_bond_count(); // Pairing may have added a bond.
       if (!s_retried_disc_after_enc && s_disc_state == DISC_NONE &&
           s_handles.loc_svc_start == 0 && s_handles.rem_svc_start == 0) {
@@ -2086,6 +2143,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       enable_notifications(s_handles.conn_handle);
     }
     return 0;
+  }
   default:
     return 0;
   }

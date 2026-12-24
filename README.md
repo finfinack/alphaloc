@@ -372,6 +372,11 @@ configuration window or if nothing is paired yet. If a camera is already paired,
 AlphaLoc looks for it for 10 seconds before trying an unpaired one. A camera that
 does not complete pairing is ignored for 15 seconds.
 
+An interrupted save can leave only one of the two Bluetooth pairing records.
+AlphaLoc requires both records and the camera's encryption key to reconnect as
+a paired device. To repair an incomplete pairing, open the configuration window
+and the camera's pairing menu. **Forget all** also clears incomplete pairings.
+
 AlphaLoc waits until the pairing menu of an unpaired camera is open. Before that,
 the camera would not answer and block the connection until pairing times out. A
 camera that does not send the tag is tried anyway.
@@ -536,7 +541,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `GPS_UART_BAUD` | Baud rate of the GPS module. | `9600` |
 | `ALPHALOC_STEMMA_QT_DISABLE_PIN` | Pin that switches off the power of an unused STEMMA QT connector. Do not set it on the Feather ESP32-S3 (pin 7), where the battery monitor needs that power. | (Unset) |
 | `ALPHALOC_LIGHT_SLEEP` | Experimental, do not enable: GPS data is lost while the chip sleeps. | `0` |
-| `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. Without it, AlphaLoc then runs with the default settings and without the config window. | Undefined |
+| `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. Without it, AlphaLoc then runs with the default settings and without the config window. While NVS is unavailable, pairings cannot persist across power cycles and AlphaLoc may allow first pairing on each boot. | Undefined |
 
 Battery monitoring is optional: USB-powered operation continues without a
 battery. Unavailable readings show **Battery: n/a** in the web UI and skip the
