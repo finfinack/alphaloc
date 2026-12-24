@@ -969,6 +969,43 @@ static void test_connect_dropped(void) {
   check("nothing to close", s_host.terminates == 0);
 }
 
+// NimBLE can reuse the connection handle before a late MTU reply arrives.
+static void test_answer_from_old_link(void) {
+  boot(true);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  ble_gatt_mtu_fn *old_cb = s_host.mtu_cb;
+  void *old_arg = s_host.mtu_arg;
+  assert(old_cb);
+  link_lost();
+
+  s_host.mtu_cb = NULL;
+  check("reconnect on the same handle", camera_advert());
+  connected();
+  encryption_result(0);
+  struct ble_gatt_error ok = {.status = 0};
+  old_cb(CONN, &ok, 185, old_arg);
+  check("old MTU reply ignored", s_host.svc_discoveries == 0);
+  mtu_answered();
+  check("current MTU reply starts discovery", s_host.svc_discoveries == 1);
+}
+
+static void test_deadline_spans_rediscovery(void) {
+  boot(true);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  s_host.svc_rc = BLE_HS_ENOMEM; // Each discovery fails to start.
+  mtu_answered();
+  run_for(59 * SECOND);
+  check("retry discovery on the encrypted link",
+        s_host.svc_discoveries >= 10 && s_host.security_starts == 1 &&
+            ble_client_is_bonded() && !s_host.terminates);
+  run_for(6 * SECOND);
+  check("rediscovery does not extend setup", s_host.terminates >= 1);
+}
+
 static void test_setup_deadline(void) {
   boot(true);
   camera_advert();
@@ -2177,6 +2214,8 @@ int main(void) {
   test_link();
   test_connect_failed();
   test_connect_dropped();
+  test_answer_from_old_link();
+  test_deadline_spans_rediscovery();
   test_setup_deadline();
   test_key_failure();
   test_key_failure_in_window(BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING));

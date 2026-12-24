@@ -466,13 +466,13 @@ static bool enc_failure_needs_rebond(int status) {
          status == BLE_HS_HCI_ERR(BLE_ERR_AUTH_FAIL);
 }
 
-static void reset_camera_setup_state(void) {
+// Invalidate outstanding requests and forget the discovered services. Retrying
+// on the same link must preserve encryption and the original setup deadline.
+static void clear_discovery_state(uint16_t conn_handle) {
   if (s_dsc_retry_initialized) {
     ble_npl_callout_stop(&s_dsc_retry_callout);
   }
-  uint16_t conn_handle = s_handles.conn_handle;
-  memset(&s_handles, 0, sizeof(s_handles));
-  s_handles.conn_handle = conn_handle;
+  s_handles = (ble_handles_t){.conn_handle = conn_handle};
   s_disc_state = DISC_NONE;
   s_discovery_in_progress = false;
   s_discovery_generation++;
@@ -498,6 +498,23 @@ static void reset_camera_setup_state(void) {
   s_last_disc_attempt_us = 0;
   s_last_dd21_attempt_us = 0;
   s_last_loc_enable_attempt_us = 0;
+}
+
+// At startup and after disconnect. Per-camera retry limits survive reconnects.
+static void clear_link_state(void) {
+  clear_discovery_state(BLE_HS_CONN_HANDLE_NONE);
+  s_discovery_reconnect_pending = false;
+  s_connecting_camera = false;
+  s_using_setup_interval = false;
+  s_encrypted = false;
+  s_last_security_attempt_us = 0;
+  s_setup_deadline_us = 0;
+  s_bonded_camera = false;
+  s_rebond_attempted = false;
+}
+
+static void reset_camera_setup_state(void) {
+  clear_discovery_state(s_handles.conn_handle);
   publish_camera_status(true);
   schedule_camera_setup_retry();
 }
@@ -2157,46 +2174,11 @@ static void camera_link_closed(void) {
   if (s_using_setup_interval) {
     // Lost during setup, possibly because of the short interval.
     current_camera()->default_conn_params = true;
-    s_using_setup_interval = false;
   }
-  if (s_dsc_retry_initialized) {
-    ble_npl_callout_stop(&s_dsc_retry_callout);
-  }
-  memset(&s_handles, 0, sizeof(s_handles));
-  s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
-  s_disc_state = DISC_NONE;
-  s_discovery_in_progress = false;
-  s_discovery_generation++;
-  s_discovery_reconnect_pending = false;
-  s_dd21_in_progress = false;
+  clear_link_state();
   if (s_setup_retry_initialized) {
     ble_npl_callout_stop(&s_setup_retry_callout);
   }
-  s_connecting_camera = false;
-  s_location_enabled = false;
-  s_loc_enable_in_flight = false;
-  s_loc_enable_generation++;
-  s_loc_write_in_flight = false;
-  s_dd21_retry = 0;
-  s_dd21_ready = false;
-  s_dd21_pending = false;
-  s_encrypted = false;
-  s_notify_pending = false;
-  s_remote_disc_started = false;
-  s_dsc_pending_ff02 = false;
-  s_dsc_in_progress = false;
-  s_dsc_target = DSC_NONE;
-  s_dsc_retry_count = 0;
-  s_last_chr_interest = 0;
-  s_last_security_attempt_us = 0;
-  s_last_disc_attempt_us = 0;
-  s_setup_deadline_us = 0;
-  s_ff02_cccd_deferred = false;
-  s_ff02_cccd_sent = false;
-  s_bonded_camera = false;
-  s_rebond_attempted = false;
-  s_retried_disc_after_enc = false;
-  memset(&s_location_state, 0, sizeof(s_location_state));
   publish_camera_status(true);
   ble_start_scan();
 }
@@ -2668,20 +2650,10 @@ static void ble_host_task(void *param) {
 
 bool ble_client_init(const app_config_t *cfg) {
   s_cfg = cfg;
-  memset(&s_handles, 0, sizeof(s_handles));
-  s_bonded_camera = false;
-  s_rebond_attempted = false;
-  s_handles.conn_handle = BLE_HS_CONN_HANDLE_NONE;
-  s_disc_state = DISC_NONE;
-  s_discovery_in_progress = false;
-  s_discovery_generation++;
-  s_discovery_reconnect_pending = false;
-  s_dd21_in_progress = false;
+  clear_link_state();
   s_require_tz_dst = false;
   s_tz_off_min = cfg ? cfg->tz_offset_min : 0;
   s_dst_off_min = cfg ? cfg->dst_offset_min : 0;
-  s_connecting_camera = false;
-  s_using_setup_interval = false;
   s_connect_idle_checks = 0;
   s_connect_active_since_us = 0;
   s_disconnect_deadline_us = 0;
@@ -2691,30 +2663,6 @@ bool ble_client_init(const app_config_t *cfg) {
   s_unsynced_since_us = 0;
   memset(s_seen_devices, 0, sizeof(s_seen_devices));
   atomic_store(&s_forget_pending, false);
-  s_dd21_retry = 0;
-  s_location_enabled = false;
-  s_loc_enable_in_flight = false;
-  s_loc_enable_generation++;
-  s_loc_write_in_flight = false;
-  s_dd21_ready = false;
-  s_dd21_pending = false;
-  s_encrypted = false;
-  s_notify_pending = false;
-  s_remote_disc_started = false;
-  s_dsc_pending_ff02 = false;
-  s_dsc_in_progress = false;
-  s_last_loc_enable_attempt_us = 0;
-  s_last_dd21_attempt_us = 0;
-  s_dsc_target = DSC_NONE;
-  s_dsc_retry_count = 0;
-  s_last_chr_interest = 0;
-  s_last_security_attempt_us = 0;
-  s_last_disc_attempt_us = 0;
-  s_setup_deadline_us = 0;
-  s_ff02_cccd_deferred = false;
-  s_ff02_cccd_sent = false;
-  s_retried_disc_after_enc = false;
-  memset(&s_location_state, 0, sizeof(s_location_state));
 #if ALPHALOC_VERBOSE
   s_payload_logged = false;
 #endif
