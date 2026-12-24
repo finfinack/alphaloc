@@ -28,6 +28,7 @@ typedef struct
   uint32_t config_window_s;
   uint32_t display_off_s; // After the last status change, 0 for never.
   bool track_log;         // Needs a hotspot password, see wifi_web.c.
+  uint8_t scan_pct;       // Bluetooth scan duty cycle while looking for a camera.
   uint32_t track_days;    // Older points are deleted.
   char camera_name_prefix[CONFIG_STR_MAX_32];
   char camera_mac_prefix[MAC_PREFIX_LEN];

@@ -8,6 +8,7 @@
 #include <strings.h>
 
 #include "ble_client.h"
+#include "ble_scan.h"
 #include "display.h"
 #include "esp_app_desc.h"
 #include "esp_err.h"
@@ -841,6 +842,21 @@ static esp_err_t handle_root(httpd_req_t *req) {
             "<a href=\"/track.gpx\" download>Download track (GPX)</a> "
             "<button>Delete track</button></form>"
           : "";
+  char scan_options[56 * BLE_SCAN_MODE_COUNT];
+  size_t used = 0;
+  for (size_t i = 0; i < BLE_SCAN_MODE_COUNT; ++i) {
+    unsigned pct = k_scan_modes[i].percent;
+    int n = snprintf(scan_options + used, sizeof(scan_options) - used,
+                     "<option value=\"%u\"%s>%u%%%s</option>", pct,
+                     pct == cfg.scan_pct ? " selected" : "", pct,
+                     pct == BLE_SCAN_DEFAULT_PCT ? " (default)" : "");
+    if (n < 0 || (size_t)n >= sizeof(scan_options) - used) {
+      free(page);
+      return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                 "Scan options too large");
+    }
+    used += (size_t)n;
+  }
   char *zone_options = render_zone_options(cfg.tz_rule);
   if (!zone_options) {
     free(page);
@@ -892,6 +908,10 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "</fieldset>"
       "%s"
       "<fieldset><legend>Advanced</legend>"
+      "<label>Bluetooth scan duty cycle"
+      "<select name=\"scan_pct\">%s</select></label>"
+      "<small>Higher values help find the camera faster but use more power "
+      "while searching.</small>"
       "<label>Max GPS age (seconds, %u to %u)<input name=\"max_age_s\" "
       "type=\"number\" inputmode=\"numeric\" min=\"%u\" max=\"%u\" required "
       "value=\"%u\"></label>"
@@ -917,8 +937,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
       camera_mac, zone_options, (int)cfg.tz_offset_min, (int)cfg.dst_offset_min,
       CONFIG_STR_MAX_32 - 1, wifi_ssid, CONFIG_STR_MAX_64 - 1, wifi_pass_hint,
       CONFIG_STR_MAX_32 - 1, ap_ssid, CONFIG_STR_MAX_64 - 1, ap_pass_hint,
-      track_field, MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S, MAX_GPS_AGE_MIN_S,
-      MAX_GPS_AGE_MAX_S, (unsigned)cfg.max_gps_age_s,
+      track_field, scan_options, MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S,
+      MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S, (unsigned)cfg.max_gps_age_s,
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       (unsigned)(cfg.gps_interval_ms / 1000), CONFIG_WINDOW_MIN_S,
@@ -1059,6 +1079,19 @@ static esp_err_t handle_save(httpd_req_t *req) {
       (next.ap_pass[0] != '\0' && strlen(next.ap_pass) < 8)) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                "Invalid AP password field");
+  }
+
+  result = form_get(body, "scan_pct", value, sizeof("100"));
+  uint32_t scan_pct = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT &&
+       (!parse_u32_range(value, 1, 100, &scan_pct) ||
+        !ble_scan_mode(scan_pct)))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid Bluetooth scan duty cycle");
+  }
+  if (result == FORM_PRESENT) {
+    next.scan_pct = (uint8_t)scan_pct;
   }
 
   result = form_get(body, "max_age_s", value, sizeof(value));

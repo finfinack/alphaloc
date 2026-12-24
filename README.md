@@ -72,6 +72,24 @@ The parts above were built with the older models, which have no display:
 - [**Cover**](models/v0/cover.3mf): Cover with a press fit for the holder and room for the LED board.
 - [**Cover Large**](models/v0/cover_large.3mf): Same as cover but taller and with room for a larger, external GPS antenna.
 
+### Battery Life
+
+**These are rough estimates. We haven't measured runtime on hardware yet.**
+They assume a Feather ESP32-S3 with the GPS FeatherWing, default settings and
+a mix of shooting and time with the camera switched off.
+
+| Model | Power source | Estimated runtime per charge |
+|-------|--------------|------------------------------|
+| RGB | 2,200 mAh internal 18650 | 14–18 hours |
+| RGB | 3,450 mAh internal 18650 | 22–28 hours |
+| OLED Wing | 10,000 mAh USB-C power bank | 48–60 hours |
+| OLED Wing | 20,000 mAh USB-C power bank | 96–120 hours |
+
+At the default 90%, Bluetooth scanning is likely the biggest power draw while
+the camera is off. Scanning stops once the camera connects. In the web interface,
+lower **Advanced → Bluetooth scan duty cycle** for longer battery life or raise
+it to find the camera faster when you switch it back on.
+
 ## Usage
 
 ### 1. Initial Setup
@@ -354,8 +372,9 @@ If a paired camera no longer accepts its key, for example because AlphaLoc was
 deleted on it, AlphaLoc pairs again only during the configuration window. At other
 times it disconnects, keeps the pairing and tries again after 15 seconds.
 
-AlphaLoc scans 60% of the time for the first 10 minutes after power-on or a lost
-camera, then 30% of the time until it finds one.
+By default, AlphaLoc listens for camera advertisements for 45 ms out of every
+50 ms (90%). The scan duty cycle stays the same on USB and battery power, even
+after hours of searching. Scanning stops as soon as a camera is selected.
 
 ### Services and Identifiers
 
@@ -446,6 +465,7 @@ a fix, when the camera focuses, and at the **Send Interval**:
 
 ## Configuration Options
 
+- **Advanced → Bluetooth scan duty cycle** controls how much time AlphaLoc spends listening while searching. Choose 30%, 60%, 80%, 90% (default) or 100% for continuous scanning. Higher values favor faster discovery and use more power. Saving applies the setting on the next scan round without a restart.
 - **Camera Name Prefix**: Limits connection to new cameras whose name starts with this text (Default: empty, any camera). Already paired cameras always connect.
 - **Time Zone**: Used with GPS time to send the camera the current UTC and daylight saving offsets. Fixed offsets in minutes can be set instead.
 - **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Allowed are 5 to 3600 seconds (Default: 300). Reused locations are sent with their fix date/time advanced by the time elapsed since the fix. While the last position is held, the GPS LED is yellow and the display shows `GPS HOLD`.

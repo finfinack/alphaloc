@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "ble_config_server.h"
+#include "ble_scan.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
@@ -116,12 +117,11 @@ static esp_task_wdt_user_handle_t s_watchdog_user;
 // were passed over are reported again and judged anew. Short, to notice soon
 // when the pairing menu of a camera is opened.
 #define SCAN_ROUND_MS 3000
-// Scan at the full rate this long after boot or a lost camera.
-#define SCAN_FAST_PERIOD_US (10LL * 60LL * 1000000LL)
-static int64_t s_search_started_us;
 
 // Paired cameras get this head start before an unpaired one is tried.
 #define PAIRED_HEAD_START_US (10LL * 1000000LL)
+static int64_t s_search_started_us;
+
 #define SEEN_DEVICES_MAX 16
 typedef struct {
   ble_addr_t addr;
@@ -2104,14 +2104,16 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
 }
 
 static void start_scan_round(void) {
-  bool fast =
-      esp_timer_get_time() - s_search_started_us < SCAN_FAST_PERIOD_US;
+  app_config_t cfg;
+  const ble_scan_mode_t *mode =
+      config_get_snapshot(s_cfg, &cfg) ? ble_scan_mode(cfg.scan_pct) : NULL;
+  if (!mode) {
+    mode = ble_scan_mode(BLE_SCAN_DEFAULT_PCT);
+  }
   struct ble_gap_disc_params params = {0};
   params.passive = 0;
-  // NimBLE uses 0.625 ms units: listen 30 ms of every 50 ms (60%) at first,
-  // then 30 ms of every 100 ms (30%) to save power.
-  params.itvl = fast ? 0x0050 : 0x00A0;
-  params.window = 0x0030;
+  params.itvl = mode->interval;
+  params.window = mode->window;
   params.filter_duplicates = 1;
   int rc = ble_gap_disc(s_own_addr_type, SCAN_ROUND_MS, &params,
                         ble_client_gap_event_cb, NULL);

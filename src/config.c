@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "ble_scan.h"
 #include "bootloader_random.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -82,6 +83,7 @@ void config_set_defaults(app_config_t *cfg)
   cfg->max_gps_age_s = 300;
   cfg->config_window_s = 300;
   cfg->display_off_s = 30;
+  cfg->scan_pct = BLE_SCAN_DEFAULT_PCT;
   cfg->track_log = false;
   cfg->track_days = 7;
   config_set_str_default(cfg->tz_rule, sizeof(cfg->tz_rule), DEFAULT_TZ_RULE);
@@ -168,6 +170,10 @@ void config_validate(app_config_t *cfg)
   if (cfg->display_off_s > DISPLAY_OFF_MAX_S)
   {
     cfg->display_off_s = defaults.display_off_s;
+  }
+  if (!ble_scan_mode(cfg->scan_pct))
+  {
+    cfg->scan_pct = defaults.scan_pct;
   }
   if (cfg->track_days < 1 || cfg->track_days > TRACK_DAYS_MAX)
   {
@@ -298,6 +304,7 @@ bool config_load(app_config_t *cfg)
   nvs_get_u32(nvs, "max_age_s", &cfg->max_gps_age_s);
   nvs_get_u32(nvs, "cfg_win_s", &cfg->config_window_s);
   nvs_get_u32(nvs, "disp_off_s", &cfg->display_off_s);
+  nvs_get_u8(nvs, "scan_pct", &cfg->scan_pct);
   uint8_t track_log = 0;
   nvs_get_u8(nvs, "track_log", &track_log);
   cfg->track_log = track_log != 0;
@@ -379,6 +386,8 @@ static bool config_save_unlocked(const app_config_t *cfg)
     err = nvs_set_u32(nvs, "cfg_win_s", cfg->config_window_s);
   if (err == ESP_OK)
     err = nvs_set_u32(nvs, "disp_off_s", cfg->display_off_s);
+  if (err == ESP_OK)
+    err = nvs_set_u8(nvs, "scan_pct", cfg->scan_pct);
   if (err == ESP_OK)
     err = nvs_set_u8(nvs, "track_log", cfg->track_log);
   if (err == ESP_OK)
