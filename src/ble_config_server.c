@@ -175,8 +175,7 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
   gps_status_t status;
   app_config_t cfg;
   if (!config_get_snapshot(s_cfg, &cfg)) {
-    cfg = *s_cfg;
-    config_validate(&cfg);
+    return BLE_ATT_ERR_INSUFFICIENT_RES;
   }
 
   if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {

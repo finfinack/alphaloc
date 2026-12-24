@@ -18,6 +18,9 @@
 #define DEFAULT_TZ_RULE "CET-1CEST,M3.5.0,M10.5.0/3"
 
 static const char *TAG = "config";
+// Writers hold the save mutex through the flash commit and RAM update.
+// Readers take only the config mutex, held just long enough for a copy.
+static SemaphoreHandle_t s_save_mutex = NULL;
 static SemaphoreHandle_t s_config_mutex = NULL;
 
 #ifndef ALPHALOC_DEFAULT_WIFI_SSID
@@ -35,15 +38,19 @@ static SemaphoreHandle_t s_config_mutex = NULL;
 static char s_generated_ap_pass[GENERATED_AP_PASS_LEN + 1];
 #endif
 
-static void config_ensure_mutex(void)
+// config_load() runs before the tasks start. Reserve storage for both locks
+// so a low heap cannot leave settings shared without a lock.
+static void config_ensure_mutexes(void)
 {
+  static StaticSemaphore_t config_storage;
+  static StaticSemaphore_t save_storage;
   if (s_config_mutex == NULL)
   {
-    s_config_mutex = xSemaphoreCreateMutex();
-    if (s_config_mutex == NULL)
-    {
-      ESP_LOGE(TAG, "Failed to create config mutex");
-    }
+    s_config_mutex = xSemaphoreCreateMutexStatic(&config_storage);
+  }
+  if (s_save_mutex == NULL)
+  {
+    s_save_mutex = xSemaphoreCreateMutexStatic(&save_storage);
   }
 }
 
@@ -289,7 +296,7 @@ bool config_load(app_config_t *cfg)
   load_generated_ap_pass();
 #endif
   config_set_defaults(cfg);
-  config_ensure_mutex();
+  config_ensure_mutexes();
 
   nvs_handle_t nvs;
   esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
@@ -424,55 +431,42 @@ static bool config_save_unlocked(const app_config_t *cfg)
   return true;
 }
 
-bool config_save(const app_config_t *cfg)
+static bool save_settings(const app_config_t *next, app_config_t *active)
 {
-  if (!cfg)
+  config_ensure_mutexes();
+  if (!s_save_mutex || !s_config_mutex ||
+      xSemaphoreTake(s_save_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
   {
+    ESP_LOGW(TAG, "Failed to acquire config save mutex");
     return false;
   }
-  app_config_t validated = *cfg;
+  app_config_t validated = *next;
   config_validate(&validated);
-  config_ensure_mutex();
-  if (s_config_mutex &&
-      xSemaphoreTake(s_config_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
-  {
-    ESP_LOGW(TAG, "Failed to acquire config mutex");
-    return false;
-  }
   bool ok = config_save_unlocked(&validated);
-  if (s_config_mutex)
+  if (ok && active)
   {
+    // Flash is committed. Wait for any snapshot in progress before publishing.
+    if (xSemaphoreTake(s_config_mutex, portMAX_DELAY) != pdTRUE)
+    {
+      ESP_LOGE(TAG, "Settings saved but could not update active config");
+      xSemaphoreGive(s_save_mutex);
+      return false;
+    }
+    *active = validated;
     xSemaphoreGive(s_config_mutex);
   }
+  xSemaphoreGive(s_save_mutex);
   return ok;
+}
+
+bool config_save(const app_config_t *cfg)
+{
+  return cfg && save_settings(cfg, NULL);
 }
 
 bool config_apply(app_config_t *cfg, const app_config_t *new_cfg)
 {
-  if (!cfg || !new_cfg)
-  {
-    return false;
-  }
-
-  app_config_t validated = *new_cfg;
-  config_validate(&validated);
-  config_ensure_mutex();
-  if (s_config_mutex &&
-      xSemaphoreTake(s_config_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
-  {
-    ESP_LOGW(TAG, "Failed to acquire config mutex");
-    return false;
-  }
-  bool ok = config_save_unlocked(&validated);
-  if (ok)
-  {
-    *cfg = validated;
-  }
-  if (s_config_mutex)
-  {
-    xSemaphoreGive(s_config_mutex);
-  }
-  return ok;
+  return cfg && new_cfg && save_settings(new_cfg, cfg);
 }
 
 bool config_ap_pass_is_generated(const app_config_t *cfg)
@@ -492,16 +486,13 @@ bool config_get_snapshot(const app_config_t *cfg, app_config_t *out)
     return false;
   }
 
-  config_ensure_mutex();
-  if (s_config_mutex &&
+  config_ensure_mutexes();
+  if (!s_config_mutex ||
       xSemaphoreTake(s_config_mutex, pdMS_TO_TICKS(100)) != pdTRUE)
   {
     return false;
   }
   *out = *cfg;
-  if (s_config_mutex)
-  {
-    xSemaphoreGive(s_config_mutex);
-  }
+  xSemaphoreGive(s_config_mutex);
   return true;
 }

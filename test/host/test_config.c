@@ -38,6 +38,7 @@ static nvs_entry_t s_nvs[32];
 static size_t s_nvs_count;
 static bool s_nvs_missing;         // nvs_open() fails.
 static const char *s_nvs_fail_key; // Writing this key fails.
+static void (*s_on_write)(void);
 
 static nvs_entry_t *nvs_find(nvs_handle_t space, const char *key) {
   for (size_t i = 0; i < s_nvs_count; ++i) {
@@ -50,6 +51,11 @@ static nvs_entry_t *nvs_find(nvs_handle_t space, const char *key) {
 
 static esp_err_t nvs_put(nvs_handle_t space, const char *key, nvs_type_t type,
                          uint32_t number, const char *text) {
+  if (s_on_write) {
+    void (*callback)(void) = s_on_write;
+    s_on_write = NULL;
+    callback();
+  }
   if (s_nvs_fail_key && strcmp(key, s_nvs_fail_key) == 0) {
     return ESP_FAIL;
   }
@@ -180,16 +186,11 @@ const char *esp_err_to_name(esp_err_t err) {
 
 // --- Mutexes. ---
 
-struct test_mutex {
-  bool held;
-};
-static struct test_mutex s_mutexes[4];
-static size_t s_mutex_count;
+static unsigned s_held_mutexes;
 
-SemaphoreHandle_t xSemaphoreCreateMutex(void) {
-  return s_mutex_count < sizeof(s_mutexes) / sizeof(s_mutexes[0])
-             ? &s_mutexes[s_mutex_count++]
-             : NULL;
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *storage) {
+  storage->held = false;
+  return storage;
 }
 BaseType_t xSemaphoreTake(SemaphoreHandle_t mutex, TickType_t ticks) {
   if (mutex->held) {
@@ -200,21 +201,18 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t mutex, TickType_t ticks) {
     return pdFALSE; // Timed out.
   }
   mutex->held = true;
+  s_held_mutexes++;
   return pdTRUE;
 }
 BaseType_t xSemaphoreGive(SemaphoreHandle_t mutex) {
   CHECK(mutex->held);
   mutex->held = false;
+  s_held_mutexes--;
   return pdTRUE;
 }
 
 static bool any_mutex_held(void) {
-  for (size_t i = 0; i < s_mutex_count; ++i) {
-    if (s_mutexes[i].held) {
-      return true;
-    }
-  }
-  return false;
+  return s_held_mutexes != 0;
 }
 
 // --- Tests. ---
@@ -436,6 +434,44 @@ static void test_save_and_load(void) {
   CHECK(!config_get_snapshot(&s_cfg, NULL));
 }
 
+static uint32_t s_previous_display_off;
+
+static void check_during_write(void) {
+  app_config_t copy;
+  bool read = config_get_snapshot(&s_cfg, &copy);
+  CHECK(read);
+  if (read) {
+    CHECK(copy.display_off_s == s_previous_display_off);
+  }
+  // A second writer must still wait for the first writer to finish.
+  app_config_t other;
+  config_set_defaults(&other);
+  CHECK(!config_save(&other));
+  CHECK(!config_apply(&s_cfg, &other));
+}
+
+static void test_read_during_save(void) {
+  app_config_t next;
+  CHECK(config_get_snapshot(&s_cfg, &next));
+  s_previous_display_off = next.display_off_s;
+  next.display_off_s = 77;
+  s_on_write = check_during_write;
+  CHECK(config_apply(&s_cfg, &next));
+  CHECK(!s_on_write && !any_mutex_held());
+  CHECK(config_get_snapshot(&s_cfg, &next));
+  CHECK(next.display_off_s == 77);
+
+  // Saving without applying changes only the stored copy.
+  s_previous_display_off = next.display_off_s;
+  next.display_off_s = 88;
+  s_on_write = check_during_write;
+  CHECK(config_save(&next));
+  CHECK(!s_on_write && !any_mutex_held());
+  CHECK(s_cfg.display_off_s == 77);
+  CHECK(config_load(&next));
+  CHECK(next.display_off_s == 88);
+}
+
 static void test_old_settings(void) {
   app_config_t cfg;
   // The public defaults of earlier versions are no longer used.
@@ -505,6 +541,7 @@ int main(void) {
   test_validate_numbers();
   test_validate_strings();
   test_save_and_load();
+  test_read_during_save();
   test_old_settings();
 
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);

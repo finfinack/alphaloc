@@ -936,8 +936,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
 
   app_config_t next;
   if (!config_get_snapshot(s_cfg, &next)) {
-    next = *s_cfg;
-    config_validate(&next);
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Busy");
   }
 
   char value[CONFIG_STR_MAX_64];

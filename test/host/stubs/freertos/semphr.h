@@ -10,7 +10,10 @@ typedef int BaseType_t;
 #define pdFALSE 0
 #define portMAX_DELAY 0xffffffffu
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
-typedef struct test_mutex *SemaphoreHandle_t;
-SemaphoreHandle_t xSemaphoreCreateMutex(void);
+typedef struct {
+  int held;
+} StaticSemaphore_t;
+typedef StaticSemaphore_t *SemaphoreHandle_t;
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *storage);
 BaseType_t xSemaphoreTake(SemaphoreHandle_t mutex, TickType_t ticks);
 BaseType_t xSemaphoreGive(SemaphoreHandle_t mutex);
