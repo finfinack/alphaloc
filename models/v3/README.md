@@ -30,12 +30,19 @@ keeper measures 29.2 mm. Use the shorter one with Compact.
 The four hooks grip the bottom PCB. No screws pass through the stack.
 The RGB display still uses four screws in its spacers.
 
-Each hook now widens from 2.2 mm at the tip to 3.4 mm at the foot, with
-larger radii on both sides. The recess leaves 1 mm of floor below each
-hook. The spring stays 0.9 mm thick and the hook overlaps the S3 edge
-by 0.45 mm. The round locating pins are unchanged. Print the base flat
-and keep the recesses free of supports and strings. If PLA hooks cracked,
-try plain PETG. Check all four hooks before fitting the upper boards.
+**Reprint only the base** to replace broken PCB hooks. Each hook tapers
+from a 4.6 × 1.3 mm foot to a 2.2 × 1.05 mm arm at the catch. The longer
+ramp and 0.35 mm edge overlap reduce the travel needed for insertion.
+The round locating pins and lid are unchanged. Print flat and keep the
+recesses clear of supports and strings. If PLA hooks cracked, try plain PETG.
+
+For Wing, try the [mount test](wing-mount-test.3mf) at 100% with the same
+settings as the base. It includes all four hooks, the pins and the USB lip,
+with open sides for access. Follow Wing step 3 with the unpowered S3 alone
+if the stack separates. Stop if the board bows or a hook whitens. Check
+that all four hooks spring back over the edges and the PCB sits flat.
+This sample checks seating and release. Use the full base for the final
+USB and antenna fit checks.
 
 For Compact, RGB and both battery sizes, fit the angled USB-C lead to the
 S3 with the power bank disconnected. Keep header tails under 2.3 mm.
@@ -141,7 +148,8 @@ Run [wing.py](../wing.py) with FreeCAD's Python to rebuild the full
 Wing plate and the assembled STEP. The optional flags
 `--wide-lid`, `--rail-lid` and `--flex-lid` export the thinner wide tabs,
 continuous rails and tabs with backstops respectively. `--thick-lid`
-exports the default lid alone under its earlier filename.
+exports the default lid alone under its earlier filename. Use `wing.py --extras`
+to include the PCB mount test.
 Run [pockets.py](../pockets.py) for the Compact and RGB plates and STEP files. Use
 [battery.py](../battery.py) for both battery cases. Add `--extras` only
 if you want the fit and upgrade plates or the saddle sample.

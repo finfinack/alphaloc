@@ -146,7 +146,9 @@ if __name__ == "__main__":
     for style in ("flex", "wide", "thick", "rail"):
         lids.add_argument(f"--{style}-lid", dest="lid_style", action="store_const", const=style,
                           help=f"Export only the {style} lid")
-    style = parser.parse_args().lid_style
+    lids.add_argument("--extras", action="store_true", help="Also export a PCB mount fit sample")
+    args = parser.parse_args()
+    style = args.lid_style
     case = replace(WING, lid_style=style) if style else WING
     pieces = case.build(34.5, 2.25)
     case.check_mounts(pieces)
@@ -157,3 +159,10 @@ if __name__ == "__main__":
     else:
         Part.makeCompound(list(pieces.values())).exportStep(str(V3 / "wing.step"))
         write_plate(V3 / "wing.3mf", pieces, offsets={"Base": (84, 93), "Lid": (133, 93)})
+        if args.extras:
+            # Keep all four mounts and the USB lip. Leave the sides open for release.
+            sample = pieces["Base"].common(box(CX-15, 0, 0, 30, 53.5, 9))
+            if not sample.isValid() or len(sample.Solids) != 1:
+                raise ValueError("Invalid Wing mount sample")
+            MOUNT.check_seating(sample, WING.envelopes(), DEPTH, slide_by=SLIDE, lift_by=LIFT)
+            write_plate(V3 / "wing-mount-test.3mf", {"Base": sample}, offsets={"Base": (113, 101)})

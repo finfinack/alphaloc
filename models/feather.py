@@ -8,31 +8,37 @@ from mounts import S3_HOLES
 PCB = 1.6
 PEG = 1.3
 HOOK_WIDTH = 2.2
-ROOT_WIDTH = 3.4
+ROOT_WIDTH = 4.6
 ROOT_FLOOR = 1.0
-FLARE = (ROOT_WIDTH-HOOK_WIDTH)/2
+ROOT_LEAD = .6  # leave the Wing USB wall intact, widen toward the GPS end
+ARM_GAP = .3
+ROOT_OUTER = ARM_GAP+1.3
+TIP_OUTER = ARM_GAP+1.05
+OVERLAP = .35
 
 
 def board_catch(body, edge, side, y):
-    # Keep the 0.9 mm spring thickness and the original tip between boards.
-    # Flare the sides toward the recessed foot to spread bending at the root.
     floor = ROOT_FLOOR
-    start = y-FLARE
+    start = y-ROOT_LEAD
     x = edge-2.8 if side < 0 else edge-.2
     body = body.cut(box(x, start-.5, floor, 3, ROOT_WIDTH+1, BACK-floor))
     shoulder = BOARD_Z+PCB+FIT
-    profile = [(.3, floor), (1.2, floor), (1.2, shoulder+1.3),
-               (.5, shoulder+1.3), (-.45, shoulder+.35), (-.45, shoulder), (.3, shoulder)]
+    # Keep the original space between boards. Taper both width and thickness
+    # above the fillets, with a longer entry ramp to ease the board past the lip.
+    profile = [(ARM_GAP, floor), (ROOT_OUTER, floor), (ROOT_OUTER, floor+.8),
+               (TIP_OUTER, BOARD_Z+PCB), (TIP_OUTER, shoulder+1.6),
+               (.5, shoulder+1.6), (-OVERLAP, shoulder+.35), (-OVERLAP, shoulder),
+               (ARM_GAP, shoulder)]
     arm = prism([V(edge+side*dx, start, z) for dx, z in profile], V(0, ROOT_WIDTH, 0))
-    for end, direction in ((y, -1), (y+HOOK_WIDTH, 1)):
-        trim = [(end+direction*FLARE, floor+.8), (end, BOARD_Z+PCB),
-                (end, shoulder+2), (end+direction*FLARE, shoulder+2)]
+    for foot, end in ((start, y), (start+ROOT_WIDTH, y+HOOK_WIDTH)):
+        trim = [(foot, floor+.8), (end, BOARD_Z+PCB),
+                (end, shoulder+2), (foot, shoulder+2)]
         arm = arm.cut(prism([V(edge-2, a, b) for a, b in trim], V(4, 0, 0)))
     body = join(body, arm)
     # The pad limits the inside radius. The outside has room for a larger one.
-    for offset, radius in ((.3, .45), (1.2, .7)):
+    for offset, radius in ((ARM_GAP, .45), (ROOT_OUTER, .7)):
         roots = [e for e in body.Edges if abs(e.CenterOfMass.z-floor) < 1e-5
-                 and abs(e.CenterOfMass.y-y-HOOK_WIDTH/2) < 1e-5
+                 and abs(e.CenterOfMass.y-start-ROOT_WIDTH/2) < 1e-5
                  and abs(e.BoundBox.YLength-ROOT_WIDTH) < 1e-5
                  and abs(e.CenterOfMass.x-edge-side*offset) < 1e-5]
         if len(roots) != 1:
@@ -95,13 +101,18 @@ class FeatherMount:
             tip = base.common(region)
             spread = spread.cut(region)
             travel = .7
-            x = edge-1.2-travel if side < 0 else edge+1.2
-            # Check the full flare, including the recessed section above the fillets.
-            if base.common(box(x, y-FLARE, ROOT_FLOOR+.8, travel, ROOT_WIDTH, 6.5)).Volume > 1e-5:
+            x = edge-ROOT_OUTER-travel if side < 0 else edge+ROOT_OUTER
+            # Check the entire reinforced foot and the longer ramp.
+            space = box(x, y-ROOT_LEAD, ROOT_FLOOR+.8, travel, ROOT_WIDTH, 6.8)
+            if base.common(space).Volume > 1e-5:
                 raise ValueError("Blocked S3 catch travel")
-            for lift, blocked in ((FIT-.05, False), (FIT+.05, True)):
+            # Also check retention with the nominal 22.86 mm board shifted
+            # away from this hook by the full 0.25 mm radial pin clearance.
+            shift = .25 + BOARD_WIDTH/2 - 11.43
+            for dx, lift, blocked in ((0, FIT-.05, False), (0, FIT+.05, True),
+                                      (-side*shift, FIT+.05, True)):
                 board = stack.copy()
-                board.translate(V(0, 0, lift))
+                board.translate(V(dx, 0, lift))
                 if (board.common(tip).Volume > 1e-5) != blocked:
                     raise ValueError("Unexpected S3 lift at catch")
             tip.translate(V(side*travel, 0, 0))
