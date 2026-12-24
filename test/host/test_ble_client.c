@@ -999,6 +999,42 @@ static void test_pairing_window(void) {
   check("pairing started", s_host.pairings == 1);
 }
 
+static void test_bond_store_full(void) {
+  static const ble_addr_t CAMERA_C = {0, {3, 3, 3, 3, 3, 3}};
+  boot(true);
+  add_bond(&CAMERA_B);
+  add_bond(&CAMERA_C);
+  ble_client_set_pairing_window(true);
+  run_for(11 * SECOND);
+  check("full store skips new camera", !stranger_advert());
+  check("full store accepts paired camera", camera_advert());
+  connected();
+  check("paired camera uses stored key",
+        s_host.security_starts == 1 && !s_host.pairings && !s_host.terminates);
+  link_lost();
+  check("forget full store", ble_client_forget_cameras());
+  run_for(11 * SECOND);
+  check("new camera after forget", stranger_advert());
+  connected();
+  check("pairing after forget", s_host.pairings == 1);
+
+  boot(true);
+  add_bond(&CAMERA_B);
+  ble_client_set_pairing_window(true);
+  run_for(11 * SECOND);
+  check("new camera with one free slot", stranger_advert());
+  // NimBLE can refuse pairing even if the local record count shows space.
+  s_host.security_rc = BLE_HS_ENOTSUP;
+  connected();
+  check("pairing refused ends link immediately", s_host.terminates == 1);
+  link_lost();
+  s_host.security_rc = 0;
+  run_for(11 * SECOND);
+  check("refused camera ignored", !stranger_advert());
+  run_for(4 * SECOND);
+  check("refused camera retried after 15 seconds", stranger_advert());
+}
+
 // Paired means that NimBLE has the key of the camera, not only our own record.
 static void test_bond_without_key(void) {
   boot(true);
@@ -1853,6 +1889,7 @@ int main(void) {
   test_link_lost_while_encrypting();
   test_loss_per_camera();
   test_pairing_window();
+  test_bond_store_full();
   test_bond_without_key();
   test_first_pairing();
   test_bond_list_unreadable();

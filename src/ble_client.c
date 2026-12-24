@@ -590,6 +590,14 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
     VLOGI("ADV ignored: %s is not paired, pairing window closed", addr_str);
     return false;
   }
+  // peer_bond_status() just refreshed the count. NimBLE needs a free slot
+  // to pair, even when the camera has its pairing menu open.
+  int count, max;
+  ble_client_get_bond_count(&count, &max);
+  if (count >= max) {
+    VLOGI("ADV ignored: no bond slot free for %s", addr_str);
+    return false;
+  }
   // It would not answer, and block the link until pairing times out after 30 s.
   if (dev->pairing_closed) {
     VLOGI("ADV ignored: pairing menu of %s is not open", addr_str);
@@ -764,6 +772,12 @@ static void start_security(void) {
       return;
     }
     rc = ble_gap_security_initiate(s_handles.conn_handle);
+    if (rc == BLE_HS_ENOTSUP) {
+      // NimBLE can still refuse pairing if its peer key store is full.
+      ESP_LOGW(TAG, "Security start unsupported, dropping camera");
+      drop_unencrypted_camera(false);
+      return;
+    }
   }
   if (rc != 0) {
     ESP_LOGW(TAG, "Security start failed: %d", rc);
