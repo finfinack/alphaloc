@@ -1509,6 +1509,17 @@ static void test_interval_during_enable(bool disconnect) {
   check("no fix needed to restore interval", s_host.interval_updates == 2);
 }
 
+static void test_leap_second(void) {
+  prepare_camera(256);
+  s_fix.day = 31;
+  s_fix.hour = 23;
+  s_fix.minute = 59;
+  s_fix.second = 60;
+  connect_camera();
+  check("leap second sent as zero",
+        s_camera.writes == 1 && s_camera.last_second == 0);
+}
+
 static void test_location_queue(uint16_t mtu) {
   start_camera(mtu);
   send_fix(NULL);
@@ -2135,6 +2146,7 @@ int main(void) {
   test_camera_interval_request(BLE_GAP_EVENT_L2CAP_UPDATE_REQ);
   test_interval_during_enable(false);
   test_interval_during_enable(true);
+  test_leap_second();
   test_location_queue(23);
   test_location_queue(256);
   test_camera_stall(23);

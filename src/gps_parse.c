@@ -113,11 +113,11 @@ bool gps_parse_build_time(gps_fix_t *fix, const char *date, const char *time) {
 }
 
 void gps_fix_advance_time(gps_fix_t *fix, uint32_t seconds) {
-  if (!fix || !fix->time_valid || seconds == 0 ||
+  if (!fix || !fix->time_valid || (seconds == 0 && fix->second != 60) ||
       !date_valid(fix->year, fix->month, fix->day)) {
     return;
   }
-  // Normalizes a leap second (ss == 60) into the next minute.
+  // Normalize a leap second even when the fix is less than a second old.
   uint32_t sod = (uint32_t)fix->hour * 3600u + (uint32_t)fix->minute * 60u +
                  fix->second + seconds;
   uint32_t days = sod / 86400u;

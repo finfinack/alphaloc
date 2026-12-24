@@ -434,6 +434,22 @@ int main(void) {
   leap.month = 2;
   leap.day = 28;
   check_advance(leap, 30, 2028, 2, 29, 0, 0, 0);
+
+  // Match the two sentences before normalizing a fresh fix for the camera.
+  start();
+  feed("GPGGA,235960.000,4800.0000,N,01131.0000,E,1,8,0.9,500,M,47,M,,");
+  check("leap second lock",
+        feed("GPRMC,235960.000,A,4800.0000,N,01131.0000,E,0.1,0.0,311228,,,A"));
+  gps_fix_t leap_second = s_state.fix;
+  check_advance(leap_second, 0, 2029, 1, 1, 0, 0, 0);
+  check_advance(leap_second, 1, 2029, 1, 1, 0, 0, 1);
+  leap_second.month = 6;
+  leap_second.day = 30;
+  check_advance(leap_second, 0, 2028, 7, 1, 0, 0, 0);
+  leap_second.hour = 12;
+  leap_second.minute = 34;
+  check_advance(leap_second, 0, 2028, 6, 30, 12, 35, 0);
+
   gps_fix_t no_time = fix;
   no_time.time_valid = false;
   check_advance(no_time, 30, 2027, 12, 31, 23, 59, 30);
