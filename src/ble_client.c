@@ -28,6 +28,14 @@
 #if MYNEWT_VAL(BLE_RESTART_PAIR)
 #error "NimBLE must not pair again by itself, see CMakeLists.txt"
 #endif
+#if MYNEWT_VAL(BLE_EXT_ADV)
+#error "AlphaLoc handles only BLE_GAP_EVENT_DISC. Disable CONFIG_BT_NIMBLE_EXT_ADV"
+#endif
+
+// A stalled BLE host or GPS task must trigger a restart.
+#if !CONFIG_ESP_TASK_WDT_INIT || !CONFIG_ESP_TASK_WDT_PANIC
+#error "AlphaLoc requires CONFIG_ESP_TASK_WDT_INIT and CONFIG_ESP_TASK_WDT_PANIC"
+#endif
 
 static const char *TAG = "ble_client";
 
