@@ -134,8 +134,8 @@ class FeatherMount:
         names = ("Feathers", "Socket") if slide_by else ("Feathers",)
         for name in names:
             b = gauges[name].optimalBoundingBox()
-            # Only Wing has a direct socket. The other stacks drop vertically
-            # with the USB lead attached and the holes aligned throughout.
+            # A direct socket needs a slide over the pins. Captive cables
+            # drop vertically with the holes aligned throughout.
             if slide_by:
                 approach = box(b.XMin, b.YMin+slide_by, b.ZMin+lift_by, b.XLength, b.YLength, depth)
                 slide = box(b.XMin, b.YMin, b.ZMin+lift_by, b.XLength, b.YLength+slide_by, b.ZLength)

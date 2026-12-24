@@ -28,8 +28,38 @@ MOUNT = FeatherMount(CX, START)
 LATCH_Y = (12, 44)
 
 
+class DirectUSB(PocketCase):
+    """Flush S3 port with room to slide the socket over the locating pins."""
+
+    def keeper(self):
+        return None
+
+    def end_relief(self):
+        # Leave 0.8 mm of wall in front of the boards. Keep both corners
+        # and the floor at full thickness. Continue through the lower lid rib.
+        return box(self.board.cx-12, START-FIT, BACK, 24, 4, self.depth-FACE-BACK)
+
+    def usb_bay(self, body):
+        # Rounded end opening like v0, centred on the S3 rather than the OLED.
+        # Extra space above the socket for the slide over the pins.
+        aperture = rounded(self.board.cx-6.5, PORT_Z-2.75, -WALL-1, 13, 6.5, WALL+2, 1.8)
+        aperture.rotate(V(), V(1, 0, 0), 90)
+        return body.cut(self.end_relief()).cut(aperture)
+
+    def socket(self):
+        return box(self.board.cx-4.5, PORT_Y, PORT_Z-1.65, 9, START-PORT_Y, 3.3)
+
+    def check_port(self, base, gauges):
+        self.board.check_seating(base, gauges, self.depth, slide_by=SLIDE, lift_by=LIFT)
+        # Clearance through the end wall for a plug approaching along +Y.
+        plug = box(self.board.cx-5, -10, PORT_Z-2, 10, 10+START, 4)
+        if base.common(plug).Volume > 1e-5:
+            raise ValueError("Blocked USB-C plug")
+
+
 @dataclass(frozen=True)
-class WingCase(PocketCase):
+class WingCase(DirectUSB):
+    board = MOUNT
     lid_style: str = "thick"
     arm_depth = 14.4  # no display frame, stop at the antenna cap height
     tip_relief = 0
@@ -46,17 +76,9 @@ class WingCase(PocketCase):
     def carrier(self):
         return None  # the OLED plugs directly into the GPS stacking headers
 
-    def keeper(self):
-        return None  # external cable plugs directly into the Feather
-
     def mounts(self, body):
         body = MOUNT.mounts(body)
         return self.patch_guides(self.radio_guides(body, RADIO_Y))
-
-    def end_relief(self):
-        # Leave 0.8 mm of wall in front of the boards. Keep both corners
-        # and the floor at full thickness. Continue through the lower lid rib.
-        return box(CX-12, START-FIT, BACK, 24, 4, self.depth-FACE-BACK)
 
     def lid(self, logo_width, dot_diameter):
         lid, word, dot = super().lid(logo_width, dot_diameter)
@@ -73,18 +95,11 @@ class WingCase(PocketCase):
         half = 5 if self.lid_style in ("wide", "thick") else 3
         return [(side, y-half, 2*half) for side, y in self.clips()]
 
-    def usb_bay(self, body):
-        # Rounded end opening like v0, centred on the S3 rather than the OLED.
-        # Extra space above the socket for the slide over the pins.
-        aperture = rounded(CX-6.5, PORT_Z-2.75, -WALL-1, 13, 6.5, WALL+2, 1.8)
-        aperture.rotate(V(), V(1, 0, 0), 90)
-        return body.cut(self.end_relief()).cut(aperture)
-
     def envelopes(self):
         z = self.radio_floor
         return {
             "Feathers": MOUNT.envelope(STACK_HEIGHT+1),
-            "Socket": box(CX-4.5, PORT_Y, PORT_Z-1.65, 9, START-PORT_Y, 3.3),
+            "Socket": self.socket(),
             "GPS": box(self.patch_x-PATCH/2, self.patch_y, self.patch_floor,
                        PATCH, PATCH_HEIGHT, PATCH),
             "WiFi": box(WALL, RADIO_Y, z, STRIP, RADIO_LENGTH, RADIO_HEIGHT),
@@ -118,7 +133,7 @@ class WingCase(PocketCase):
                     ends = parts["Lid"].common(section).Solids
                     if len(ends) != 2 or abs(ends[0].distToShape(ends[1])[0]-1.8) > 1e-5:
                         raise ValueError(f"Unexpected snap travel at y={y}")
-        MOUNT.check_seating(base, gauges, self.depth, slide_by=SLIDE, lift_by=LIFT)
+        self.check_port(base, gauges)
         for name, gap in (("WiFi", .7), ("GPS", .5)):
             antenna = gauges[name].copy()
             antenna.translate(V(0, 0, gap+.05))
@@ -132,10 +147,6 @@ class WingCase(PocketCase):
         coax = box(self.patch_x-3, self.patch_y-4, self.patch_floor+9, 6, 4, self.depth)
         if base.common(coax).Volume > 1e-5:
             raise ValueError("Blocked GPS cable path")
-        # Clearance through the end wall for a plug approaching along +Y.
-        plug = box(CX-5, -10, PORT_Z-2, 10, 10+START, 4)
-        if base.common(plug).Volume > 1e-5:
-            raise ValueError("Blocked USB-C plug")
 
 
 WING = WingCase("wing", WIDTH, 70.5, DEPTH, False, (9.6, 26.4), (0, SCREEN_Y-DISPLAY_Y))

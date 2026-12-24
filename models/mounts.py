@@ -1,5 +1,5 @@
 """Build the insert-free v2 prototypes without replacing the original plates."""
-from cases import (BACK, BOARD_X, BOARD_Y, BOARD_Z, CASES, DISPLAY_Y, OUT, WALL,
+from cases import (BACK, BOARD_X, BOARD_Y, BOARD_Z, CASES, OUT, WALL,
                    Case, Part, box, cylinder, join, write_plate)
 
 V2 = OUT / "v2"
@@ -53,11 +53,15 @@ class RetainedCase(Case):
                         cylinder(x, y, self.tray, PIN, 1.5))
         return self.radio_guides(self.board_mounts(body))
 
+    @property
+    def frame_stops(self):
+        return self.pillars
+
     def carrier(self):
         frame = super().carrier()
         # The lid limits lift to 0.3 mm. Keep the underside of each original
         # clearance hole open as a socket for the 1.5 mm locating pin.
-        for x, y in self.pillars:
+        for x, y in self.frame_stops:
             frame = join(frame, cylinder(x, y, self.tray+1.9, 3.6,
                                          self.depth-2.3-(self.tray+1.9)))
         return self.radio_cap(frame)
@@ -75,7 +79,7 @@ class RetainedCase(Case):
         parts["Feed"] = box(WALL+1.3, RADIO_Y-8, z+2.3, 4, 20, RADIO_HEIGHT-2.3)
         if self.rgb:
             for x in (self.display_x-16, self.display_x+16):
-                for y in (DISPLAY_Y-19.75, DISPLAY_Y+19.75):
+                for y in (self.display_y-19.75, self.display_y+19.75):
                     parts[f"M2 head {x}/{y}"] = cylinder(x, y, self.tray-1.7, 3.8, 1.7)
         return parts
 

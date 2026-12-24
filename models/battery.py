@@ -21,9 +21,9 @@ SW_LIP = .75
 SW_REAR = 7.8  # existing frame relief ends 0.2 mm before the Feather
 
 
-def switch_mount(body):
+def switch_mount(body, y=SW_Y):
     """Slide the prewired switch outwards, then seat it under the frame."""
-    x, y, z = SW_X, SW_Y, SW_Z
+    x, z = SW_X, SW_Z
     # Leave a full-width lip under the terminals. The body drops behind it
     # with 0.25 mm of play and can be lifted out before fitting the frame.
     shelf = box(WALL, y-5.8, BACK, SW_REAR-WALL, 11.6, 24.8-BACK)
@@ -43,20 +43,20 @@ def switch_mount(body):
     return body.cut(disc(2).cut(disc(1.15))).cut(box(-.2, y+7.5, z-2, .8, 1, 4))
 
 
-def switch_frame(frame, tray):
+def switch_frame(frame, tray, y=SW_Y):
     """The display frame traps the switch and leaves the pin row open."""
     # Thicken the bridge on the outside, short of the display PCB.
-    frame = join(frame, box(2.7, SW_Y-6, tray+2, 3.6, 12, .6))
-    pocket = box(2, SW_Y-4.55, tray-1, SW_REAR-2, 9.1,
+    frame = join(frame, box(2.7, y-6, tray+2, 3.6, 12, .6))
+    pocket = box(2, y-4.55, tray-1, SW_REAR-2, 9.1,
                  SW_Z+SW_DEPTH/2+.25-tray+1)
-    wires = box(SW_REAR, SW_Y-3.55, tray-1, 6, 7.1, 1.55)
+    wires = box(SW_REAR, y-3.55, tray-1, 6, 7.1, 1.55)
     return frame.cut(join(pocket, wires)).removeSplitter()
 
 
-def switch_gauge(*, sweep_x=0, sweep_z=0):
+def switch_gauge(y=SW_Y, *, sweep_x=0, sweep_z=0):
     # Travel envelope and solder sleeves are assumptions. Gauge the whole
     # pin row, including 5 mm of straight terminals and the two wire tails.
-    x, y, z = SW_X, SW_Y, SW_Z
+    x, z = SW_X, SW_Z
     return join(box(x, y-SW_LENGTH/2, SW_SEAT, SW_HEIGHT+sweep_x, SW_LENGTH, SW_DEPTH+sweep_z),
                 box(x-4, y-2.7, z-1.4, 4+sweep_x, 5.4, 2.8+sweep_z),
                 box(x+SW_HEIGHT, y-3.35, z-.9, 5+sweep_x, 6.7, 1.8+sweep_z),
@@ -88,16 +88,17 @@ def tie_gauge(y):
     return join(foot, *sides, top, head)
 
 
-def saddles(body, radius, length):
-    for y in TIES:
+def saddles(body, radius, length, start=Y, ties=TIES):
+    for y in ties:
         foot = rounded(X-9.6, y-6, BACK, 19.2, 12, 7.6, 1.4)
         foot = foot.cut(axial(y-7, radius+.15, 14))
         body = join(body, foot).cut(tunnel(y, 3.6, 10.65, 12.15))
     # Brace both end stops toward the plug, leaving the centre open for wires.
     for left in (X-4.4, X+2):
-        profile = [(14.5, BACK), (Y-.3, BACK), (Y-.3, BACK+12), (Y-1.5, BACK+12)]
+        profile = [(start-8.8, BACK), (start-.3, BACK),
+                   (start-.3, BACK+12), (start-1.5, BACK+12)]
         body = join(body, prism([V(left, y, z) for y, z in profile], V(2.4, 0, 0)))
-    return join(body, box(X-7, Y+length+.3, BACK, 14, 70.3-length, 12))
+    return join(body, box(X-7, start+length+.3, BACK, 14, 70.3-length, 12))
 
 
 @dataclass(frozen=True)
@@ -184,42 +185,47 @@ class BatteryCase(PocketCase):
     def check_mounts(self, parts):
         super().check_mounts(parts)
         gauges = self.envelopes()
-        # Lower inboard, push through the slot above the board, then drop
-        # behind the lip. The frame goes on last and prevents lifting.
-        lower = switch_gauge(sweep_z=self.depth)
-        lower.translate(V(4.3, 0, 1.2))
-        slide = switch_gauge(sweep_x=4.3)
-        slide.translate(V(0, 0, 1.2))
-        for path in (lower, slide, switch_gauge(sweep_z=1.2)):
-            for obj in (parts["Base"], gauges["Feathers"]):
-                if path.common(obj).Volume > 1e-5:
-                    raise ValueError("Switch insertion blocked")
-        # Test the lip without the frame, including a partly lifted switch.
-        for dx, dz, blocked in ((.15, 0, False), (.4, 0, True),
-                                (.4, SW_LIP-.1, True), (.4, SW_LIP+.1, False)):
-            shifted = gauges["Switch"].copy()
-            shifted.translate(V(dx, 0, dz))
-            if (shifted.common(parts["Base"]).Volume > 1e-5) != blocked:
-                raise ValueError(f"Unexpected switch stop at offset {dx}, lift {dz}")
-        raised = gauges["Switch"].copy()
-        raised.translate(V(0, 0, SW_LIP))
-        if raised.common(parts["Frame"]).Volume < 1e-5:
-            raise ValueError("Switch can lift over lip with frame fitted")
-        for name, part in gauges.items():
-            if not part.isValid() or len(part.Solids) != 1:
-                raise ValueError(f"Invalid clearance gauge for {name}")
-        sweep = join(gauges["Pack"], box(X-self.radius, Y, Z, 2*self.radius,
-                                         self.length, self.depth))
-        for name in ("Base", "Feathers", "GPS", "Plug", "Keeper"):
-            if sweep.common((parts | gauges)[name]).Volume > 1e-5:
-                raise ValueError(f"Blocked pack insertion at {name}")
-        for y in TIES:
-            if parts["Frame"].distToShape(gauges[f"Tie {y}"])[0] < .49:
-                raise ValueError(f"Too little clearance above tie at {y}")
-            for side in (-1, 1):
-                entry = box(X+side*10.35-.75, y-1.8, 6, 1.5, 3.6, self.depth)
-                if parts["Base"].common(entry).Volume > 1e-5:
-                    raise ValueError(f"Blocked tie entry at {y}")
+        check_battery(parts, gauges, self.depth, self.radius, self.length, Y, SW_Y,
+                      cable_parts=("Plug", "Keeper"))
+
+
+def check_battery(parts, gauges, depth, radius, length, start, switch_y, *, cable_parts=(), ties=TIES):
+    # Lower inboard, push through the slot above the board, then drop
+    # behind the lip. The frame goes on last and prevents lifting.
+    lower = switch_gauge(switch_y, sweep_z=depth)
+    lower.translate(V(4.3, 0, 1.2))
+    slide = switch_gauge(switch_y, sweep_x=4.3)
+    slide.translate(V(0, 0, 1.2))
+    for path in (lower, slide, switch_gauge(switch_y, sweep_z=1.2)):
+        for obj in (parts["Base"], gauges["Feathers"]):
+            if path.common(obj).Volume > 1e-5:
+                raise ValueError("Switch insertion blocked")
+    # Test the lip without the frame, including a partly lifted switch.
+    for dx, dz, blocked in ((.15, 0, False), (.4, 0, True),
+                            (.4, SW_LIP-.1, True), (.4, SW_LIP+.1, False)):
+        shifted = gauges["Switch"].copy()
+        shifted.translate(V(dx, 0, dz))
+        if (shifted.common(parts["Base"]).Volume > 1e-5) != blocked:
+            raise ValueError(f"Unexpected switch stop at offset {dx}, lift {dz}")
+    raised = gauges["Switch"].copy()
+    raised.translate(V(0, 0, SW_LIP))
+    if raised.common(parts["Frame"]).Volume < 1e-5:
+        raise ValueError("Switch can lift over lip with frame fitted")
+    for name, part in gauges.items():
+        if not part.isValid() or len(part.Solids) != 1:
+            raise ValueError(f"Invalid clearance gauge for {name}")
+    sweep = join(gauges["Pack"], box(X-radius, start, Z, 2*radius,
+                                     length, depth))
+    for name in ("Base", "Feathers", "GPS", *cable_parts):
+        if sweep.common((parts | gauges)[name]).Volume > 1e-5:
+            raise ValueError(f"Blocked pack insertion at {name}")
+    for y in ties:
+        if parts["Frame"].distToShape(gauges[f"Tie {y}"])[0] < .49:
+            raise ValueError(f"Too little clearance above tie at {y}")
+        for side in (-1, 1):
+            entry = box(X+side*10.35-.75, y-1.8, 6, 1.5, 3.6, depth)
+            if parts["Base"].common(entry).Volume > 1e-5:
+                raise ValueError(f"Blocked tie entry at {y}")
 
 
 RGB = BatteryCase("rgb-battery", 56, 96, 39.5, True, (29.6, 29.6), (RGB_OFFSET, 0))

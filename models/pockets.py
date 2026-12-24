@@ -1,7 +1,7 @@
 """Adhesive-free v3 of both upright cases. Run with FreeCAD's Python."""
 from argparse import ArgumentParser
 
-from cases import (BACK, CABLE_Y, CABLE_Z, DISPLAY_Y, FACE, FIT, OUT, PATCH,
+from cases import (BACK, CABLE_Y, CABLE_Z, FACE, FIT, OUT, PATCH,
                    PATCH_HEIGHT, STACK, V, WALL, Part, box, join, prism, write_plate)
 from feather import FeatherMount
 from mounts import RADIO_HEIGHT, RADIO_LENGTH, RADIO_Y, RetainedCase, variants
@@ -16,6 +16,7 @@ FLANGE = 5.5  # distance from outside wall to inside face of keeper
 class PocketCase(RetainedCase):
     deep_snaps = True
     board = FeatherMount()
+    radio_y = RADIO_Y
     lid_style = "thick"
     arm_depth = 12  # end the wide section 0.4 mm above the display frame
     tip_relief = .25
@@ -138,7 +139,7 @@ class PocketCase(RetainedCase):
             return frame
         # Restore the former pad height in solid plastic. Keep the centre
         # clear for the rear plug and the flex at the USB end.
-        cx, y, z = self.display_x, DISPLAY_Y, self.tray
+        cx, y, z = self.display_x, self.display_y, self.tray
         for side in (-1, 1):
             x = cx-7.75 if side < 0 else cx+5.8
             frame = join(frame, box(x, y-6.5, z+7.8, 1.95, 13, .5))
@@ -160,12 +161,12 @@ class PocketCase(RetainedCase):
         parts = super().envelopes()
         parts["Feathers"] = self.board.envelope(STACK)
         z = self.radio_floor
-        parts["WiFi"] = box(WALL, RADIO_Y, z, STRIP, RADIO_LENGTH, RADIO_HEIGHT)
-        parts["Feed"] = box(WALL+STRIP, RADIO_Y-8, z+2.3, 4, 20, RADIO_HEIGHT-2.3)
+        parts["WiFi"] = box(WALL, self.radio_y, z, STRIP, RADIO_LENGTH, RADIO_HEIGHT)
+        parts["Feed"] = box(WALL+STRIP, self.radio_y-8, z+2.3, 4, 20, RADIO_HEIGHT-2.3)
         parts["GPS"] = box(self.patch_x-PATCH/2, self.patch_y, self.patch_floor,
                            PATCH, PATCH_HEIGHT, PATCH)
         if not self.rgb:
-            x, y, z = self.display_x, DISPLAY_Y, self.tray+8.3
+            x, y, z = self.display_x, self.display_y, self.tray+8.3
             parts["OLED"] = box(x-7.75, y-6.5, z, 15.5, 13, 1.1)
             parts["Glass"] = box(x-7.2, y-5.5, z+1.1, 14.4, 11.5, 2.4)
         return parts

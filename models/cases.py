@@ -110,6 +110,11 @@ class Case:
     offset: tuple
 
     deep_snaps = False
+    display_y = DISPLAY_Y
+    logo_inset = 21
+    frame_start = 17
+    frame_end = 74
+    frame_openings = ((20, 15), (53, 15))
 
     @property
     def seam(self):
@@ -202,7 +207,7 @@ class Case:
 
     def carrier(self):
         w, cx, z = self.width, self.display_x, self.tray
-        frame = rounded(2.7, 17, z, w-5.4, 57, 2, 1.7)
+        frame = rounded(2.7, self.frame_start, z, w-5.4, self.frame_end-self.frame_start, 2, 1.7)
         for x, y in self.pillars:
             frame = frame.cut(cylinder(x, y, z-1, 2.35, 4))
         # Local relief for the snap beams to flex inward.
@@ -211,16 +216,16 @@ class Case:
             frame = frame.cut(box(x, y-4.2, z-1, 3.7, 8.4, 4))
         if self.rgb:
             # Open centre and plug escape at the lower end. Four M2 standoffs.
-            frame = frame.cut(box(cx-12, 13, z-1, 24, 55, 4))
+            frame = frame.cut(box(cx-12, self.frame_start-4, z-1, 24, self.frame_end-self.frame_start-2, 4))
             for x in (cx-16, cx+16):
-                for y in (DISPLAY_Y-19.75, DISPLAY_Y+19.75):
+                for y in (self.display_y-19.75, self.display_y+19.75):
                     frame = frame.cut(cylinder(x, y, z-1, 2.4, 4))
         else:
-            for y, length in ((20, 15), (53, 15)):
+            for y, length in self.frame_openings:
                 frame = frame.cut(rounded(8, y, z-1, w-16, length, 4, 2))
-            frame = frame.cut(box(cx-5.8, 34, z-1, 11.6, 17, 4))
+            frame = frame.cut(box(cx-5.8, self.display_y-10, z-1, 11.6, 17, 4))
             for x in (cx-7.75, cx+5.8):
-                frame = join(frame, box(x, DISPLAY_Y-6.5, z+2, 1.95, 13, 5.8))
+                frame = join(frame, box(x, self.display_y-6.5, z+2, 1.95, 13, 5.8))
         return frame.removeSplitter()
 
     def lid(self, logo_width=None, dot_diameter=None):
@@ -228,7 +233,7 @@ class Case:
         lid = rim(rounded(0, 0, self.seam, w, h, 5, 4.5), d)
         lid = lid.cut(rounded(WALL, WALL, self.seam-1, w-2*WALL, h-2*WALL, 4, 2.3))
         ww, wh = self.window
-        wx, wy = w/2, DISPLAY_Y+self.offset[1]
+        wx, wy = w/2, self.display_y+self.offset[1]
         lid = lid.cut(rounded(wx-ww/2, wy-wh/2, d-3, ww, wh, 4, .8))
         for y in (WALL+FIT, h-WALL-FIT-1.4):
             lid = join(lid, box(w/2-9, y, self.seam-2, 18, 1.4, 5))
@@ -245,7 +250,7 @@ class Case:
             points = [V(x if side < 0 else w-x, y-3, d-a) for x, a in profile]
             lid = join(lid, prism(points, V(0, 6, 0)))
         lid = self.finish_latches(lid)
-        word, dot = logo(w/2, h-21, d-.6, logo_width, dot_diameter)
+        word, dot = logo(w/2, h-self.logo_inset, d-.6, logo_width, dot_diameter)
         return lid.cut(word).cut(dot).removeSplitter(), word, dot
 
     def finish_latches(self, lid):
@@ -271,10 +276,10 @@ class Case:
                                         V(BOARD_X+PLUG_RIGHT, CABLE_Y, CABLE_Z), V(1,0,0)),
         }
         if self.rgb:
-            parts["OLED"] = box(self.display_x-18.5, DISPLAY_Y-22.3, self.tray+2.4, 37, 44.6, 9.6)
+            parts["OLED"] = box(self.display_x-18.5, self.display_y-22.3, self.tray+2.4, 37, 44.6, 9.6)
         else:
-            parts["OLED"] = box(self.display_x-7.75, DISPLAY_Y-6.5, d-6.1, 15.5, 13, 3.5)
-            parts["Socket"] = box(self.display_x-5, DISPLAY_Y-6, d-14, 10, 10, 7.9)
+            parts["OLED"] = box(self.display_x-7.75, self.display_y-6.5, d-6.1, 15.5, 13, 3.5)
+            parts["Socket"] = box(self.display_x-5, self.display_y-6, d-14, 10, 10, 7.9)
         return parts
 
     def build(self, logo_width=None, dot_diameter=None):

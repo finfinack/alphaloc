@@ -59,11 +59,12 @@ The following is a parts list of what I ended up with.
 
 ### Models
 
-The upright cases fit the 0.49" OLED, the 1.5" RGB display or the
-[stacked 128×32 OLED FeatherWing](models/v3/README.md#wing-assembly). Start
-with the [print files and assembly guide](models/v3/README.md). There is
-also a [version with a battery](models/v3/battery/README.md) for the 1.5"
-display.
+The [v4 upright cases](models/v4/README.md) expose USB-C at the bottom for
+a straight or angled cable. Choose the [OLED FeatherWing](models/v4/README.md#wing-assembly),
+0.49" Compact, 1.5" RGB or [RGB with battery backup](models/v4/battery/README.md).
+See the [illustrated assembly guide](models/v4/AlphaLoc-assembly.pdf) for wiring and fit.
+
+For a captive cable with a side exit, use [v3 Compact or RGB](models/v3/README.md).
 
 The parts above were built with the older models, which have no display:
 
