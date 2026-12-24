@@ -453,6 +453,12 @@ without the fields marked `*`, and the length is `0x59`.
 
 ### Connection/Discovery Flow (simplified)
 
+AlphaLoc requests a 15 ms Bluetooth connection interval during setup. Once the
+camera enables or explicitly refuses location updates, AlphaLoc requests the
+normal 30–50 ms range to save battery, unless the camera chose its own interval.
+If the link drops during setup, AlphaLoc remembers to use the normal range for
+that camera in RAM.
+
 ```
 ADV (Sony) --> connect --> encrypt --> request larger MTU
   |

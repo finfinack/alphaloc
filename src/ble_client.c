@@ -106,6 +106,21 @@ static bool s_require_tz_dst;
 static int16_t s_tz_off_min;
 static int16_t s_dst_off_min;
 static bool s_connecting_camera;
+
+// Setup makes many sequential requests. Keep NimBLE's defaults except for
+// the interval, then restore the normal range to save camera battery.
+static const struct ble_gap_conn_params s_setup_conn_params = {
+    .scan_itvl = 0x0010,
+    .scan_window = 0x0010,
+    .itvl_min = BLE_GAP_CONN_ITVL_MS(15),
+    .itvl_max = BLE_GAP_CONN_ITVL_MS(15),
+    .latency = BLE_GAP_INITIAL_CONN_LATENCY,
+    .supervision_timeout = BLE_GAP_INITIAL_SUPERVISION_TIMEOUT,
+    .min_ce_len = BLE_GAP_INITIAL_CONN_MIN_CE_LEN,
+    .max_ce_len = BLE_GAP_INITIAL_CONN_MAX_CE_LEN,
+};
+static bool s_using_setup_interval;
+
 // Restart a scan that failed to start or a connection attempt NimBLE dropped
 // without an event. A link being set up is resolved by the controller within
 // 40 s, so a longer idle time means the attempt is gone.
@@ -158,6 +173,7 @@ typedef struct {
   bool pairing_closed; // Its pairing menu is not open.
   bool retried_link_loss; // One immediate retry until encryption succeeds.
   bool mtu_unanswered; // It never answered the MTU request, so stop asking.
+  bool default_conn_params; // A previous attempt failed during fast setup.
   char name[CONFIG_STR_MAX_32];
 } seen_device_t;
 static seen_device_t s_seen_devices[SEEN_DEVICES_MAX];
@@ -1140,6 +1156,26 @@ static void suspend_location(bool refused) {
   schedule_camera_setup_retry();
 }
 
+// Once per link, even if location linking is toggled or GPS has no fix.
+static void restore_conn_interval(void) {
+  if (!s_using_setup_interval) {
+    return;
+  }
+  s_using_setup_interval = false;
+  const struct ble_gap_upd_params params = {
+      .itvl_min = BLE_GAP_INITIAL_CONN_ITVL_MIN,
+      .itvl_max = BLE_GAP_INITIAL_CONN_ITVL_MAX,
+      .latency = BLE_GAP_INITIAL_CONN_LATENCY,
+      .supervision_timeout = BLE_GAP_INITIAL_SUPERVISION_TIMEOUT,
+      .min_ce_len = BLE_GAP_INITIAL_CONN_MIN_CE_LEN,
+      .max_ce_len = BLE_GAP_INITIAL_CONN_MAX_CE_LEN,
+  };
+  int rc = ble_gap_update_params(s_handles.conn_handle, &params);
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Connection interval update failed: %d", rc);
+  }
+}
+
 static void location_enable_failed(const char *label, int status) {
   s_loc_enable_in_flight = false;
   s_last_loc_enable_attempt_us = esp_timer_get_time();
@@ -1149,6 +1185,10 @@ static void location_enable_failed(const char *label, int status) {
            s_location_state.refused
                ? "; location linking is off or used by another device"
                : "");
+  if (s_location_state.refused) {
+    // The camera can stay connected indefinitely with linking off.
+    restore_conn_interval();
+  }
 }
 
 static void location_updates_enabled(void) {
@@ -1163,6 +1203,7 @@ static void location_updates_enabled(void) {
   // Don't wait for the next publisher tick: photos taken right after power-on
   // should already be tagged.
   run_focus_callback();
+  restore_conn_interval();
 }
 
 static int dd31_write_cb(uint16_t conn_handle,
@@ -2067,6 +2108,11 @@ bool ble_client_forget_cameras(void) {
 
 // The camera link is gone, with or without a disconnect event.
 static void camera_link_closed(void) {
+  if (s_using_setup_interval) {
+    // Lost during setup, possibly because of the short interval.
+    current_camera()->default_conn_params = true;
+    s_using_setup_interval = false;
+  }
   if (s_dsc_retry_initialized) {
     ble_npl_callout_stop(&s_dsc_retry_callout);
   }
@@ -2143,10 +2189,16 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     s_connecting_camera = true;
     s_connect_idle_checks = 0;
     s_camera_addr = event->disc.addr;
-    rc = ble_gap_connect(s_own_addr_type, &event->disc.addr, 30000, NULL,
+    const struct ble_gap_conn_params *params =
+        current_camera()->default_conn_params ? NULL : &s_setup_conn_params;
+    rc = ble_gap_connect(s_own_addr_type, &event->disc.addr, 30000, params,
                          ble_client_gap_event_cb, NULL);
     if (rc != 0) {
       ESP_LOGW(TAG, "Connect start failed: %d", rc);
+      // The controller can reject parameters before any connect event.
+      if (rc == BLE_HS_EINVAL || rc == BLE_HS_ENOTSUP) {
+        current_camera()->default_conn_params = true;
+      }
       s_connecting_camera = false;
       ble_start_scan();
       return 0;
@@ -2166,6 +2218,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     if (event->connect.status == 0) {
       if (s_connecting_camera) {
         s_handles.conn_handle = event->connect.conn_handle;
+        s_using_setup_interval = !current_camera()->default_conn_params;
         publish_camera_status(true);
         ESP_LOGI(TAG, "Connected to camera");
         struct ble_gap_conn_desc desc;
@@ -2187,6 +2240,10 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       }
     } else {
       ESP_LOGW(TAG, "Connect failed: %d", event->connect.status);
+      // A timeout can simply mean that the camera went away.
+      if (s_connecting_camera && event->connect.status != BLE_HS_ETIMEOUT) {
+        current_camera()->default_conn_params = true;
+      }
       ignore_unpaired_camera(NULL);
       s_connecting_camera = false;
       ble_start_scan();
@@ -2203,6 +2260,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       // before that ends here with a handle that was never stored.
       ESP_LOGW(TAG, "Camera link lost while connecting: %d",
                event->disconnect.reason);
+      current_camera()->default_conn_params = true;
       ignore_unpaired_camera(&event->disconnect.conn.peer_id_addr);
       s_connecting_camera = false;
       ble_start_scan();
@@ -2326,6 +2384,29 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     // The setup timer retries termination without moving its deadline.
     ESP_LOGW(TAG, "Disconnect failed: %d", event->term_failure.status);
     return 0;
+  case BLE_GAP_EVENT_CONN_UPDATE_REQ:
+  case BLE_GAP_EVENT_L2CAP_UPDATE_REQ:
+    // Accept the camera's choice and leave it in place after setup.
+    if (event->conn_update_req.conn_handle == s_handles.conn_handle) {
+      s_using_setup_interval = false;
+    }
+    return 0;
+  case BLE_GAP_EVENT_CONN_UPDATE: {
+    if (event->conn_update.conn_handle != s_handles.conn_handle) {
+      return 0;
+    }
+    if (event->conn_update.status != 0) {
+      ESP_LOGW(TAG, "Connection update failed: %d", event->conn_update.status);
+      return 0;
+    }
+#if ALPHALOC_VERBOSE
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(s_handles.conn_handle, &desc) == 0) {
+      VLOGI("Connection interval updated to %u x 1.25 ms", desc.conn_itvl);
+    }
+#endif
+    return 0;
+  }
   default:
     return 0;
   }
@@ -2536,6 +2617,7 @@ bool ble_client_init(const app_config_t *cfg) {
   s_tz_off_min = cfg ? cfg->tz_offset_min : 0;
   s_dst_off_min = cfg ? cfg->dst_offset_min : 0;
   s_connecting_camera = false;
+  s_using_setup_interval = false;
   s_connect_idle_checks = 0;
   s_connect_active_since_us = 0;
   s_disconnect_deadline_us = 0;

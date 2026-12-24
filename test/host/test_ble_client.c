@@ -90,6 +90,7 @@ static struct {
   int64_t scan_end_us;
   int scan_rc;     // What ble_gap_disc() returns.
   bool connecting; // ble_gap_conn_active().
+  int connect_rc;
   bool linked;     // The host has a link to the peer.
   bool peripheral;
   bool terminating;
@@ -112,6 +113,10 @@ static struct {
   // Calls made by ble_client.c.
   int scans;
   int connects;
+  bool default_params;
+  struct ble_gap_conn_params params;
+  int interval_updates;
+  struct ble_gap_upd_params update;
   int terminates;
   int security_starts;
   int pairings; // Security starts without a key of the peer: NimBLE pairs.
@@ -179,16 +184,27 @@ int ble_gap_connect(uint8_t own_addr_type, const ble_addr_t *peer_addr,
                     ble_gap_event_fn *cb, void *cb_arg) {
   (void)own_addr_type;
   (void)duration_ms;
-  (void)params;
+  s_host.default_params = params == NULL;
+  if (params) {
+    s_host.params = *params;
+  }
   (void)cb;
   (void)cb_arg;
   s_host.connects++;
   s_host.peer = *peer_addr;
-  s_host.connecting = true;
-  return 0;
+  s_host.connecting = s_host.connect_rc == 0;
+  return s_host.connect_rc;
 }
 
 int ble_gap_conn_active(void) { return s_host.connecting; }
+
+int ble_gap_update_params(uint16_t conn_handle,
+                          const struct ble_gap_upd_params *params) {
+  check("update on camera link", conn_handle == CONN && s_host.linked);
+  s_host.interval_updates++;
+  s_host.update = *params;
+  return 0;
+}
 
 // As NimBLE: a link that was told to end is not told again.
 int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason) {
@@ -1301,6 +1317,98 @@ static void linking(bool on) {
   notify(DD01, data, sizeof(data));
 }
 
+static void test_setup_interval(void) {
+  prepare_camera(256);
+  check("15 ms setup", camera_advert() && !s_host.default_params &&
+        s_host.params.itvl_min == 12 && s_host.params.itvl_max == 12 &&
+        s_host.params.scan_window == 16 && s_host.params.scan_itvl == 16 &&
+        s_host.params.supervision_timeout == 256);
+  connect_failed(BLE_HS_ETIMEOUT);
+  check("timeout keeps fast setup", camera_advert() && !s_host.default_params);
+  connect_failed(BLE_HS_ECONTROLLER);
+  connect_camera();
+  check("failed setup uses defaults throughout next link",
+        s_host.default_params && !s_host.interval_updates);
+  link_lost();
+  add_bond(&CAMERA_B);
+  check("fallback is per camera",
+        advert(&CAMERA_B, SONY_ADV, sizeof(SONY_ADV)) && !s_host.default_params);
+
+  boot(true);
+  s_host.connect_rc = BLE_HS_EINVAL;
+  camera_advert();
+  s_host.connect_rc = 0;
+  check("controller rejected setup parameters",
+        camera_advert() && s_host.default_params);
+
+  boot(true);
+  camera_advert();
+  s_host.connecting = false;
+  link_lost();
+  check("loss before connect event uses defaults",
+        camera_advert() && s_host.default_params);
+
+  start_camera(256);
+  check("restore default range after enable", !s_host.default_params &&
+        s_host.interval_updates == 1 && s_host.update.itvl_min == 24 &&
+        s_host.update.itvl_max == 40 && s_host.update.supervision_timeout == 256);
+  linking(false);
+  linking(true);
+  run_for(SECOND);
+  check("no second update on re-enable", s_host.interval_updates == 1);
+  link_lost();
+  connect_camera();
+  check("new link gets fast setup again",
+        !s_host.default_params && s_host.interval_updates == 2);
+}
+
+static void test_camera_interval_request(uint8_t type) {
+  prepare_camera(256);
+  camera_advert();
+  connected();
+  struct ble_gap_event event = {.type = type};
+  event.conn_update_req.conn_handle = CONN;
+  check("accept camera interval", ble_client_gap_event_cb(&event, NULL) == 0);
+  encryption_result(0);
+  mtu_answered();
+  run_for(2 * SECOND);
+  check("keep camera interval",
+        ble_client_location_delivered() && !s_host.interval_updates);
+}
+
+static void test_interval_during_enable(bool disconnect) {
+  prepare_camera(256);
+  s_fix.valid = false;
+  camera_advert();
+  connected();
+  encryption_result(0);
+  mtu_answered();
+  // Stop at the first unlock write, before the camera replies.
+  int64_t deadline = s_now + 2 * SECOND;
+  while (s_camera.reply.armed && s_camera.queue[0].handle != DD30 &&
+         s_camera.reply.due_us <= deadline) {
+    run_until(s_camera.reply.due_us);
+  }
+  assert(s_camera.count && s_camera.queue[0].handle == DD30);
+  check("short interval through unlock", !s_host.interval_updates);
+  if (disconnect) {
+    link_lost(); // Completes DD30 with BLE_HS_ENOTCONN before DISCONNECT.
+    check("no interval update on link loss", !s_host.interval_updates);
+    check("lost during unlock uses defaults",
+          camera_advert() && s_host.default_params);
+    return;
+  }
+  finish_request(BLE_HS_ATT_ERR(0x9D));
+  check("linking off restores interval without GPS", s_host.interval_updates == 1);
+  link_lost();
+  camera_advert();
+  connected();
+  encryption_result(0);
+  mtu_answered();
+  run_for(2 * SECOND);
+  check("no fix needed to restore interval", s_host.interval_updates == 2);
+}
+
 static void test_location_queue(uint16_t mtu) {
   start_camera(mtu);
   send_fix(NULL);
@@ -1897,6 +2005,11 @@ int main(void) {
   test_identity_address();
   test_encryption_reported_but_off();
   test_all_zero_address();
+  test_setup_interval();
+  test_camera_interval_request(BLE_GAP_EVENT_CONN_UPDATE_REQ);
+  test_camera_interval_request(BLE_GAP_EVENT_L2CAP_UPDATE_REQ);
+  test_interval_during_enable(false);
+  test_interval_during_enable(true);
   test_location_queue(23);
   test_location_queue(256);
   test_camera_stall(23);

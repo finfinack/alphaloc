@@ -218,10 +218,37 @@ struct ble_gap_disc_params {
   uint8_t passive : 1;
   uint8_t filter_duplicates : 1;
 };
-struct ble_gap_conn_params;
+#define BLE_GAP_CONN_ITVL_MS(t) ((t) * 1000 / 1250)
+#define BLE_GAP_INITIAL_CONN_ITVL_MIN BLE_GAP_CONN_ITVL_MS(30)
+#define BLE_GAP_INITIAL_CONN_ITVL_MAX BLE_GAP_CONN_ITVL_MS(50)
+#define BLE_GAP_INITIAL_CONN_LATENCY 0
+#define BLE_GAP_INITIAL_SUPERVISION_TIMEOUT 0x0100
+#define BLE_GAP_INITIAL_CONN_MIN_CE_LEN 0
+#define BLE_GAP_INITIAL_CONN_MAX_CE_LEN 0
+struct ble_gap_conn_params {
+  uint16_t scan_itvl;
+  uint16_t scan_window;
+  uint16_t itvl_min;
+  uint16_t itvl_max;
+  uint16_t latency;
+  uint16_t supervision_timeout;
+  uint16_t min_ce_len;
+  uint16_t max_ce_len;
+};
+struct ble_gap_upd_params {
+  uint16_t itvl_min;
+  uint16_t itvl_max;
+  uint16_t latency;
+  uint16_t supervision_timeout;
+  uint16_t min_ce_len;
+  uint16_t max_ce_len;
+};
 
 #define BLE_GAP_EVENT_CONNECT 0
 #define BLE_GAP_EVENT_DISCONNECT 1
+#define BLE_GAP_EVENT_CONN_UPDATE 3
+#define BLE_GAP_EVENT_CONN_UPDATE_REQ 4
+#define BLE_GAP_EVENT_L2CAP_UPDATE_REQ 5
 #define BLE_GAP_EVENT_TERM_FAILURE 6
 #define BLE_GAP_EVENT_DISC 7
 #define BLE_GAP_EVENT_DISC_COMPLETE 8
@@ -245,6 +272,13 @@ struct ble_gap_event {
       int status;
       uint16_t conn_handle;
     } term_failure;
+    struct {
+      int status;
+      uint16_t conn_handle;
+    } conn_update;
+    struct {
+      uint16_t conn_handle;
+    } conn_update_req;
     struct ble_gap_disc_desc disc;
     struct {
       int reason;
@@ -275,6 +309,8 @@ int ble_gap_connect(uint8_t own_addr_type, const ble_addr_t *peer_addr,
                     const struct ble_gap_conn_params *params,
                     ble_gap_event_fn *cb, void *cb_arg);
 int ble_gap_conn_active(void);
+int ble_gap_update_params(uint16_t conn_handle,
+                          const struct ble_gap_upd_params *params);
 int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason);
 // out_desc may be NULL, as in NimBLE.
 int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *out_desc);
