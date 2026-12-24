@@ -598,22 +598,24 @@ static bool render_status(char *out, size_t out_len) {
     constellation_to_str(gps_status.constellations, gps_const_str,
                          sizeof(gps_const_str));
   }
-  bool cam_connected = ble_client_is_connected();
-  bool cam_bonded = ble_client_is_bonded();
-  bool cam_accepting = ble_client_is_accepting_location();
-  bool cam_delivered = ble_client_location_delivered();
-  const char *cam_dot_class = "dot-red";
-  if (cam_connected) {
-    cam_dot_class = !cam_bonded      ? "dot-blue"
-                    : !cam_accepting ? "dot-yellow"
-                    : !cam_delivered ? "dot-cyan"
-                                     : "dot-green";
+  const char *cam_dot_class;
+  const char *cam_text;
+  if (!ble_client_is_connected()) {
+    cam_dot_class = "dot-red";
+    cam_text = "disconnected";
+  } else if (!ble_client_is_bonded()) {
+    cam_dot_class = "dot-blue";
+    cam_text = "connected, not bonded";
+  } else if (!ble_client_is_accepting_location()) {
+    cam_dot_class = "dot-yellow";
+    cam_text = "connected, bonded, location not accepted";
+  } else if (!ble_client_location_delivered()) {
+    cam_dot_class = "dot-cyan";
+    cam_text = "connected, bonded, no location sent recently";
+  } else {
+    cam_dot_class = "dot-green";
+    cam_text = "connected, bonded, receiving locations";
   }
-  const char *cam_conn_str = cam_connected ? "connected" : "disconnected";
-  const char *cam_bond_str = !cam_bonded      ? "not bonded"
-                             : !cam_accepting ? "bonded, location not accepted"
-                             : !cam_delivered ? "bonded, no location sent recently"
-                                              : "bonded, receiving locations";
   char satellites[64];
   if (gps_status.has_lock) {
     snprintf(satellites, sizeof(satellites), "%u sats, %s",
@@ -642,6 +644,7 @@ static bool render_status(char *out, size_t out_len) {
                                  ? (gps_status.weak_fix ? "weak fix" : "lock")
                              : held ? "no lock, holding last position"
                                     : "no lock";
+  char battery[160] = "";
 #if ALPHALOC_BATTERY_MONITOR
   battery_status_t bat = {0};
   bool bat_ok = battery_get_status(&bat) && bat.valid;
@@ -660,6 +663,9 @@ static bool render_status(char *out, size_t out_len) {
   } else if (bat.usb_power) {
     snprintf(bat_text, sizeof(bat_text), "Battery: on USB power");
   }
+  snprintf(battery, sizeof(battery),
+           "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
+           "<span>%s</span></div>", bat_dot_class, bat_text);
 #endif
   char position[384];
   render_position(position, sizeof(position));
@@ -669,18 +675,9 @@ static bool render_status(char *out, size_t out_len) {
       "<span>GPS: %s, %s</span></div>"
       "<div class=\"statusitem\">%s</div>"
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>Camera: %s, %s</span></div>"
-#if ALPHALOC_BATTERY_MONITOR
-      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>%s</span></div>"
-#endif
-      "<div class=\"statusitem\">Version: %s</div>",
+      "<span>Camera: %s</span></div>%s",
       gps_dot_class, gps_lock_str, satellites, position, cam_dot_class,
-      cam_conn_str, cam_bond_str,
-#if ALPHALOC_BATTERY_MONITOR
-      bat_dot_class, bat_text,
-#endif
-      esp_app_get_description()->version);
+      cam_text, battery);
   return written >= 0 && (size_t)written < out_len;
 }
 
@@ -733,13 +730,17 @@ static esp_err_t handle_status(httpd_req_t *req) {
   "fieldset{margin:0 0 24px;padding:0;border:0;min-width:0}"                   \
   "fieldset fieldset{margin:0}legend{padding:0;font-weight:600}"               \
   "label{display:block;margin:12px 0 0}"                                       \
+  "small{display:block;margin-top:4px;font-size:14px;color:var(--muted)}"      \
   "input,select,button{font:inherit;color:inherit;background:var(--ground);"   \
   "border:1px solid var(--muted);border-radius:4px;padding:8px}"               \
   "input,select{display:block;width:100%%;margin-top:4px}"                     \
   "input[type=checkbox]{display:inline;width:auto;margin:0 8px 0 0}"           \
   "input:disabled{opacity:.5}"                                                 \
   ":focus-visible{outline:2px solid var(--ink);outline-offset:1px}"            \
-  "button{padding:8px 16px;cursor:pointer}</style>"
+  "button{padding:8px 16px;cursor:pointer}"                                    \
+  ".save{width:100%%;background:var(--fix);border-color:var(--fix);"           \
+  "color:var(--ground);font-weight:600}"                                       \
+  "footer{text-align:center;overflow-wrap:anywhere}</style>"
 
 // Shows the manual offsets only when they are used, reloads the status and
 // restarts the device without leaving the page. The form works without it.
@@ -798,6 +799,9 @@ static esp_err_t handle_root(httpd_req_t *req) {
   char camera_mac[MAC_PREFIX_LEN * 6];
   char wifi_ssid[CONFIG_STR_MAX_32 * 6];
   char ap_ssid[CONFIG_STR_MAX_32 * 6];
+  const esp_app_desc_t *app = esp_app_get_description();
+  char version[sizeof(app->version) * 6];
+  html_escape_attr(version, sizeof(version), app->version);
   html_escape_attr(camera_name, sizeof(camera_name), cfg.camera_name_prefix);
   html_escape_attr(camera_mac, sizeof(camera_mac), cfg.camera_mac_prefix);
   html_escape_attr(wifi_ssid, sizeof(wifi_ssid), cfg.wifi_ssid);
@@ -811,27 +815,32 @@ static esp_err_t handle_root(httpd_req_t *req) {
   snprintf(bonds_text, sizeof(bonds_text), "Paired cameras: %d of %d.%s", bonds,
            bonds_max,
            bonds >= bonds_max ? " Full: forget them to pair a new camera." : "");
-  char display_field[256] = "";
+  char display_field[320] = "";
 #if ALPHALOC_DISPLAY
   snprintf(display_field, sizeof(display_field),
-           "<label>Display off without changes (seconds, up to %u, 0 for never)"
-           "<input name=\"disp_off_s\" type=\"number\" inputmode=\"numeric\" "
-           "min=\"0\" max=\"%u\" required value=\"%u\"></label>",
+           "<label>Display timeout (0–%u s)"
+           "<input name=\"disp_off_s\" aria-describedby=\"display-hint\" "
+           "type=\"number\" inputmode=\"numeric\" min=\"0\" max=\"%u\" "
+           "required value=\"%u\"></label>"
+           "<small id=\"display-hint\">The timer resets when the status "
+           "changes. Set to 0 to keep the display on.</small>",
            DISPLAY_OFF_MAX_S, DISPLAY_OFF_MAX_S, (unsigned)cfg.display_off_s);
 #endif
   char track_field[640] = "";
   if (track_available()) {
     snprintf(track_field, sizeof(track_field),
              "<fieldset><legend>Track log</legend>"
-             "<label>Record positions<select name=\"track_log\">"
+             "<label>Record positions<select name=\"track_log\" "
+             "aria-describedby=\"track-hint\">"
              "<option value=\"0\">Off</option>"
              "<option value=\"1\"%s>On</option></select></label>"
              "<label>Delete positions after (days, 1 to %u)"
              "<input name=\"track_days\" type=\"number\" "
              "inputmode=\"numeric\" min=\"1\" max=\"%u\" required "
              "value=\"%u\"></label>"
-             "<p>With a track log, this page asks for the hotspot password when "
-             "opened over your WiFi. Any user name works.</p></fieldset>",
+             "<small id=\"track-hint\">With a track log, this page asks for "
+             "the hotspot password when opened over your WiFi. Any user name "
+             "works.</small></fieldset>",
              cfg.track_log ? " selected" : "", TRACK_DAYS_MAX, TRACK_DAYS_MAX,
              (unsigned)cfg.track_days);
   }
@@ -874,9 +883,14 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "<form name=\"settings\" method=\"POST\" action=\"/save\">"
       "<fieldset><legend>Camera</legend>"
       "<label>Name prefix<input name=\"cam_name\" maxlength=\"%d\" "
+      "aria-describedby=\"name-hint\" "
       "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
+      "<small id=\"name-hint\">Only applies when pairing new cameras.</small>"
       "<label>MAC prefix<input name=\"cam_mac\" maxlength=\"%d\" "
+      "aria-describedby=\"mac-hint\" "
       "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
+      "<small id=\"mac-hint\">Applies to all cameras, including already "
+      "paired ones.</small>"
       "</fieldset>"
       "<fieldset><legend>Time</legend>"
       "<label>Time zone (daylight saving is automatic)"
@@ -909,25 +923,36 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "%s"
       "<fieldset><legend>Advanced</legend>"
       "<label>Bluetooth scan duty cycle"
-      "<select name=\"scan_pct\">%s</select></label>"
-      "<small>Higher values help find the camera faster but use more power "
-      "while searching.</small>"
-      "<label>Max GPS age (seconds, %u to %u)<input name=\"max_age_s\" "
+      "<select name=\"scan_pct\" aria-describedby=\"scan-hint\">"
+      "%s</select></label>"
+      "<small id=\"scan-hint\">Higher values help find the camera faster "
+      "but use more power while searching.</small>"
+      "<label>Max GPS age (%u–%u s)<input name=\"max_age_s\" "
+      "aria-describedby=\"age-hint\" "
       "type=\"number\" inputmode=\"numeric\" min=\"%u\" max=\"%u\" required "
       "value=\"%u\"></label>"
-      "<label>Send interval (seconds, %u to %u)<input name=\"interval_s\" "
+      "<small id=\"age-hint\">How long to keep sending the last known "
+      "position after losing GPS reception.</small>"
+      "<label>Send interval (%u–%u s)<input name=\"interval_s\" "
+      "aria-describedby=\"interval-hint\" "
       "type=\"number\" inputmode=\"numeric\" min=\"%u\" max=\"%u\" required "
       "value=\"%u\"></label>"
-      "<label>Config window after power-on (seconds, %u to %u)"
-      "<input name=\"cfg_win_s\" type=\"number\" inputmode=\"numeric\" "
+      "<small id=\"interval-hint\">A location is also sent when the camera "
+      "connects or focuses.</small>"
+      "<label>Config window (%u–%u s)"
+      "<input name=\"cfg_win_s\" aria-describedby=\"window-hint\" "
+      "type=\"number\" inputmode=\"numeric\" "
       "min=\"%u\" max=\"%u\" required value=\"%u\"></label>"
+      "<small id=\"window-hint\">Time for WiFi setup and pairing after "
+      "power-on or a long button press. Longer windows use more power.</small>"
       "%s"
       "</fieldset>"
-      "<button>Save</button></form>"
+      "<button class=\"save\">Save</button></form>"
       "<form class=\"panel\" method=\"POST\" action=\"/forget\" "
       "onsubmit=\"return confirm('Forget all paired cameras? Each camera must "
       "then be paired again.')\">%s <button>Forget all</button></form>"
       "%s"
+      "<footer><small>Firmware version %s</small></footer>"
       PAGE_SCRIPT "</body></html>",
       saved ? "<form class=\"panel\" name=\"restart\" method=\"POST\" "
               "action=\"/restart\">Saved. WiFi and config window changes apply "
@@ -943,7 +968,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       (unsigned)(cfg.gps_interval_ms / 1000), CONFIG_WINDOW_MIN_S,
       CONFIG_WINDOW_MAX_S, CONFIG_WINDOW_MIN_S, CONFIG_WINDOW_MAX_S,
-      (unsigned)cfg.config_window_s, display_field, bonds_text, track_panel);
+      (unsigned)cfg.config_window_s, display_field, bonds_text, track_panel,
+      version);
   free(zone_options);
   if (written < 0 || (size_t)written >= page_len) {
     free(page);

@@ -172,7 +172,7 @@ FeatherWing shows the address, taking turns with the password, instead of `BAT`
 while WiFi is connected or the hotspot is on.
 
 The display goes off 30 seconds after the last status change of the camera, GPS or
-WiFi (**Display Off**, see [Configuration](#6-configuration)). The next change or
+WiFi (**Display timeout**, see [Configuration](#6-configuration)). The next change or
 a [button](#5-buttons) switches it on again. If it stays on longer, it gets dim
 after one minute.
 A dark display means that nothing changed; the LED still shows the status. The
@@ -219,7 +219,7 @@ remains open.
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 5 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
 | **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on or a long button press, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
-| **Display Off** | How long (seconds) after the last status change the display goes off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `30` |
+| **Display timeout** | Seconds after the last status change before the display turns off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `30` |
 | **Record Positions** | Switches the [track log](#7-track-log) on. Needs a hotspot password. Web interface only. | Off |
 | **Delete Positions After** | How long (days) the track log keeps positions, 1 to 90. Web interface only. | `7` |
 
