@@ -199,7 +199,9 @@ nothing; button B shares its pin with the LED.
 
 > **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to the device settings during the config window. Passwords can be replaced but not read. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
-On startup, and when you hold a [button](#5-buttons) for 3 seconds, AlphaLoc enters a **Configuration Window** (default 5 minutes). During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. During the window, any device nearby that poses as a Sony camera can pair too, so keep it short.
+AlphaLoc opens a **Configuration Window** (default 5 minutes) when you power it on, press RESET, wake it with BOOT, or restart it from the web interface. After a crash, watchdog reset, or brown-out, the window stays closed. You can open it by holding a [button](#5-buttons) for 3 seconds.
+
+During the window, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. Any device nearby that poses as a Sony camera can pair too, so keep the window short.
 
 A visible browser tab keeps WiFi on after the window closes. Pairing ends on time. To pair another camera while the page is open, hold the button for 3 seconds again. The new pairing window lasts for the configured time, subject to the one-hour limit on the whole WiFi session.
 

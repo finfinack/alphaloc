@@ -16,6 +16,7 @@
 #include "esp_pm.h"
 #endif
 #include "esp_rom_sys.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -29,7 +30,6 @@
 #if ALPHALOC_BATTERY_MONITOR
 #include "battery.h"
 #include "battery_low.h"
-#include "esp_system.h"
 #include "power_off.h"
 #endif
 
@@ -457,6 +457,22 @@ static void display_task(void *arg) {
 }
 #endif
 
+// Keep the config window closed after unattended restarts. Starting WiFi
+// after a brown-out could also cause another brown-out.
+static bool started_by_user(void) {
+  switch (esp_reset_reason()) {
+  case ESP_RST_POWERON:   // Power applied or RESET pressed.
+  case ESP_RST_EXT:
+  case ESP_RST_SW:        // Restart from the web interface.
+  case ESP_RST_DEEPSLEEP: // BOOT pressed after low-battery shutdown.
+  case ESP_RST_USB:
+  case ESP_RST_JTAG:
+    return true;
+  default:
+    return false;
+  }
+}
+
 void app_main(void) {
   ESP_LOGI(TAG, "AlphaLoc starting");
 
@@ -583,7 +599,9 @@ void app_main(void) {
   if (!s_nvs_ok) {
     ESP_LOGE(TAG, "NVS unavailable: settings use defaults, no config window");
   }
-  open_config_window();
+  if (started_by_user()) {
+    open_config_window();
+  }
   buttons_init(on_button);
 #ifdef ALPHALOC_NEOPIXEL_PIN
   ret = xTaskCreate(status_led_task, "status_led", 3072, &s_cfg, 1, NULL);
