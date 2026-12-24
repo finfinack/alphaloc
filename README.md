@@ -119,8 +119,16 @@ AlphaLoc pairs with the first camera at any time. To pair **another** camera, or
 the same one again after deleting AlphaLoc on it, hold the
 [button](#5-buttons) for 3 seconds, or switch AlphaLoc off and on, and pair
 within the [configuration window](#6-configuration) (5 minutes by default).
-At other times it only connects to paired cameras, so that nobody nearby can pose
-as a camera and receive your location.
+Once a camera is paired, AlphaLoc only connects to paired cameras outside that
+window.
+
+Pair in a private place. AlphaLoc uses Bluetooth “Just Works” pairing without
+a passkey. Older cameras may use [legacy pairing](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/architecture%2C-change-history%2C-and-conventions/architecture.html),
+which leaves the pairing exchange vulnerable to eavesdropping.
+
+To check a camera's pairing method, use `esp32s3-debug-gps` and open the serial
+monitor. Look for `Bond: secure connections pairing` or `Bond: legacy pairing`
+when the camera connects. You can reconnect an already paired camera to check.
 
 ### 3. LED Status Codes
 

@@ -406,6 +406,22 @@ static bool peer_is_bonded(const ble_addr_t *addr) {
   return addr && peer_bond_status(addr) == BOND_READY;
 }
 
+// NimBLE saves the pairing method with the peer key before reporting encryption.
+static void log_bond_kind(const ble_addr_t *peer_id_addr) {
+  struct ble_store_key_sec key = {.peer_addr = *peer_id_addr};
+  if (ble_addr_cmp(&key.peer_addr, BLE_ADDR_ANY) == 0) {
+    return; // A wildcard lookup could report another camera's bond.
+  }
+  struct ble_store_value_sec bond;
+  int rc = ble_store_read_peer_sec(&key, &bond);
+  if (rc != 0) {
+    ESP_LOGW(TAG, "Cannot read pairing method: %d", rc);
+  } else if (bond.ltk_present) {
+    ESP_LOGI(TAG, "Bond: %s pairing",
+             bond.sc ? "secure connections" : "legacy");
+  }
+}
+
 // Anyone can pose as a Sony camera, or copy the address of a paired one, and
 // would receive the location once paired. So pairing, also again, needs the
 // window, unless no device is paired yet.
@@ -2388,6 +2404,9 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     if (s_encrypted) {
       current_camera()->retried_link_loss = false;
       s_bonded_camera = desc.sec_state.bonded;
+      if (ALPHALOC_VERBOSE && s_bonded_camera) {
+        log_bond_kind(&desc.peer_id_addr);
+      }
       refresh_bond_count(); // Pairing may have added a bond.
       if (!s_retried_disc_after_enc && s_disc_state == DISC_NONE &&
           s_handles.loc_svc_start == 0 && s_handles.rem_svc_start == 0) {
