@@ -61,9 +61,9 @@ static void constellation_to_str(gps_constellation_t mask, char *out,
   }
 }
 
-static bool s_started;
+static atomic_bool s_started;
 static bool s_wifi_handlers_registered = false;
-static int64_t s_sta_start_us = 0;
+static int64_t s_fallback_deadline_us;
 static atomic_bool s_ap_active = false;
 static _Atomic uint32_t s_address;        // IPv4 address, 0 for none.
 static _Atomic uint32_t s_last_request_s; // Since boot, 0 for none.
@@ -80,6 +80,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 #endif
 
 static esp_timer_handle_t s_reconnect_timer = NULL;
+static esp_timer_handle_t s_fallback_timer;
+static ESP_EVENT_DEFINE_BASE(ALPHALOC_WIFI_EVENT);
+enum { WIFI_RECONNECT, WIFI_FALLBACK };
 static uint8_t s_sta_retry_count = 0;
 
 static void wifi_cleanup_resources(void) {
@@ -90,13 +93,22 @@ static void wifi_cleanup_resources(void) {
                                  &wifi_event_handler);
     esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                  &wifi_event_handler);
+    esp_event_handler_unregister(ALPHALOC_WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                 &wifi_event_handler);
     s_wifi_handlers_registered = false;
   }
+  // Finish any in-flight event posts before deleting the default event loop.
   if (s_reconnect_timer) {
-    esp_timer_stop(s_reconnect_timer);
+    esp_timer_stop_blocking(s_reconnect_timer, portMAX_DELAY);
     esp_timer_delete(s_reconnect_timer);
     s_reconnect_timer = NULL;
   }
+  if (s_fallback_timer) {
+    esp_timer_stop_blocking(s_fallback_timer, portMAX_DELAY);
+    esp_timer_delete(s_fallback_timer);
+    s_fallback_timer = NULL;
+  }
+  s_fallback_deadline_us = 0;
   // Stop incoming traffic before httpd_stop() waits for pending requests.
   // Otherwise a slow client can keep the server busy indefinitely.
   esp_wifi_stop();
@@ -123,24 +135,50 @@ static void wifi_cleanup_resources(void) {
   atomic_store(&s_address, 0);
 }
 
-static void wifi_reconnect_cb(void *arg) {
-  (void)arg;
-  if (s_started && !s_ap_active) {
-    esp_err_t err = esp_wifi_connect();
+// Serialize reconnects and the switch to the hotspot on the WiFi event task.
+static void wifi_timer_cb(void *arg) {
+  esp_err_t err = esp_event_post(ALPHALOC_WIFI_EVENT, (intptr_t)arg, NULL, 0, 0);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "WiFi timer event not queued: %s", esp_err_to_name(err));
+  }
+}
+
+static void start_fallback_deadline(void) {
+  const int64_t timeout_us = ALPHALOC_WIFI_STA_FALLBACK_TIMEOUT_MS * 1000LL;
+  s_fallback_deadline_us = esp_timer_get_time() + timeout_us;
+  // Repeat only while waiting, in case the event queue was full or AP startup
+  // failed. A disconnect also checks the deadline if the timer is unavailable.
+  if (s_fallback_timer) {
+    esp_err_t err = esp_timer_start_periodic(s_fallback_timer, timeout_us);
     if (err != ESP_OK) {
-      ESP_LOGW(TAG, "WiFi reconnect start failed: %s", esp_err_to_name(err));
+      ESP_LOGW(TAG, "WiFi fallback timer failed: %s", esp_err_to_name(err));
     }
+  }
+}
+
+static void stop_sta_retries(void) {
+  s_fallback_deadline_us = 0;
+  s_sta_retry_count = 0;
+  if (s_fallback_timer) {
+    esp_timer_stop(s_fallback_timer);
+  }
+  if (s_reconnect_timer) {
+    esp_timer_stop(s_reconnect_timer);
   }
 }
 
 static bool start_softap(void) {
   app_config_t cfg;
   if (!config_get_snapshot(s_cfg, &cfg)) {
-    cfg = *s_cfg;
-    config_validate(&cfg);
+    ESP_LOGE(TAG, "Hotspot settings unavailable");
+    return false;
   }
   if (!s_netif_ap) {
     s_netif_ap = esp_netif_create_default_wifi_ap();
+    if (!s_netif_ap) {
+      ESP_LOGE(TAG, "Failed to create AP interface");
+      return false;
+    }
   }
   wifi_config_t wifi_cfg = {0};
   // A full-length SSID occupies all 32 bytes in the driver.
@@ -162,9 +200,15 @@ static bool start_softap(void) {
   err = esp_wifi_set_config(WIFI_IF_AP, &wifi_cfg);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Failed to configure AP: %s", esp_err_to_name(err));
+    // Do not leave the driver serving a hotspot with unknown settings.
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "Failed to restore station mode: %s", esp_err_to_name(err));
+    }
     return false;
   }
   s_ap_active = true;
+  stop_sta_retries();
   esp_netif_ip_info_t ip;
   if (esp_netif_get_ip_info(s_netif_ap, &ip) == ESP_OK) {
     atomic_store(&s_address, ip.ip.addr);
@@ -175,9 +219,32 @@ static bool start_softap(void) {
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data) {
+  (void)arg;
+  if (s_ap_active) {
+    return; // Late station events must not replace the hotspot address.
+  }
   if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
     const ip_event_got_ip_t *got_ip = (const ip_event_got_ip_t *)event_data;
-    atomic_store(&s_address, got_ip->ip_info.ip.addr);
+    if (got_ip->ip_info.ip.addr != 0) {
+      atomic_store(&s_address, got_ip->ip_info.ip.addr);
+      stop_sta_retries();
+    }
+    return;
+  }
+  if (event_base == ALPHALOC_WIFI_EVENT) {
+    if (!s_fallback_deadline_us) {
+      return; // The station already has an address.
+    }
+    if (event_id == WIFI_FALLBACK &&
+        esp_timer_get_time() >= s_fallback_deadline_us) {
+      ESP_LOGW(TAG, "No IP address in time, falling back to AP");
+      start_softap();
+    } else if (event_id == WIFI_RECONNECT && s_sta_retry_count) {
+      esp_err_t err = esp_wifi_connect();
+      if (err != ESP_OK) {
+        ESP_LOGW(TAG, "WiFi reconnect start failed: %s", esp_err_to_name(err));
+      }
+    }
     return;
   }
   if (event_base != WIFI_EVENT) {
@@ -185,8 +252,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
   }
 
   if (event_id == WIFI_EVENT_STA_CONNECTED) {
+    // Association alone does not make the page reachable. Wait for DHCP.
     s_sta_retry_count = 0;
-    s_sta_start_us = 0;
     ESP_LOGI(TAG, "WiFi STA connected");
     return;
   }
@@ -195,20 +262,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     const wifi_event_sta_disconnected_t *disc =
         (const wifi_event_sta_disconnected_t *)event_data;
     unsigned reason = disc ? (unsigned)disc->reason : 0;
-    if (!s_ap_active) {
-      atomic_store(&s_address, 0);
-    }
+    atomic_store(&s_address, 0);
     // A lost connection gets the full time to come back, as at power-on.
-    if (s_sta_start_us == 0) {
-      s_sta_start_us = esp_timer_get_time();
+    if (!s_fallback_deadline_us) {
+      start_fallback_deadline();
     }
-    int64_t elapsed_ms = (esp_timer_get_time() - s_sta_start_us) / 1000;
 
     ESP_LOGW(TAG, "WiFi disconnected, reason=%u", reason);
 
-    if (elapsed_ms >= ALPHALOC_WIFI_STA_FALLBACK_TIMEOUT_MS && !s_ap_active) {
-      ESP_LOGW(TAG, "STA connect timed out, falling back to AP");
-      start_softap();
+    if (esp_timer_get_time() >= s_fallback_deadline_us && start_softap()) {
       return;
     }
 
@@ -216,11 +278,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
       uint64_t delay_us =
           (uint64_t)ALPHALOC_WIFI_RECONNECT_BACKOFF_MS * 1000ULL;
       if (s_sta_retry_count < 5) {
-        delay_us *= (uint64_t)(s_sta_retry_count + 1);
         s_sta_retry_count++;
       }
       esp_timer_stop(s_reconnect_timer);
-      esp_timer_start_once(s_reconnect_timer, delay_us);
+      esp_err_t err = esp_timer_start_once(s_reconnect_timer,
+                                            delay_us * s_sta_retry_count);
+      if (err != ESP_OK) {
+        ESP_LOGW(TAG, "WiFi retry timer failed: %s", esp_err_to_name(err));
+      }
     }
   }
 }
@@ -1252,6 +1317,10 @@ void wifi_web_start(app_config_t *cfg) {
                                      &wifi_event_handler, NULL);
   }
   if (err == ESP_OK) {
+    err = esp_event_handler_register(ALPHALOC_WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                     &wifi_event_handler, NULL);
+  }
+  if (err == ESP_OK) {
     s_netif_sta = esp_netif_create_default_wifi_sta();
     s_netif = s_netif_sta;
     wifi_init_config_t cfg_init = WIFI_INIT_CONFIG_DEFAULT();
@@ -1263,15 +1332,20 @@ void wifi_web_start(app_config_t *cfg) {
     return;
   }
 
-  const esp_timer_create_args_t reconnect_timer_args = {
-      .callback = wifi_reconnect_cb,
-      .arg = NULL,
+  esp_timer_create_args_t timer_args = {
+      .callback = wifi_timer_cb,
+      .arg = (void *)WIFI_RECONNECT,
       .dispatch_method = ESP_TIMER_TASK,
       .name = "wifi_reconnect",
       .skip_unhandled_events = true,
   };
-  if (esp_timer_create(&reconnect_timer_args, &s_reconnect_timer) != ESP_OK) {
+  if (esp_timer_create(&timer_args, &s_reconnect_timer) != ESP_OK) {
     ESP_LOGW(TAG, "Failed to create WiFi reconnect timer");
+  }
+  timer_args.arg = (void *)WIFI_FALLBACK;
+  timer_args.name = "wifi_fallback";
+  if (esp_timer_create(&timer_args, &s_fallback_timer) != ESP_OK) {
+    ESP_LOGW(TAG, "Failed to create WiFi fallback timer");
   }
 
   app_config_t cfg_snapshot;
@@ -1317,8 +1391,8 @@ void wifi_web_start(app_config_t *cfg) {
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "Failed to enable WiFi power save: %s", esp_err_to_name(err));
   }
-  s_sta_start_us = esp_timer_get_time();
   if (!s_ap_active) {
+    start_fallback_deadline();
     err = esp_wifi_connect();
     if (err != ESP_OK) {
       ESP_LOGW(TAG, "WiFi connect start failed: %s", esp_err_to_name(err));

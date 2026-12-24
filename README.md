@@ -252,9 +252,10 @@ its IP address via DHCP. No network is set by default. Earlier versions used
 `WiFi` / `changeme`; devices still using that switch to no network, unless the
 build sets `ALPHALOC_DEFAULT_WIFI_SSID`.
 
-Without a network, or if it can't connect within about 15 seconds, at power-on or
-after losing the connection, it starts an access point itself and keeps it until
-WiFi switches off:
+Without a configured network, AlphaLoc starts its hotspot immediately.
+Otherwise it waits about 15 seconds for an IP address at startup or after losing
+the connection. If no address arrives, it starts its hotspot and keeps it on
+until WiFi switches off.
 
 - **SSID**: `AlphaLoc`
 - **Password**: generated on first boot, see below
