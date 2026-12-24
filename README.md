@@ -220,7 +220,7 @@ remains open.
 | **DST Offset** | Daylight Savings Time offset in minutes. Only used with manual offsets. | `0` |
 | **WiFi SSID/Pass** | Network name and password on the web page. Credentials for connecting to your home WiFi. Without a network, the hotspot starts right away. | (Empty) |
 | **AP SSID/Pass** | Hotspot name and password on the web page. Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
-| **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 5 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
+| **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 15 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
 | **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on or a long button press, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
 | **Display timeout** | Seconds after the last status change before the display turns off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `30` |
@@ -496,7 +496,7 @@ a fix, when the camera focuses, and at the **Send Interval**:
 - **Advanced → Bluetooth scan duty cycle** controls how much time AlphaLoc spends listening while searching. Choose 30%, 60%, 80%, 90% (default) or 100% for continuous scanning. Higher values favor faster discovery and use more power. Saving applies the setting on the next scan round without a restart.
 - **Camera Name Prefix**: Limits connection to new cameras whose name starts with this text (Default: empty, any camera). Already paired cameras always connect.
 - **Time Zone**: Used with GPS time to send the camera the current UTC and daylight saving offsets. Fixed offsets in minutes can be set instead.
-- **Max GPS Age**: How long to keep sending the last known location if GPS signal is lost. Allowed are 5 to 3600 seconds (Default: 300). Reused locations are sent with their fix date/time advanced by the time elapsed since the fix. While the last position is held, the GPS LED is yellow and the display shows `GPS HOLD`.
+- **Max GPS Age** controls how long to keep sending the last known location if GPS signal is lost. The range is 15 to 3600 seconds, with a default of 300. AlphaLoc raises older settings below 15 seconds to 15 when it loads them. Reused locations are sent with their fix date/time advanced by the time elapsed since the fix. While the last position is held, the GPS LED is yellow and the display shows `GPS HOLD`.
 
 ## Building
 

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "config.h"
 #include "nmea_gsa.h"
 
 // GPS counts weeks modulo 1024. Older receivers can report a date 1024 weeks in
@@ -25,6 +26,9 @@
 // A weak fix replaces a good position only after this time. Keep it short: when
 // moving, an old position is soon worse than a weak fix.
 #define GOOD_FIX_HOLD_US 10000000LL
+// Allow two seconds for the next fix to arrive after the hold ends.
+_Static_assert(GOOD_FIX_HOLD_US + 2000000LL <= MAX_GPS_AGE_MIN_S * 1000000LL,
+               "Max GPS Age must cover the good fix hold and the next fix");
 // Without an RMC sentence for this long, the receiver is taken to be silent.
 #define GPS_DATA_TIMEOUT_US 5000000LL
 // A fix this recent fits every Max GPS Age setting (MAX_GPS_AGE_MIN_S).

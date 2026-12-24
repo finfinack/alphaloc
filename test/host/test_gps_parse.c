@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "config.h"
 #include "gps_parse.h"
 
 static int s_failures;
@@ -293,16 +294,20 @@ static void test_first_sendable_position(void) {
   check("steady RMC waits for GGA", !rmc(3, 3));
   check("no repeat notification", !gga(3, 1, 8));
 
-  // A good position held for ten seconds can exceed the configured max age.
+  // The held position stays usable even at the shortest Max GPS Age.
   start();
   gga(1, 1, 8);
   rmc(1, 1);
   s_now += 6 * s;
-  gga(7, 1, 3);
-  check("lock after a gap reported", rmc(7, 2));
-  check_state("held after a gap", true, true, 1, 6 * s);
-  check("held position expired", !gps_fix_usable(&s_state.fix, s_now, 5));
-  s_now += 4 * s;
+  for (int age = 6; age < 10; ++age) {
+    gga(age + 1, 1, 3);
+    check("lock reported only on return from gap",
+          rmc(age + 1, 2) == (age == 6));
+    check_state("held after a gap", true, true, 1, age * s);
+    check("held position usable at minimum age limit",
+          gps_fix_usable(&s_state.fix, s_now, MAX_GPS_AGE_MIN_S));
+    s_now += s;
+  }
   gga(11, 1, 3);
   check("position after hold reported", rmc(11, 3));
   check_state("after hold", true, true, 3, 0);

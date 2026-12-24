@@ -11,7 +11,8 @@
 
 #define GPS_INTERVAL_MIN_MS 1000U
 #define GPS_INTERVAL_MAX_MS 60000U
-#define MAX_GPS_AGE_MIN_S 5U
+// Keep a good fix usable while gps_parse.c holds it against weaker fixes.
+#define MAX_GPS_AGE_MIN_S 15U
 // A held position is sent as if current, so keep it to hours at most.
 #define MAX_GPS_AGE_MAX_S 3600U
 // A shorter window could close before anyone can connect, and without a window
