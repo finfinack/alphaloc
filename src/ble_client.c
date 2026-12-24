@@ -162,6 +162,10 @@ static struct {
   bool writes_rejected;
   bool dd01_started;
 } s_location_state;
+// Host task only. Long writes share the camera's prepare queue, so only one
+// location can be outstanding, even across a change of linking state.
+static bool s_loc_write_in_flight;
+static uint32_t s_loc_write_generation;
 static int64_t s_last_dd21_attempt_us;
 static int64_t s_last_security_attempt_us;
 static int64_t s_last_disc_attempt_us;
@@ -396,6 +400,7 @@ static void reset_camera_setup_state(void) {
   s_location_enabled = false;
   s_loc_enable_in_flight = false;
   s_loc_enable_generation++;
+  s_loc_write_in_flight = false;
   s_dd21_retry = 0;
   s_dd21_ready = false;
   s_dd21_pending = false;
@@ -654,6 +659,7 @@ static void reconnect_camera_discovery(void) {
     s_location_enabled = false;
     s_loc_enable_in_flight = false;
     s_loc_enable_generation++;
+    s_loc_write_in_flight = false;
     publish_camera_status(true);
     if (s_dsc_retry_initialized) {
       ble_npl_callout_stop(&s_dsc_retry_callout);
@@ -1674,16 +1680,23 @@ static void handle_dd01_notification(const struct os_mbuf *om) {
   }
 }
 
-static int location_write_cb(uint16_t conn_handle,
-                             const struct ble_gatt_error *error,
-                             struct ble_gatt_attr *attr, void *arg) {
-  (void)attr;
-  // After a disconnect or a new enable attempt this answer no longer counts.
-  if (!client_active() || conn_handle != s_handles.conn_handle ||
-      !s_location_enabled || (uintptr_t)arg != s_loc_enable_generation ||
-      error->status == BLE_HS_ENOTCONN) {
-    return 0;
+// A direct queue put could block the host task if its queue is full.
+// The caller claims the wakeup under s_client_lock before arming the timer.
+static bool schedule_location_send(void) {
+  int rc = ble_npl_callout_reset(&s_location_callout,
+                                ble_npl_time_ms_to_ticks32(1));
+  if (rc != 0) {
+    portENTER_CRITICAL(&s_client_lock);
+    s_client.pending = false;
+    s_client.wakeup_pending = false;
+    portEXIT_CRITICAL(&s_client_lock);
+    ESP_LOGW(TAG, "Location send scheduling failed: %d", rc);
+    return false;
   }
+  return true;
+}
+
+static void location_write_result(const struct ble_gatt_error *error) {
   if (error->status == 0) {
     portENTER_CRITICAL(&s_client_lock);
     s_client.last_accept_us = esp_timer_get_time();
@@ -1695,7 +1708,7 @@ static int location_write_cb(uint16_t conn_handle,
       publish_camera_status(false);
     }
     subscribe_after_location();
-    return 0;
+    return;
   }
   bool refused = location_refused(error->status);
   if (refused) {
@@ -1707,6 +1720,36 @@ static int location_write_cb(uint16_t conn_handle,
            error->status, s_location_state.write_failures);
   if (s_location_state.write_failures >= LOCATION_WRITE_FAILURES_MAX) {
     suspend_location(refused);
+  }
+}
+
+static int location_write_cb(uint16_t conn_handle,
+                             const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg) {
+  (void)attr;
+  if (!s_loc_write_in_flight || conn_handle != s_handles.conn_handle ||
+      (uintptr_t)arg != s_loc_write_generation) {
+    return 0;
+  }
+  // An old enable's answer still releases its write, but cannot change the
+  // current link status. A refusal clears the mailbox before we check it.
+  if (client_active() && s_location_enabled &&
+      s_loc_write_generation == s_loc_enable_generation &&
+      error->status != BLE_HS_ENOTCONN) {
+    location_write_result(error);
+  }
+  s_loc_write_in_flight = false;
+  if (error->status == BLE_HS_ENOTCONN) {
+    return 0;
+  }
+  portENTER_CRITICAL(&s_client_lock);
+  bool wakeup = s_client.pending && !s_client.wakeup_pending;
+  if (wakeup) {
+    s_client.wakeup_pending = true;
+  }
+  portEXIT_CRITICAL(&s_client_lock);
+  if (wakeup) {
+    schedule_location_send();
   }
   return 0;
 }
@@ -1805,8 +1848,11 @@ static bool send_location_on_host(const gps_fix_t *fix) {
         (unsigned)payload_len);
   if (rc != 0) {
     ESP_LOGW(TAG, "Location write start failed: %d", rc);
+    return false;
   }
-  return rc == 0;
+  s_loc_write_generation = s_loc_enable_generation;
+  s_loc_write_in_flight = true;
+  return true;
 }
 
 static void location_send_cb(struct ble_npl_event *event) {
@@ -1814,13 +1860,15 @@ static void location_send_cb(struct ble_npl_event *event) {
   gps_fix_t fix;
   portENTER_CRITICAL(&s_client_lock);
   bool pending = s_client.active && s_client.ready && s_client.pending;
-  if (pending) {
+  bool send = pending && !s_loc_write_in_flight;
+  if (send) {
     fix = s_client.fix;
   }
-  s_client.pending = false;
+  // Keep only the newest fix while the previous write awaits its answer.
+  s_client.pending = pending && s_loc_write_in_flight;
   s_client.wakeup_pending = false;
   portEXIT_CRITICAL(&s_client_lock);
-  if (pending) {
+  if (send) {
     send_location_on_host(&fix);
   }
 }
@@ -1840,21 +1888,7 @@ bool ble_client_send_location(const gps_fix_t *fix) {
   bool wakeup = !s_client.wakeup_pending;
   s_client.wakeup_pending = true;
   portEXIT_CRITICAL(&s_client_lock);
-  if (wakeup) {
-    // The timer posts a persistent event to the host queue. Direct queue put
-    // can block a host-task producer (the focus callback) if that queue is full.
-    int rc = ble_npl_callout_reset(&s_location_callout,
-                                  ble_npl_time_ms_to_ticks32(1));
-    if (rc != 0) {
-      portENTER_CRITICAL(&s_client_lock);
-      s_client.pending = false;
-      s_client.wakeup_pending = false;
-      portEXIT_CRITICAL(&s_client_lock);
-      ESP_LOGW(TAG, "Location send scheduling failed: %d", rc);
-      return false;
-    }
-  }
-  return true;
+  return !wakeup || schedule_location_send();
 }
 
 bool ble_client_is_connected(void) {
@@ -2014,6 +2048,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       s_location_enabled = false;
       s_loc_enable_in_flight = false;
       s_loc_enable_generation++;
+      s_loc_write_in_flight = false;
       s_dd21_retry = 0;
       s_dd21_ready = false;
       s_dd21_pending = false;
@@ -2290,6 +2325,7 @@ void ble_client_init(const app_config_t *cfg) {
   s_location_enabled = false;
   s_loc_enable_in_flight = false;
   s_loc_enable_generation++;
+  s_loc_write_in_flight = false;
   s_dd21_ready = false;
   s_dd21_pending = false;
   s_encrypted = false;

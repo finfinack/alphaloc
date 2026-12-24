@@ -3,8 +3,7 @@
 //
 // Drives src/ble_client.c through a fake NimBLE host. The test sets the time,
 // fires the timers and delivers the events that a camera or the Bluetooth
-// controller would cause. The fake does not answer GATT requests, so a camera
-// link never gets past the start of discovery here.
+// controller would cause. The location tests also simulate GATT responses.
 
 #include <assert.h>
 #include <stdio.h>
@@ -328,8 +327,136 @@ int ble_hs_adv_parse_fields(struct ble_hs_adv_fields *fields,
   return 0;
 }
 
-// The GATT client: requests are accepted and never answered. A test can answer
-// the MTU request through s_host.mtu_cb.
+// The send tests opt into a camera by setting its MTU. Other tests drive the
+// MTU callback by hand and leave discovery unanswered.
+enum {
+  LOC = 10, DD01 = 12, DD11 = 15, DD21 = 17, DD30 = 19, DD31 = 21,
+  REMOTE = 30, FF02 = 32,
+};
+
+typedef struct {
+  enum { SERVICE, CHARS, DESCRIPTORS, READ, WRITE } kind;
+  uint16_t handle;
+  union {
+    ble_gatt_disc_svc_fn *service;
+    ble_gatt_chr_fn *chr;
+    ble_gatt_dsc_fn *dsc;
+    ble_gatt_attr_fn *attr;
+  };
+  void *arg;
+  unsigned rounds;
+} request_t;
+
+static struct {
+  uint16_t mtu;
+  bool silent;
+  int start_rc;
+  int writes, long_writes, outstanding, peak, full, disconnects;
+  uint8_t last_second;
+  request_t queue[4]; // CONFIG_BT_NIMBLE_GATT_MAX_PROCS
+  size_t count;
+  struct ble_npl_callout reply;
+} s_camera;
+
+static void link_lost(void);
+
+// One ATT request at a time, with a 60 ms round trip. Count whole procedures
+// separately so that overlap is visible even though replies are serialized.
+static void schedule_reply(void) {
+  if (s_camera.count > 0 && !s_camera.reply.armed) {
+    unsigned ms = s_camera.silent ? 30000 : 60 * s_camera.queue[0].rounds;
+    ble_npl_callout_reset(&s_camera.reply, ms);
+  }
+}
+
+static int enqueue(request_t request) {
+  if (!s_camera.mtu) {
+    return 0;
+  }
+  if (s_camera.count == sizeof(s_camera.queue) / sizeof(s_camera.queue[0])) {
+    s_camera.full++;
+    return BLE_HS_ENOMEM;
+  }
+  if (!request.rounds) {
+    request.rounds = 1;
+  }
+  s_camera.queue[s_camera.count++] = request;
+  schedule_reply();
+  return 0;
+}
+
+static void characteristic(request_t req, uint16_t handle, uint16_t uuid) {
+  struct ble_gatt_error ok = {0};
+  struct ble_gatt_chr chr = {
+      .def_handle = handle - 1, .val_handle = handle,
+      .uuid.u16 = {.u.type = BLE_UUID_TYPE_16, .value = uuid}};
+  req.chr(CONN, &ok, &chr, req.arg);
+}
+
+static void finish_request(int status) {
+  assert(s_camera.count > 0);
+  request_t req = s_camera.queue[0];
+  memmove(s_camera.queue, s_camera.queue + 1,
+          --s_camera.count * sizeof(request_t));
+  struct ble_gatt_error ok = {0};
+  struct ble_gatt_error end = {.status = status ? status : BLE_HS_EDONE};
+  switch (req.kind) {
+  case SERVICE:
+    if (!status) {
+      struct ble_gatt_svc svc = {.start_handle = req.handle,
+                                 .end_handle = req.handle + 12};
+      req.service(CONN, &ok, &svc, req.arg);
+    }
+    req.service(CONN, &end, NULL, req.arg);
+    break;
+  case CHARS:
+    if (!status && req.handle == LOC) {
+      characteristic(req, DD01, 0xDD01);
+      characteristic(req, DD11, 0xDD11);
+      characteristic(req, DD21, 0xDD21);
+      characteristic(req, DD30, 0xDD30);
+      characteristic(req, DD31, 0xDD31);
+    } else if (!status && req.handle == REMOTE) {
+      characteristic(req, FF02, 0xFF02);
+    }
+    req.chr(CONN, &end, NULL, req.arg);
+    break;
+  case DESCRIPTORS:
+    if (!status) {
+      struct ble_gatt_dsc dsc = {
+          .handle = req.handle + 1,
+          .uuid.u16 = {.u.type = BLE_UUID_TYPE_16,
+                       .value = BLE_GATT_DSC_CLT_CFG_UUID16}};
+      req.dsc(CONN, &ok, req.handle, &dsc, req.arg);
+    }
+    req.dsc(CONN, &end, req.handle, NULL, req.arg);
+    break;
+  case READ:
+  case WRITE: {
+    uint8_t flags[] = {1, 0, 0, 0, 2};
+    struct os_mbuf om = {.om_data = flags, .om_len = sizeof(flags)};
+    struct ble_gatt_attr attr = {.handle = req.handle, .om = &om};
+    if (req.handle == DD11) {
+      s_camera.outstanding--;
+    }
+    struct ble_gatt_error result = {.status = status};
+    req.attr(CONN, &result, &attr, req.arg);
+    break;
+  }
+  }
+}
+
+static void camera_reply(struct ble_npl_event *event) {
+  (void)event;
+  if (s_camera.silent) {
+    finish_request(BLE_HS_ETIMEOUT);
+    link_lost();
+    return;
+  }
+  finish_request(0);
+  schedule_reply();
+}
+
 int ble_gattc_exchange_mtu(uint16_t conn_handle, ble_gatt_mtu_fn *cb,
                            void *cb_arg) {
   (void)conn_handle;
@@ -349,71 +476,82 @@ int ble_gattc_disc_all_svcs(uint16_t conn_handle, ble_gatt_disc_svc_fn *cb,
 int ble_gattc_disc_svc_by_uuid(uint16_t conn_handle, const ble_uuid_t *uuid,
                                ble_gatt_disc_svc_fn *cb, void *cb_arg) {
   (void)conn_handle;
-  (void)uuid;
-  (void)cb;
-  (void)cb_arg;
   s_host.svc_discoveries++;
-  return s_host.svc_rc;
+  if (s_host.svc_rc) {
+    return s_host.svc_rc;
+  }
+  assert(uuid->type == BLE_UUID_TYPE_128);
+  const ble_uuid128_t *sony = (const ble_uuid128_t *)uuid;
+  uint16_t handle = sony->value[13] == 0xDD ? LOC : REMOTE;
+  return enqueue((request_t){.kind = SERVICE, .handle = handle,
+                             .service = cb, .arg = cb_arg});
 }
 
 int ble_gattc_disc_all_chrs(uint16_t conn_handle, uint16_t start_handle,
                             uint16_t end_handle, ble_gatt_chr_fn *cb,
                             void *cb_arg) {
   (void)conn_handle;
-  (void)start_handle;
-  (void)end_handle;
-  (void)cb;
-  (void)cb_arg;
-  return 0;
+  assert(end_handle > start_handle);
+  return enqueue((request_t){.kind = CHARS, .handle = start_handle,
+                             .chr = cb, .arg = cb_arg});
 }
 
 int ble_gattc_disc_all_dscs(uint16_t conn_handle, uint16_t start_handle,
                             uint16_t end_handle, ble_gatt_dsc_fn *cb,
                             void *cb_arg) {
   (void)conn_handle;
-  (void)start_handle;
-  (void)end_handle;
-  (void)cb;
-  (void)cb_arg;
-  return 0;
+  assert(end_handle > start_handle);
+  return enqueue((request_t){.kind = DESCRIPTORS, .handle = start_handle,
+                             .dsc = cb, .arg = cb_arg});
 }
 
 int ble_gattc_read(uint16_t conn_handle, uint16_t attr_handle,
                    ble_gatt_attr_fn *cb, void *cb_arg) {
   (void)conn_handle;
-  (void)attr_handle;
-  (void)cb;
-  (void)cb_arg;
-  return 0;
+  return enqueue((request_t){.kind = READ, .handle = attr_handle,
+                             .attr = cb, .arg = cb_arg});
+}
+
+static int camera_write(uint16_t handle, const uint8_t *data, uint16_t len,
+                        ble_gatt_attr_fn *cb, void *arg, bool long_write) {
+  if (handle == DD11 && s_camera.start_rc) {
+    return s_camera.start_rc;
+  }
+  // Prepare writes carry MTU - 5 bytes, followed by one Execute Write.
+  unsigned part = s_camera.mtu - 5;
+  unsigned rounds = long_write ? (len + part - 1) / part + 1 : 1;
+  int rc = enqueue((request_t){.kind = WRITE, .handle = handle, .attr = cb,
+                               .arg = arg, .rounds = rounds});
+  if (rc == 0 && handle == DD11) {
+    assert(len > 25);
+    s_camera.last_second = data[25];
+    s_camera.writes++;
+    s_camera.long_writes += long_write;
+    if (++s_camera.outstanding > s_camera.peak) {
+      s_camera.peak = s_camera.outstanding;
+    }
+  }
+  return rc;
 }
 
 int ble_gattc_write_flat(uint16_t conn_handle, uint16_t attr_handle,
                          const void *data, uint16_t data_len,
                          ble_gatt_attr_fn *cb, void *cb_arg) {
   (void)conn_handle;
-  (void)attr_handle;
-  (void)data;
-  (void)data_len;
-  (void)cb;
-  (void)cb_arg;
-  return 0;
+  return camera_write(attr_handle, data, data_len, cb, cb_arg, false);
 }
 
 int ble_gattc_write_long(uint16_t conn_handle, uint16_t attr_handle,
                          uint16_t offset, struct os_mbuf *om,
                          ble_gatt_attr_fn *cb, void *cb_arg) {
   (void)conn_handle;
-  (void)attr_handle;
-  (void)offset;
-  (void)om;
-  (void)cb;
-  (void)cb_arg;
-  return 0;
+  assert(offset == 0);
+  return camera_write(attr_handle, om->om_data, om->om_len, cb, cb_arg, true);
 }
 
 uint16_t ble_att_mtu(uint16_t conn_handle) {
   (void)conn_handle;
-  return 256;
+  return s_camera.mtu ? s_camera.mtu : 256;
 }
 
 int ble_uuid_cmp(const ble_uuid_t *a, const ble_uuid_t *b) {
@@ -511,6 +649,11 @@ void nimble_port_freertos_init(void (*host_task)(void *param)) {
 // ---- What the camera and the controller do ----
 
 static void link_lost(void) {
+  s_camera.disconnects++;
+  while (s_camera.count) {
+    finish_request(BLE_HS_ENOTCONN);
+  }
+  ble_npl_callout_stop(&s_camera.reply);
   struct ble_gap_event event = {.type = BLE_GAP_EVENT_DISCONNECT};
   fill_conn_desc(&event.disconnect.conn);
   event.disconnect.reason = BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO);
@@ -607,6 +750,8 @@ static void add_bond(const ble_addr_t *addr) {
 // Starts AlphaLoc anew, with the camera paired and the pairing window closed.
 static void boot(bool synced) {
   memset(&s_host, 0, sizeof(s_host));
+  memset(&s_camera, 0, sizeof(s_camera));
+  ble_client_set_focus_callback(NULL, NULL);
   s_host.synced = synced;
   add_bond(&CAMERA);
   for (size_t i = 0; i < s_callout_count; ++i) {
@@ -668,14 +813,14 @@ static void encryption_result(int status) {
 }
 
 // The camera answers the MTU request, so setup goes on to the discovery of its
-// services. The fake never answers that, so setup does not complete.
+// services. Only the location tests answer discovery requests.
 static void mtu_answered(void) {
   struct ble_gatt_error ok = {.status = 0};
   if (!s_host.mtu_cb) {
     check("MTU exchange started", false);
     return;
   }
-  s_host.mtu_cb(CONN, &ok, 185, s_host.mtu_arg);
+  s_host.mtu_cb(CONN, &ok, ble_att_mtu(CONN), s_host.mtu_arg);
 }
 
 // ---- Tests ----
@@ -1013,6 +1158,139 @@ static void test_loss_per_camera(void) {
   check("unpaired camera can try again", stranger_advert());
 }
 
+// ---- Location delivery ----
+
+static gps_fix_t s_fix;
+
+static void send_fix(void *ctx) {
+  (void)ctx;
+  s_fix.last_fix_time_us = s_now;
+  if (s_fix.valid) {
+    ble_client_send_location(&s_fix);
+  }
+}
+
+static void connect_camera(void) {
+  check("camera selected", camera_advert());
+  connected();
+  encryption_result(0);
+  mtu_answered();
+  run_for(2 * SECOND);
+  check("first location delivered", ble_client_location_delivered());
+}
+
+static void start_camera(uint16_t mtu) {
+  boot(true);
+  s_camera.mtu = mtu;
+  assert(ble_npl_callout_init(&s_camera.reply, NULL, camera_reply, NULL) == 0);
+  s_fix = (gps_fix_t){.valid = true, .time_valid = true,
+                      .year = 2026, .month = 12, .day = 24};
+  ble_client_set_focus_callback(send_fix, NULL);
+  connect_camera();
+  check("one initial write", s_camera.writes == 1);
+  check("write type matches MTU", s_camera.long_writes == (mtu == 23));
+}
+
+static void notify(uint16_t handle, uint8_t *data, uint16_t len) {
+  struct os_mbuf om = {.om_data = data, .om_len = len};
+  struct ble_gap_event event = {.type = BLE_GAP_EVENT_NOTIFY_RX};
+  event.notify_rx.conn_handle = CONN;
+  event.notify_rx.attr_handle = handle;
+  event.notify_rx.om = &om;
+  deliver(&event);
+}
+
+static void focus(void) {
+  uint8_t data[] = {0x02, 0x3F, 0x20};
+  notify(FF02, data, sizeof(data));
+}
+
+static void linking(bool on) {
+  uint8_t data[] = {0x03, 0x01, 0x02, on};
+  notify(DD01, data, sizeof(data));
+}
+
+static void test_location_queue(uint16_t mtu) {
+  start_camera(mtu);
+  send_fix(NULL);
+  run_for(10000);
+  s_fix.second = 1;
+  focus();
+  run_for(10000);
+  check("focus waits for the periodic write", s_camera.writes == 2);
+  s_fix.second = 2;
+  focus();
+  run_for(SECOND);
+  check("only the latest waiting position is sent",
+        s_camera.writes == 3 && s_camera.last_second == 2);
+  for (int i = 0; i < 6; i++) {
+    focus();
+    run_for(20000);
+  }
+  run_for(SECOND);
+  check("burst serialized", s_camera.peak == 1 && !s_camera.outstanding);
+  check("no procedure exhaustion", !s_camera.full);
+
+  int before = s_camera.writes;
+  s_camera.start_rc = BLE_HS_ENOMEM;
+  send_fix(NULL);
+  run_for(10000);
+  s_camera.start_rc = 0;
+  send_fix(NULL);
+  run_for(SECOND);
+  check("failed start releases sender", s_camera.writes == before + 1);
+
+  send_fix(NULL);
+  run_for(10000);
+  s_fix.last_fix_time_us = s_now - s_cfg.max_gps_age_s * SECOND + 20000;
+  check("nearly expired fix queued", ble_client_send_location(&s_fix));
+  run_for(SECOND);
+  check("age checked again after waiting", s_camera.writes == before + 2);
+}
+
+static void test_camera_stall(uint16_t mtu) {
+  start_camera(mtu);
+  s_camera.silent = true;
+  for (int i = 0; i < 7; i++) {
+    send_fix(NULL);
+    run_for(5 * SECOND);
+  }
+  check("stalled camera holds one write",
+        s_camera.peak == 1 && s_camera.writes == 2 && !s_camera.full);
+  check("stack timeout ends link once",
+        s_camera.disconnects == 1 && s_host.terminates == 0);
+  s_camera.silent = false;
+  connect_camera();
+}
+
+static void test_interrupted_write(void) {
+  start_camera(23);
+  send_fix(NULL);
+  run_for(10000);
+  focus();
+  run_for(10000);
+  link_lost();
+  connect_camera();
+
+  send_fix(NULL);
+  run_for(10000);
+  uint8_t changed[] = {1, 0, 0xFF, 0xFF};
+  notify(3, changed, sizeof(changed));
+  check("service change ends link", s_host.terminating);
+  link_lost();
+  connect_camera();
+
+  int before = s_camera.writes;
+  send_fix(NULL);
+  run_for(10000);
+  linking(false);
+  linking(true);
+  run_for(2 * SECOND);
+  check("linking resumes after interrupted write",
+        s_camera.writes == before + 2 && ble_client_location_delivered());
+  check("long writes never overlap", s_camera.peak == 1);
+}
+
 int main(void) {
   test_adverts();
   test_scan_rounds();
@@ -1031,6 +1309,11 @@ int main(void) {
   test_identity_address();
   test_encryption_reported_but_off();
   test_all_zero_address();
+  test_location_queue(23);
+  test_location_queue(256);
+  test_camera_stall(23);
+  test_camera_stall(256);
+  test_interrupted_write();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;
 }

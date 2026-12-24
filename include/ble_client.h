@@ -30,7 +30,8 @@ void ble_client_set_pairing_window(bool open);
 // request could not be queued.
 bool ble_client_forget_cameras(void);
 // True means accepted for host-task dispatch, not delivered to the camera.
-// A newer fix replaces any update still pending. Disconnect/setup reset drops it.
+// While a write is outstanding only the newest fix waits for its answer.
+// Disconnect or setup reset discards that pending fix.
 bool ble_client_send_location(const gps_fix_t *fix);
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg);
 
