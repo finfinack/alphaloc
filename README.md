@@ -6,7 +6,7 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 
 - **Automatic Geotagging**: Sends GPS coordinates (latitude, longitude, time) to the camera.
 - **BLE Connection**: Emulates a smartphone location provider for Sony cameras.
-- **Web Configuration** — Change settings over WiFi on your network or AlphaLoc's hotspot. All supplied builds disable configuration over BLE.
+- **Web Configuration** — Change settings over WiFi on your network or AlphaLoc's hotspot.
 - **Status Indicators**: NeoPixel (RGB LED) feedback for Camera connection, GPS fix, Battery, and WiFi status.
 - **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED, or an Adafruit OLED FeatherWing.
 - **Optional Track Log**: Records where you were and exports it as a GPX file. Off by default.
@@ -197,11 +197,9 @@ nothing; button B shares its pin with the LED.
 
 ### 6. Configuration
 
-> **Security warning** — Keep BLE configuration disabled. With `ALPHALOC_BLE_CONFIG=1`, anyone nearby can change settings during the configuration window without authentication. They can replace passwords without reading them, including the hotspot password that protects the track log. Camera pairing and location sharing work with this service disabled.
-
 AlphaLoc opens a **Configuration Window** (default 5 minutes) when you power it on, press RESET, wake it with BOOT, or restart it from the web interface. After a crash, watchdog reset, or brown-out, the window stays closed. You can open it by holding a [button](#5-buttons) for 3 seconds.
 
-During the window, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. Any device nearby that poses as a Sony camera can pair too, so keep the window short.
+During the window, you can change settings on the WiFi web page and pair more cameras over Bluetooth. Any device nearby that poses as a Sony camera can pair too, so keep the window short.
 
 A visible browser tab keeps WiFi on after the window closes. Pairing ends on time. To pair another camera while the page is open, hold the button for 3 seconds again. The new pairing window lasts for the configured time, subject to the one-hour limit on the whole WiFi session.
 
@@ -217,11 +215,11 @@ A visible browser tab keeps WiFi on after the window closes. Pairing ends on tim
 | **WiFi SSID/Pass** | Network name and password on the web page. Credentials for connecting to your home WiFi. Without a network, the hotspot starts right away. | (Empty) |
 | **AP SSID/Pass** | Hotspot name and password on the web page. Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 15 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
-| **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. Web interface only. | `5` |
-| **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on or a long button press, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. Web interface only. | `300` |
-| **Display timeout** | Seconds after the last status change before the display turns off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Web interface only, in builds with a display. | `30` |
-| **Record Positions** | Switches the [track log](#7-track-log) on. Needs a hotspot password. Web interface only. | Off |
-| **Delete Positions After** | How long (days) the track log keeps positions, 1 to 90. Web interface only. | `7` |
+| **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. | `5` |
+| **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on or a long button press, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. | `300` |
+| **Display timeout** | Seconds after the last status change before the display turns off, up to 3600. `0` keeps it on, which can cause burn-in. Applies without a restart. Only available in builds with a display. | `30` |
+| **Record Positions** | Switches the [track log](#7-track-log) on. Needs a hotspot password. | Off |
+| **Delete Positions After** | How long (days) the track log keeps positions, 1 to 90. | `7` |
 
 Network and hotspot names can each use up to 32 bytes. Some characters, such
 as ü, use more than one byte. Leaving a name blank keeps the existing name.
@@ -245,7 +243,7 @@ When updating from a version without the time zone setting, saved TZ and DST
 offsets other than `60`/`60` (the old default) are kept as manual offsets.
 Select your time zone once to get automatic daylight saving.
 
-#### Method A: WiFi Web Interface
+#### WiFi Web Interface
 
 If a WiFi network is set, AlphaLoc tries to connect to it as a client and gets
 its IP address via DHCP. No network is set by default. Earlier versions used
@@ -276,36 +274,6 @@ are in use. When all are used, a new camera cannot pair. **Forget all** removes
 every pairing. Delete AlphaLoc on each camera, then pair each camera again.
 
 All supplied builds enable the web page (`ALPHALOC_WIFI_WEB=1` in `platformio.ini`).
-
-#### Method B: BLE Configuration (disabled by default)
-
-Only custom builds with `ALPHALOC_BLE_CONFIG=1` offer this service. It uses a
-separate connection from the camera. Connecting a camera can interrupt
-advertising, and a BLE write can delay camera communication or overwrite
-a simultaneous save from the web page.
-
-**Service UUID**: `A17E0001-1F4A-4F5B-9E5A-7B79D5B4F0B1`
-
-The service answers only during the config window and only to the app connected
-to it. When the window closes, the connection ends. Passwords can be written but
-not read.
-
-| Characteristic Name | UUID (`A17Exxxx-1F4A-4F5B-9E5A-7B79D5B4F0B1`) | R/W | Type (Over BLE) | Description |
-| ------------------- | --------------------- | --- | --------------- | ----------- |
-| Camera Name Prefix  | `A17E0002`         | R/W | String          | Camera name identifier |
-| Camera MAC Prefix   | `A17E0003`         | R/W | String          | MAC address filter |
-| Timezone Offset     | `A17E0004`         | R/W | String (Int)    | Minutes from UTC. Writing switches to manual offsets |
-| DST Offset          | `A17E0005`         | R/W | String (Int)    | Daylight Savings offset (minutes). Writing switches to manual offsets |
-| Wifi SSID           | `A17E0007`         | R/W | String          | Station SSID |
-| Wifi Password       | `A17E0008`         | W   | String          | Station Password |
-| AP SSID             | `A17E0009`         | R/W | String          | Access Point SSID |
-| AP Password         | `A17E000A`         | W   | String          | Access Point Password |
-| Max GPS Age         | `A17E000B`         | R/W | String (Int)    | Max age of GPS lock in seconds |
-| GPS Lock            | `A17E000C`         | R   | String (0/1)    | 1 when GPS lock is valid |
-| GPS Satellites      | `A17E000D`         | R   | String (Int)    | Satellites in use (from GGA) |
-| GPS Constellations  | `A17E000E`         | R   | String (Int)    | Systems used for the position. Bitmask: 1=GPS, 2=GLONASS, 4=Galileo, 8=BeiDou |
-| Camera Connected    | `A17E000F`         | R   | String (0/1)    | BLE camera link active |
-| Camera Bonded       | `A17E0010`         | R   | String (0/1)    | Link bonded (after pairing) |
 
 #### Build-Time Secrets (Recommended)
 
@@ -540,7 +508,6 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | Flag | Description | Default |
 |------|-------------|---------|
 | `ALPHALOC_WIFI_WEB` | Enable internal settings web server. Set to `0` to remove WiFi stack and save power/flash. | `1` |
-| `ALPHALOC_BLE_CONFIG` | **Enable BLE configuration service.** Note: During the config window, anyone nearby can then read and change the settings via BLE, except for reading passwords! | `0` (DISABLED) |
 | `ALPHALOC_VERBOSE` | Enable extensive debug logging to serial UART. | `0` |
 | `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. The time is the build time plus the time since power-on, so it is wrong. Switch off the automatic time correction of the camera, or check its clock afterwards. Track recording and automatic deletion are disabled. Download and **Delete track** still work. | `0` |
 | `ALPHALOC_NEOPIXEL_PIN`| GPIO pin number for the WS2812B NeoPixel. | (Board dependent) |
@@ -598,7 +565,6 @@ the connection. Charge the battery, then press **BOOT** or **RESET** to start ag
 - The ESP32-C6 build cannot measure the battery and does not switch off.
 
 **Security Best Practices:**
-- Keep `ALPHALOC_BLE_CONFIG=0` and use the WiFi settings page.
 - Set a strong hotspot password on the web page after first boot.
 - Before passing AlphaLoc on, export any tracks you want to keep. Run
   `pio run -e <environment> -t erase` for your board to erase the entire flash.

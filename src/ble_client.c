@@ -3,7 +3,6 @@
 #include <stdatomic.h>
 #include <string.h>
 
-#include "ble_config_server.h"
 #include "ble_scan.h"
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -2184,7 +2183,7 @@ static void camera_link_closed(void) {
 // An abandoned link prevents the camera from advertising again.
 static void close_untracked_link(const struct ble_gap_conn_desc *desc) {
   if (desc->role != BLE_GAP_ROLE_MASTER) {
-    return; // A configuration client.
+    return; // Only close links that AlphaLoc initiated.
   }
   ESP_LOGW(TAG, "Closing unexpected camera link");
   int rc = ble_gap_terminate(desc->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
@@ -2565,9 +2564,6 @@ static void ble_on_sync(void) {
     return;
   }
   ble_start_scan();
-#if ALPHALOC_BLE_CONFIG
-  ble_config_server_on_sync();
-#endif
 }
 
 // NimBLE can keep processing events while retrying controller sync forever.
@@ -2742,9 +2738,6 @@ bool ble_client_init(const app_config_t *cfg) {
   ble_svc_gap_init();
   ble_svc_gatt_init();
   ble_store_config_init();
-#if ALPHALOC_BLE_CONFIG
-  ble_config_server_register((app_config_t *)cfg);
-#endif
 
   ble_svc_gap_device_name_set("AlphaLoc");
 

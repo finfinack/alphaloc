@@ -652,9 +652,6 @@ int ble_svc_gap_device_name_set(const char *name) {
   return 0;
 }
 
-void ble_config_server_register(app_config_t *cfg) { (void)cfg; }
-void ble_config_server_on_sync(void) {}
-
 // ---- Callouts and the host task ----
 
 #define CALLOUTS_MAX 16

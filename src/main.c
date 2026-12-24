@@ -2,9 +2,6 @@
 #include <string.h>
 
 #include "ble_client.h"
-#if ALPHALOC_BLE_CONFIG
-#include "ble_config_server.h"
-#endif
 #include "buttons.h"
 #include "config.h"
 #include "display.h"
@@ -156,9 +153,6 @@ static void config_window_task(void *arg) {
   }
   TickType_t wake = xTaskGetTickCount();
   ble_client_set_pairing_window(true);
-#if ALPHALOC_BLE_CONFIG
-  ble_config_server_start();
-#endif
 #if ALPHALOC_WIFI_WEB
   wifi_web_start(cfg);
 #endif
@@ -166,9 +160,6 @@ static void config_window_task(void *arg) {
   // Ignore presses during the initial window. Web activity never extends pairing.
   atomic_store(&s_pairing_rearm, false);
   ble_client_set_pairing_window(false);
-#if ALPHALOC_BLE_CONFIG
-  ble_config_server_stop();
-#endif
 #if ALPHALOC_WIFI_WEB
   // Keep WiFi available for the page or a new pairing window, up to one hour.
   uint32_t pairing_left_s = 0;
