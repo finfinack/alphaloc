@@ -28,6 +28,9 @@ run nmea_gsv src/nmea_gsv.c $t/test_nmea_gsv.c
 run timezone src/timezone.c $t/test_timezone.c
 run mac_prefix src/mac_prefix.c $t/test_mac_prefix.c
 run sony_adv src/sony_adv.c $t/test_sony_adv.c
+run ble_client -I$t/stubs src/ble_client.c src/sony_adv.c src/gps_parse.c \
+  src/nmea_gsa.c src/nmea_gsv.c src/location_payload.c src/timezone.c \
+  $t/test_ble_client.c
 run ble_scan $t/test_ble_scan.c
 run location_payload src/location_payload.c $t/test_location_payload.c
 run battery_low src/battery_low.c $t/test_battery_low.c

@@ -1858,6 +1858,7 @@ bool ble_client_forget_cameras(void) {
 }
 
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
+  (void)arg;
   if (!client_active()) {
     return 0;
   }
@@ -2188,6 +2189,7 @@ static void start_watchdog(void) {
 }
 
 static void ble_host_task(void *param) {
+  (void)param;
   start_watchdog();
   nimble_port_run();
   nimble_port_freertos_deinit();
