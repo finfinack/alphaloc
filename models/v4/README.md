@@ -30,9 +30,10 @@ and pages 10–11 before installing anything.
 - Prefer **plain PETG over PLA** for the hooks and lid tabs. Choose a
   matching [PETG profile](https://help.prusa3d.com/article/petg_2059)
   and build surface. Start with a 0.4 mm nozzle and 0.2 mm layers.
-- Try [usb-fit.3mf](usb-fit.3mf) with the unpowered S3 and your actual
-  cable first. It reproduces the USB wall, four hooks and four pins with
-  the sides open. Follow [Seat the S3](#seat-the-s3) before inserting the
+- To check the fit before printing a full case, [generate](#rebuild)
+  `usb-fit.3mf` and try it with the unpowered S3 and your cable. It
+  reproduces the USB wall, hooks, pins and Compact rear stops with the
+  sides open. Follow [Seat the S3](#seat-the-s3) before inserting the
   plug. Check that it seats fully without pressing the board sideways.
   The 13 × 6.5 mm opening takes the socket. The angled housing stays
   outside. Allow space for the elbow and cable bend.
@@ -73,8 +74,16 @@ measuring 25 × 25 × 8 mm. Leave it empty for the built-in GPS antenna.
 **Leave USB unplugged.** For battery RGB, thread the ties first. Keep
 header tails at most 2.3 mm long under the PCB.
 
+Compact, RGB and both battery bases have two low blocks behind the S3.
+They limit movement toward GPS when you plug in USB. The nominal gap
+behind a 50.8 mm board is 0.3 mm. Keep the GPS lead in the 7 mm channel
+between the blocks, clear of the PCB edge.
+
+![Compact base with both rear stops highlighted and the GPS cable gap marked](stops.png)
+
 1. Start about 1.15 mm toward GPS from the final position. Lower the
-   board level between the four ramps until about 1.6 mm above the pads.
+   board level between the four ramps until about 1.6 mm above the pads,
+   high enough to clear the pins and rear stops.
 2. Slide toward USB until the socket enters the end opening. Centre
    all four holes over the short pins. Press evenly on the bare PCB
    edges near the corners. Stop if a pin binds, a hook whitens or the

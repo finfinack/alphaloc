@@ -4,14 +4,15 @@ from shutil import copyfile
 
 from battery import (X, Z, axial, check_battery, saddles, switch_frame,
                      switch_gauge, switch_mount, tie_gauge)
-from cases import (BACK, OUT, RGB_OFFSET, WALL, Part, V, box, cylinder, join,
-                   prism, write_plate)
-from feather import FeatherMount
+from cases import (BACK, BOARD_Z, FIT, OUT, RGB_OFFSET, WALL, Part, V, box,
+                   cylinder, join, prism, write_plate)
+from feather import PCB, FeatherMount
 from mounts import RetainedCase
 from pockets import V3
 from wing import LIFT, PORT_Y, PORT_Z, SLIDE, START, DirectUSB
 
 V4 = OUT / "v4"
+S3_LENGTH = 50.8  # actual PCB edge, inside the 51 mm stack envelope
 
 
 class DisplayCase(DirectUSB):
@@ -48,7 +49,27 @@ class DisplayCase(DirectUSB):
         return self.patch_guides(RetainedCase.mounts(self, body))
 
     def board_mounts(self, body):
-        return self.board.mounts(body)
+        # Two low blocks take USB insertion load at the S3 edge. Leave the
+        # patch guide's 7 mm centre channel open and slide over the tops.
+        body = self.board.mounts(body)
+        y = self.board.start + S3_LENGTH + FIT
+        height = BOARD_Z + LIFT - .2 - BACK
+        for x in (self.patch_x-8.5, self.patch_x+3.5):
+            body = join(body, box(x, y, BACK, 5, 3.5, height))
+        return body
+
+    def check_stops(self, base):
+        # Probe only the straight rear edge, independent of all four pins.
+        # Even at maximum lift under the hooks, both stops must still engage.
+        rear = self.board.start + S3_LENGTH
+        for shift, lift, expected in ((FIT-.05, 0, 0), (FIT+.05, FIT, 2)):
+            edge = box(self.board.cx-9.5, rear+shift-.1, BOARD_Z+lift, 19, .1, PCB)
+            contacts = base.common(edge).Solids
+            if len(contacts) != expected or any(s.BoundBox.XLength < 2.5 for s in contacts):
+                raise ValueError("Unexpected S3 rear stop contact")
+        channel = box(self.patch_x-3.5, rear, BACK, 7, self.patch_y-rear, self.depth)
+        if base.common(channel).Volume > 1e-5:
+            raise ValueError("Blocked GPS lead between S3 stops")
 
     def radio_cap(self, frame):
         x = self.width-WALL-1.25 if self.radio_right else WALL+.25
@@ -78,6 +99,7 @@ class DisplayCase(DirectUSB):
         gauges = self.envelopes()
         self.check_release(parts, gauges)
         self.check_port(parts["Base"], gauges)
+        self.check_stops(parts["Base"])
         # Trial 26 × 17 × 9 mm right-angle overmould, cable exiting either way.
         for left in (8, 18):
             boot = box(self.board.cx-left, PORT_Y-17, PORT_Z-4.5, 26, 17, 9)
@@ -216,12 +238,13 @@ def export(case):
     Part.makeCompound(list(parts.values())).exportStep(str(target.with_suffix(".step")))
     if case is COMPACT:
         # A short, open-sided coupon for testing a particular plug and PCB.
-        sample = parts["Base"].common(box(case.board.cx-15, 0, 0, 30, 53.5, 13))
+        sample = parts["Base"].common(box(case.board.cx-15, 0, 0, 30, 56, 13))
         # Cut away the slivers of the two left frame posts at the crop.
-        sample = sample.cut(box(6, 2.5, BACK, 1.6, 52, 12)).removeSplitter()
+        sample = sample.cut(box(6, 2.5, BACK, 1.6, 54, 12)).removeSplitter()
         if not sample.isValid() or len(sample.Solids) != 1:
             raise ValueError("Invalid USB fit sample")
         case.check_port(sample, case.envelopes())
+        case.check_stops(sample)
         write_plate(V4 / "usb-fit.3mf", {"Base": sample}, offsets={"Base": (110, 94)})
 
 
