@@ -621,7 +621,8 @@ void app_main(void) {
 #if ALPHALOC_WIFI_WEB
   track_init(&s_cfg);
 #endif
-  // GPS and the camera link work with the built-in defaults.
+  // Without NVS, GPS uses the defaults and camera pairings last only until
+  // power-off. The next boot can allow first pairing again.
   if (!s_nvs_ok) {
     ESP_LOGE(TAG, "NVS unavailable: settings use defaults, no config window");
   }

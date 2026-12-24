@@ -304,6 +304,25 @@ build_flags =
 
 These values are used as defaults on first boot (or after a factory reset) and can still be changed later on the web page.
 
+#### Recovering settings storage
+
+If the settings partition (NVS) fails to initialize, AlphaLoc uses its built-in
+defaults. GPS still runs, but the WiFi page stays closed even after a long
+button press. Pairings last only until power-off. Each restart can allow a
+first pairing outside the configuration window.
+
+If this started after a firmware downgrade, try reinstalling the previous
+working version first. It may still be able to read your settings.
+
+If the `esp32s3-debug-gps` serial log says `NVS needs erase`, the partition
+has no free pages or uses a newer format. Only in these two cases can a
+recovery build **erase all settings and camera pairings**. To use it, temporarily
+add `-D ALPHALOC_FACTORY_RESET=1` to `build_flags` under `[common]` in
+`platformio.ini`, flash your usual environment and let the device start.
+Remove the flag and flash again before configuring WiFi and pairing cameras.
+The reset leaves the separate track partition intact, but the default
+seven-day retention period applies once GPS time is available.
+
 ### 7. Track Log
 
 AlphaLoc can record where you were and export it as a GPX file for map and photo
@@ -530,7 +549,7 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `GPS_UART_BAUD` | Baud rate of the GPS module. | `9600` |
 | `ALPHALOC_STEMMA_QT_DISABLE_PIN` | Pin that switches off the power of an unused STEMMA QT connector. Do not set it on the Feather ESP32-S3 (pin 7), where the battery monitor needs that power. | (Unset) |
 | `ALPHALOC_LIGHT_SLEEP` | Experimental, do not enable: GPS data is lost while the chip sleeps. | `0` |
-| `ALPHALOC_FACTORY_RESET` | If set to `1`, allows erasing NVS when initialization requires it, losing saved settings and bonds. Without it, AlphaLoc then runs with the default settings and without the config window. While NVS is unavailable, pairings cannot persist across power cycles and AlphaLoc may allow first pairing on each boot. | Undefined |
+| `ALPHALOC_FACTORY_RESET` | Set to `1` only for [settings storage recovery](#recovering-settings-storage). Erases settings and pairings on two specific NVS startup errors. | Undefined |
 
 Battery monitoring is optional: USB-powered operation continues without a
 battery. Unavailable readings show **Battery: n/a** in the web UI and skip the
