@@ -351,6 +351,7 @@ static struct {
   uint16_t mtu;
   bool silent;
   int start_rc;
+  int write_status; // Camera response to DD11.
   int writes, long_writes, outstanding, peak, full, disconnects;
   uint8_t last_second;
   request_t queue[4]; // CONFIG_BT_NIMBLE_GATT_MAX_PROCS
@@ -438,6 +439,9 @@ static void finish_request(int status) {
     struct ble_gatt_attr attr = {.handle = req.handle, .om = &om};
     if (req.handle == DD11) {
       s_camera.outstanding--;
+      if (status == 0) {
+        status = s_camera.write_status;
+      }
     }
     struct ble_gatt_error result = {.status = status};
     req.attr(CONN, &result, &attr, req.arg);
@@ -1291,6 +1295,42 @@ static void test_interrupted_write(void) {
   check("long writes never overlap", s_camera.peak == 1);
 }
 
+static void test_link_off_during_enable(uint16_t handle) {
+  start_camera(256);
+  linking(false);
+  run_for(11 * SECOND); // First retry after the 10 s refusal interval.
+  if (handle == DD31) {
+    run_for(60000); // DD30 answered, DD31 still pending.
+  }
+  check("retry waiting for enable reply",
+        s_camera.count == 1 && s_camera.queue[0].handle == handle);
+  int before = s_camera.writes;
+  linking(false);
+  s_camera.write_status = BLE_HS_ATT_ERR(0x9D);
+  run_for(2 * SECOND);
+  check("late enable ignored", !ble_client_is_accepting_location());
+  check("no write after linking off", s_camera.writes == before);
+  s_camera.write_status = 0;
+  linking(true);
+  run_for(2 * SECOND);
+  check("linking on restores delivery",
+        s_camera.writes == before + 1 && ble_client_location_delivered());
+}
+
+static void test_new_enable_before_old_reply(void) {
+  start_camera(256);
+  linking(false);
+  linking(true);
+  linking(false);
+  linking(true);
+  check("new enable issued immediately", s_camera.count == 2);
+  run_for(120000);
+  check("old reply cannot finish new enable", !ble_client_is_accepting_location());
+  run_for(SECOND);
+  check("only new enable triggers a write",
+        s_camera.writes == 2 && ble_client_location_delivered());
+}
+
 int main(void) {
   test_adverts();
   test_scan_rounds();
@@ -1314,6 +1354,9 @@ int main(void) {
   test_camera_stall(23);
   test_camera_stall(256);
   test_interrupted_write();
+  test_link_off_during_enable(DD30);
+  test_link_off_during_enable(DD31);
+  test_new_enable_before_old_reply();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;
 }

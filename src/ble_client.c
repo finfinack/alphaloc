@@ -1058,6 +1058,9 @@ static bool location_refused(int status) {
 // Stops sending until the setup retry has enabled location again.
 static void suspend_location(bool refused) {
   s_location_enabled = false;
+  // Late DD30/DD31 replies must not override a newer link-off notification.
+  s_loc_enable_in_flight = false;
+  s_loc_enable_generation++;
   s_location_state.refused = refused;
   s_location_state.writes_rejected = !refused;
   s_last_loc_enable_attempt_us = esp_timer_get_time();
