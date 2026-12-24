@@ -350,6 +350,7 @@ typedef struct {
 static struct {
   uint16_t mtu;
   bool silent;
+  bool no_lock; // Older cameras have neither DD30 nor DD31.
   int start_rc;
   int write_status; // Camera response to DD11.
   int writes, long_writes, outstanding, peak, full, disconnects;
@@ -415,8 +416,10 @@ static void finish_request(int status) {
       characteristic(req, DD01, 0xDD01);
       characteristic(req, DD11, 0xDD11);
       characteristic(req, DD21, 0xDD21);
-      characteristic(req, DD30, 0xDD30);
-      characteristic(req, DD31, 0xDD31);
+      if (!s_camera.no_lock) {
+        characteristic(req, DD30, 0xDD30);
+        characteristic(req, DD31, 0xDD31);
+      }
     } else if (!status && req.handle == REMOTE) {
       characteristic(req, FF02, 0xFF02);
     }
@@ -1183,13 +1186,18 @@ static void connect_camera(void) {
   check("first location delivered", ble_client_location_delivered());
 }
 
-static void start_camera(uint16_t mtu) {
+static void prepare_camera(uint16_t mtu) {
   boot(true);
   s_camera.mtu = mtu;
-  assert(ble_npl_callout_init(&s_camera.reply, NULL, camera_reply, NULL) == 0);
+  check("camera reply timer",
+        ble_npl_callout_init(&s_camera.reply, NULL, camera_reply, NULL) == 0);
   s_fix = (gps_fix_t){.valid = true, .time_valid = true,
                       .year = 2026, .month = 12, .day = 24};
   ble_client_set_focus_callback(send_fix, NULL);
+}
+
+static void start_camera(uint16_t mtu) {
+  prepare_camera(mtu);
   connect_camera();
   check("one initial write", s_camera.writes == 1);
   check("write type matches MTU", s_camera.long_writes == (mtu == 23));
@@ -1331,6 +1339,65 @@ static void test_new_enable_before_old_reply(void) {
         s_camera.writes == 2 && ble_client_location_delivered());
 }
 
+// Three generic rejections suspend location until the next enable attempt.
+static void reject_three_locations(void) {
+  s_camera.write_status = BLE_HS_ATT_ERR(0x80);
+  for (int i = 0; i < 3; i++) {
+    send_fix(NULL);
+    run_for(i == 2 ? 61000 : 5 * SECOND);
+  }
+  check("third rejection suspends delivery", !ble_client_is_accepting_location());
+}
+
+static void publish_for(unsigned seconds) {
+  for (unsigned i = 0; i < seconds; i += 5) {
+    run_for(5 * SECOND);
+    send_fix(NULL);
+  }
+}
+
+static void test_reenable_without_fix(bool no_lock) {
+  prepare_camera(256);
+  s_camera.no_lock = no_lock;
+  connect_camera();
+  reject_three_locations();
+  s_camera.write_status = 0;
+  s_fix.valid = false;
+  int before = s_camera.writes;
+  publish_for(500);
+  check("idle link stays up", !s_host.terminates && !s_restart_at_us);
+  check("no stale position sent", s_camera.writes == before);
+  s_fix.valid = true;
+  send_fix(NULL);
+  run_for(SECOND);
+  check("delivery resumes on next fix", ble_client_location_delivered());
+}
+
+static void test_persistent_rejections(bool no_lock) {
+  prepare_camera(256);
+  s_camera.no_lock = no_lock;
+  connect_camera();
+  reject_three_locations();
+  publish_for(60);
+  check("no early disconnect", s_host.terminates == 0);
+  publish_for(10);
+  check("continued rejections still force reconnect", s_host.terminates > 0);
+}
+
+static void test_reenable_with_fix(void) {
+  start_camera(256);
+  reject_three_locations();
+  s_camera.write_status = 0;
+  publish_for(120);
+  check("accepted writes clear the deadline",
+        !s_host.terminates && ble_client_location_delivered());
+
+  s_camera.write_status = BLE_HS_ATT_ERR(0x9F);
+  publish_for(120);
+  check("camera refusal keeps link open",
+        !s_host.terminates && !ble_client_is_accepting_location());
+}
+
 int main(void) {
   test_adverts();
   test_scan_rounds();
@@ -1357,6 +1424,11 @@ int main(void) {
   test_link_off_during_enable(DD30);
   test_link_off_during_enable(DD31);
   test_new_enable_before_old_reply();
+  test_reenable_without_fix(false);
+  test_reenable_without_fix(true);
+  test_persistent_rejections(false);
+  test_persistent_rejections(true);
+  test_reenable_with_fix();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;
 }

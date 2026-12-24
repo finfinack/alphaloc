@@ -160,6 +160,7 @@ static struct {
   // Location was suspended after rejected writes and no write has been
   // accepted since. A camera that keeps rejecting them is reconnected.
   bool writes_rejected;
+  bool write_started; // Since location was last enabled.
   bool dd01_started;
 } s_location_state;
 // Host task only. Long writes share the camera's prepare queue, so only one
@@ -1084,6 +1085,7 @@ static void location_updates_enabled(void) {
   s_location_state.refused = false;
   // Count anew: rejections before enabling say nothing about the next write.
   s_location_state.write_failures = 0;
+  s_location_state.write_started = false;
   s_location_enabled = true;
   publish_camera_status(false);
   ESP_LOGI(TAG, "Location updates enabled");
@@ -1273,11 +1275,15 @@ static void camera_setup_retry_cb(struct ble_npl_event *event) {
   if (!client_active()) {
     return;
   }
+  // Without a usable fix after re-enabling, the camera has nothing to accept.
+  // Sample before retrying: cameras without DD30/DD31 enable synchronously
+  // and their first write is queued for the next host event.
+  bool idle = s_location_enabled && !s_location_state.write_started;
   retry_camera_setup();
   if (s_encrypted && s_location_enabled && s_dd21_ready &&
       location_characteristics_discovered() && !s_discovery_in_progress &&
       !s_dsc_in_progress && !s_dsc_pending_ff02 &&
-      !s_location_state.writes_rejected) {
+      (!s_location_state.writes_rejected || idle)) {
     s_setup_deadline_us = 0;
     return;
   }
@@ -1853,6 +1859,7 @@ static bool send_location_on_host(const gps_fix_t *fix) {
     ESP_LOGW(TAG, "Location write start failed: %d", rc);
     return false;
   }
+  s_location_state.write_started = true;
   s_loc_write_generation = s_loc_enable_generation;
   s_loc_write_in_flight = true;
   return true;
