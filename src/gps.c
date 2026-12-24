@@ -15,6 +15,7 @@
 #define GPS_UART_BUF_SIZE 2048
 // Small, so that a sentence is parsed soon after it arrived.
 #define GPS_READ_SIZE 256
+#define GPS_WAKE_INTERVAL_S 10
 
 static const char *TAG = "gps";
 
@@ -87,10 +88,19 @@ static int read_available(uint8_t *buf, size_t size) {
   return len;
 }
 
+// An empty line wakes a receiver left in standby.
+static void wake_receiver(void) {
+  int written = uart_write_bytes(s_cfg.uart_num, "\r\n", 2);
+  if (written != 2) {
+    ESP_LOGW(TAG, "GPS wake write failed: %d", written);
+  }
+}
+
 static void gps_task(void *arg) {
   uint8_t rx_buf[GPS_READ_SIZE];
   char line_buf[GPS_LINE_MAX];
   size_t line_len = 0;
+  int silent_s = 0;
 
   esp_err_t err = esp_task_wdt_add(NULL);
   if (err != ESP_OK) {
@@ -112,8 +122,14 @@ static void gps_task(void *arg) {
     }
 
     if (len == 0) {
+      // Each empty read waited one second. Any received byte ends the silence.
+      if (++silent_s >= GPS_WAKE_INTERVAL_S) {
+        silent_s = 0;
+        wake_receiver();
+      }
       continue;
     }
+    silent_s = 0;
 
 #if ALPHALOC_LOG_NMEA
     ESP_LOG_BUFFER_CHAR(TAG, rx_buf, len);
@@ -230,8 +246,7 @@ bool gps_init(const gps_config_t *cfg) {
   if (start_uart(&s_cfg) != ESP_OK) {
     return false;
   }
-  // Wakes a receiver left in standby. Others ignore the empty line.
-  uart_write_bytes(s_cfg.uart_num, "\r\n", 2);
+  wake_receiver();
 
   // Bump stack to avoid overflow when parsing/logging NMEA sentences.
   BaseType_t ret = xTaskCreate(gps_task, "gps_task", 6144, NULL, 5, NULL);
