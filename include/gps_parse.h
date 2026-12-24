@@ -17,6 +17,9 @@ typedef struct {
   gps_status_t status; // Use gps_state_get_status().
   int64_t last_rmc_us;
   int64_t last_good_fix_us;
+  // Time of day in the last dated RMC and when it last changed.
+  int clock_second;
+  int64_t clock_changed_us;
   // RMC has the position and GGA its quality. They belong together if they have
   // the same time. Receivers differ in which one they send first.
   gps_fix_t rmc_fix;

@@ -248,8 +248,59 @@ static void test_state(void) {
         s_state.status.constellations == GPS_CONSTELLATION_GLONASS);
 }
 
+static void test_receiver_clock(void) {
+  const int64_t s = 1000000;
+  start();
+  for (int i = 0; i <= 5; ++i) {
+    gga(1, 1, 8);
+    rmc(1, 1);
+    s_now += s;
+  }
+  check_state("five seconds of repeated time", true, false, 1, s);
+  gga(1, 1, 8);
+  check("no new lock with frozen clock", !rmc(1, 1));
+  check_state("frozen clock", false, false, 1, s);
+  s_now += 300 * s;
+  gga(1, 1, 8);
+  rmc(1, 1);
+  gps_status_t status;
+  gps_state_get_status(&s_state, s_now, &status);
+  check("frozen receiver still reports satellites", status.satellites == 8);
+  check("frozen position expires", !gps_fix_usable(&s_state.fix, s_now, 300));
+  s_now += s;
+  gga(2, 1, 8);
+  check("lock reported when clock resumes", rmc(2, 2));
+  check_state("clock runs again", true, false, 2, 0);
+
+  // Without GGA the previous RMC is accepted as weak on the next RMC.
+  start();
+  for (int i = 0; i < 7; ++i) {
+    rmc(1, 1);
+    s_now += s;
+  }
+  check_state("frozen clock, RMC only", false, true, 1, 2 * s);
+  check("no stale RMC waiting for GGA", !gga(1, 1, 8));
+
+  start();
+  for (int i = 0; i < 100; ++i) {
+    s_now += s / 10;
+    gga(1 + i / 10, 1, 8);
+    rmc(1 + i / 10, 1);
+  }
+  check_state("ten updates per second", true, false, 1, 0);
+
+  start();
+  feed("GPGGA,235959,4800.0000,N,01131.0000,E,1,8,0.9");
+  feed("GPRMC,235959,A,4801.0000,N,01131.0000,E,0.1,0.0,050327,,,A");
+  s_now += 6 * s;
+  feed("GPGGA,000000,4800.0000,N,01131.0000,E,1,8,0.9");
+  feed("GPRMC,000000,A,4802.0000,N,01131.0000,E,0.1,0.0,060327,,,A");
+  check_state("midnight advances the clock", true, false, 2, 0);
+}
+
 int main(void) {
   test_state();
+  test_receiver_clock();
   check_deg("4807.038", "N", true, 48.0 + 7.038 / 60.0);
   check_deg("01131.000", "E", false, 11.0 + 31.0 / 60.0);
   check_deg("3352.1280", "S", true, -(33.0 + 52.128 / 60.0));

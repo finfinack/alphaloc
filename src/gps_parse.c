@@ -450,6 +450,17 @@ static bool feed_rmc(gps_state_t *state, const char *line, int64_t now_us) {
   }
   fix.last_fix_time_us = now_us;
   int second = second_of_day(fix.hour, fix.minute, fix.second);
+  // Repeated sentences from a frozen receiver must not refresh the position.
+  // Several updates in the same second are normal on faster receivers.
+  if (fix.time_valid) {
+    if (second != state->clock_second) {
+      state->clock_second = second;
+      state->clock_changed_us = now_us;
+    } else if (now_us - state->clock_changed_us > GPS_DATA_TIMEOUT_US) {
+      state->status.has_lock = false;
+      return false;
+    }
+  }
   if (second != state->gga_second) {
     state->rmc_fix = fix;
     state->rmc_second = second;
@@ -464,7 +475,7 @@ static bool feed_rmc(gps_state_t *state, const char *line, int64_t now_us) {
 }
 
 void gps_state_init(gps_state_t *state) {
-  *state = (gps_state_t){.gga_second = NO_SECOND};
+  *state = (gps_state_t){.gga_second = NO_SECOND, .clock_second = NO_SECOND};
 }
 
 bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us) {
