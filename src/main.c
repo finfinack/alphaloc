@@ -76,6 +76,7 @@
 static const char *TAG = "main";
 static app_config_t s_cfg;
 static atomic_bool s_config_window_active = false;
+static atomic_bool s_pairing_rearm = false;
 static bool s_nvs_ok;
 #if ALPHALOC_DISPLAY
 static _Atomic TaskHandle_t s_display_task; // NULL while there is no display.
@@ -152,6 +153,7 @@ static void config_window_task(void *arg) {
     cfg_snapshot = *cfg;
     config_validate(&cfg_snapshot);
   }
+  TickType_t wake = xTaskGetTickCount();
   ble_client_set_pairing_window(true);
 #if ALPHALOC_BLE_CONFIG
   ble_config_server_start();
@@ -159,27 +161,42 @@ static void config_window_task(void *arg) {
 #if ALPHALOC_WIFI_WEB
   wifi_web_start(cfg);
 #endif
-  vTaskDelay(pdMS_TO_TICKS(cfg_snapshot.config_window_s * 1000ULL));
+  xTaskDelayUntil(&wake, pdMS_TO_TICKS(cfg_snapshot.config_window_s * 1000ULL));
+  // Ignore presses during the initial window. Web activity never extends pairing.
+  atomic_store(&s_pairing_rearm, false);
+  ble_client_set_pairing_window(false);
 #if ALPHALOC_BLE_CONFIG
   ble_config_server_stop();
 #endif
 #if ALPHALOC_WIFI_WEB
-  // Do not switch off while someone is changing settings.
-  for (uint32_t s = cfg_snapshot.config_window_s;
-       s < CONFIG_WINDOW_MAX_S && wifi_web_in_use(); ++s) {
-    vTaskDelay(pdMS_TO_TICKS(1000));
+  // Keep WiFi available for the page or a new pairing window, up to one hour.
+  uint32_t pairing_left_s = 0;
+  for (uint32_t s = cfg_snapshot.config_window_s; s < CONFIG_WINDOW_MAX_S; ++s) {
+    if (atomic_exchange(&s_pairing_rearm, false)) {
+      ble_client_set_pairing_window(true);
+      pairing_left_s = cfg_snapshot.config_window_s;
+    } else if (pairing_left_s == 0 && !wifi_web_in_use()) {
+      break;
+    }
+    xTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
+    if (pairing_left_s > 0 && --pairing_left_s == 0) {
+      ble_client_set_pairing_window(false);
+    }
   }
+  ble_client_set_pairing_window(false);
   wifi_web_stop();
 #endif
-  ble_client_set_pairing_window(false);
   atomic_store(&s_config_window_active, false);
   vTaskDelete(NULL);
 }
 
-// Does nothing while the window is open.
 static void open_config_window(void) {
   // Without NVS, settings cannot be saved and WiFi cannot start.
-  if (!s_nvs_ok || atomic_exchange(&s_config_window_active, true)) {
+  if (!s_nvs_ok) {
+    return;
+  }
+  if (atomic_exchange(&s_config_window_active, true)) {
+    atomic_store(&s_pairing_rearm, true);
     return;
   }
   if (xTaskCreate(config_window_task, "config_window", 4096, &s_cfg, 5, NULL) !=

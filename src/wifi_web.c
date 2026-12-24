@@ -92,16 +92,18 @@ static void wifi_cleanup_resources(void) {
                                  &wifi_event_handler);
     s_wifi_handlers_registered = false;
   }
-  if (s_server) {
-    httpd_stop(s_server);
-    s_server = NULL;
-  }
   if (s_reconnect_timer) {
     esp_timer_stop(s_reconnect_timer);
     esp_timer_delete(s_reconnect_timer);
     s_reconnect_timer = NULL;
   }
+  // Stop incoming traffic before httpd_stop() waits for pending requests.
+  // Otherwise a slow client can keep the server busy indefinitely.
   esp_wifi_stop();
+  if (s_server) {
+    httpd_stop(s_server);
+    s_server = NULL;
+  }
   esp_wifi_deinit();
   // Also detaches the default event handlers, which may still have to handle
   // the stop.
@@ -342,6 +344,16 @@ static bool form_get_password(const char *body, const char *key,
     strncpy(pass, value, pass_len - 1);
     pass[pass_len - 1] = '\0';
   }
+  return true;
+}
+
+// Close the connection on unexpected bodies. Returning ESP_OK would make
+// the server drain the rest of the request before closing.
+static bool body_unexpected(httpd_req_t *req, size_t max_len) {
+  if (req->content_len <= max_len) {
+    return false;
+  }
+  httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Request too large");
   return true;
 }
 
@@ -686,6 +698,9 @@ static void note_request(void) {
 }
 
 static esp_err_t handle_status(httpd_req_t *req) {
+  if (body_unexpected(req, 0)) {
+    return ESP_FAIL;
+  }
   if (reject_request(req)) {
     return ESP_OK;
   }
@@ -769,6 +784,9 @@ static esp_err_t handle_status(httpd_req_t *req) {
   "</script>"
 
 static esp_err_t handle_root(httpd_req_t *req) {
+  if (body_unexpected(req, 0)) {
+    return ESP_FAIL;
+  }
   if (reject_request(req)) {
     return ESP_OK;
   }
@@ -986,13 +1004,13 @@ static esp_err_t handle_root(httpd_req_t *req) {
 }
 
 static esp_err_t handle_save(httpd_req_t *req) {
-  if (reject_request(req)) {
-    return ESP_OK;
-  }
   // Maximum-length strings and normal numeric fields fit when percent-encoded.
   char body[1152];
-  if (req->content_len >= sizeof(body)) {
-    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Request too large");
+  if (body_unexpected(req, sizeof(body) - 1)) {
+    return ESP_FAIL;
+  }
+  if (reject_request(req)) {
+    return ESP_OK;
   }
   size_t total = 0;
   while (total < req->content_len) {
@@ -1213,6 +1231,9 @@ static esp_err_t handle_save(httpd_req_t *req) {
 }
 
 static esp_err_t handle_forget(httpd_req_t *req) {
+  if (body_unexpected(req, 0)) {
+    return ESP_FAIL;
+  }
   if (reject_request(req)) {
     return ESP_OK;
   }
@@ -1226,6 +1247,9 @@ static esp_err_t handle_forget(httpd_req_t *req) {
 }
 
 static esp_err_t handle_track(httpd_req_t *req) {
+  if (body_unexpected(req, 0)) {
+    return ESP_FAIL;
+  }
   if (reject_request(req)) {
     return ESP_OK;
   }
@@ -1270,6 +1294,9 @@ static esp_err_t handle_track(httpd_req_t *req) {
 }
 
 static esp_err_t handle_track_delete(httpd_req_t *req) {
+  if (body_unexpected(req, 0)) {
+    return ESP_FAIL;
+  }
   if (reject_request(req)) {
     return ESP_OK;
   }
@@ -1283,6 +1310,9 @@ static esp_err_t handle_track_delete(httpd_req_t *req) {
 }
 
 static esp_err_t handle_restart(httpd_req_t *req) {
+  if (body_unexpected(req, 0)) {
+    return ESP_FAIL;
+  }
   if (reject_request(req)) {
     return ESP_OK;
   }

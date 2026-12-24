@@ -188,7 +188,7 @@ switches on.
 | Press | Effect |
 |-------|--------|
 | Short | Switches the display on, or makes it bright again. |
-| 3 seconds | Also opens the configuration window, as after power-on. |
+| 3 seconds | Opens the configuration window. If the page has kept WiFi on, it reopens pairing. |
 
 This works with the BOOT button of both boards and with button A of the OLED
 FeatherWing. Do not hold BOOT while switching on or resetting, because the board
@@ -199,7 +199,9 @@ nothing; button B shares its pin with the LED.
 
 > **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to the device settings during the config window. Passwords can be replaced but not read. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
 
-On startup, and when you hold a [button](#5-buttons) for 3 seconds, AlphaLoc enters a **Configuration Window** (default 5 minutes). WiFi stays on longer while the web page is open in a visible browser tab, up to one hour in total. During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. During the window, any device nearby that poses as a Sony camera can pair too, so keep it short.
+On startup, and when you hold a [button](#5-buttons) for 3 seconds, AlphaLoc enters a **Configuration Window** (default 5 minutes). During this time, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. During the window, any device nearby that poses as a Sony camera can pair too, so keep it short.
+
+A visible browser tab keeps WiFi on after the window closes. Pairing ends on time. To pair another camera while the page is open, hold the button for 3 seconds again. The new pairing window lasts for the configured time, subject to the one-hour limit on the whole WiFi session.
 
 BLE configuration uses a separate connection from the camera. After a config
 client disconnects, AlphaLoc advertises again while the configuration window
@@ -248,7 +250,7 @@ build sets `ALPHALOC_DEFAULT_WIFI_SSID`.
 
 Without a network, or if it can't connect within about 15 seconds, at power-on or
 after losing the connection, it starts an access point itself and keeps it until
-the configuration window closes:
+WiFi switches off:
 
 - **SSID**: `AlphaLoc`
 - **Password**: generated on first boot, see below
