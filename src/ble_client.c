@@ -130,7 +130,9 @@ static struct ble_npl_callout s_scan_check_callout;
 static bool s_scan_check_initialized;
 static uint8_t s_connect_idle_checks;
 
-// NimBLE can repeat a 30 s connection attempt three times. A disconnect
+// Scanning for other cameras stops for the duration of each attempt.
+#define CAMERA_CONNECT_TIMEOUT_MS 10000
+// NimBLE can repeat a connection attempt three times. A disconnect
 // normally completes within the link supervision timeout (at most 32 s).
 #define CONNECT_STUCK_US (180LL * 1000000LL)
 #define DISCONNECT_STUCK_US (60LL * 1000000LL)
@@ -2186,6 +2188,12 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
   }
   switch (event->type) {
   case BLE_GAP_EVENT_DISC: {
+    // Both types are nonconnectable. A scan response can still supply the
+    // name missing from a connectable advertisement.
+    if (event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_IND ||
+        event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_NONCONN_IND) {
+      return 0;
+    }
     struct ble_hs_adv_fields fields;
     if (ble_hs_adv_parse_fields(&fields, event->disc.data,
                                 event->disc.length_data) != 0) {
@@ -2203,7 +2211,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     s_camera_addr = event->disc.addr;
     const struct ble_gap_conn_params *params =
         current_camera()->default_conn_params ? NULL : &s_setup_conn_params;
-    rc = ble_gap_connect(s_own_addr_type, &event->disc.addr, 30000, params,
+    rc = ble_gap_connect(s_own_addr_type, &event->disc.addr,
+                         CAMERA_CONNECT_TIMEOUT_MS, params,
                          ble_client_gap_event_cb, NULL);
     if (rc != 0) {
       ESP_LOGW(TAG, "Connect start failed: %d", rc);

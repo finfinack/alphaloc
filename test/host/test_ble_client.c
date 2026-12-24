@@ -113,6 +113,7 @@ static struct {
   // Calls made by ble_client.c.
   int scans;
   int connects;
+  int32_t connect_timeout_ms;
   bool default_params;
   struct ble_gap_conn_params params;
   int interval_updates;
@@ -183,7 +184,7 @@ int ble_gap_connect(uint8_t own_addr_type, const ble_addr_t *peer_addr,
                     const struct ble_gap_conn_params *params,
                     ble_gap_event_fn *cb, void *cb_arg) {
   (void)own_addr_type;
-  (void)duration_ms;
+  s_host.connect_timeout_ms = duration_ms;
   s_host.default_params = params == NULL;
   if (params) {
     s_host.params = *params;
@@ -824,17 +825,23 @@ static void boot(bool synced) {
 }
 
 // Returns true if the advertisement made the client start a connection.
-static bool advert(const ble_addr_t *addr, const uint8_t *mfg_data,
-                   uint8_t len) {
-  struct ble_hs_adv_fields fields = {.mfg_data = mfg_data,
-                                     .mfg_data_len = len};
+static bool advert_report(const ble_addr_t *addr, uint8_t type,
+                          struct ble_hs_adv_fields fields) {
   struct ble_gap_event event = {.type = BLE_GAP_EVENT_DISC};
+  event.disc.event_type = type;
   event.disc.addr = *addr;
   event.disc.data = (const uint8_t *)&fields;
   event.disc.length_data = sizeof(fields);
   int before = s_host.connects;
   deliver(&event);
   return s_host.connects != before;
+}
+
+static bool advert(const ble_addr_t *addr, const uint8_t *mfg_data,
+                   uint8_t len) {
+  struct ble_hs_adv_fields fields = {.mfg_data = mfg_data,
+                                     .mfg_data_len = len};
+  return advert_report(addr, BLE_HCI_ADV_RPT_EVTYPE_ADV_IND, fields);
 }
 
 static bool camera_advert(void) {
@@ -901,7 +908,15 @@ static void test_adverts(void) {
   check("no camera", !advert(&CAMERA, swapped, sizeof(swapped)));
   check("unpaired camera, window closed",
         !advert(&STRANGER, SONY_ADV, sizeof(SONY_ADV)));
+  struct ble_hs_adv_fields sony = {.mfg_data = SONY_ADV,
+                                   .mfg_data_len = sizeof(SONY_ADV)};
+  check("skip scannable-only camera",
+        !advert_report(&CAMERA, BLE_HCI_ADV_RPT_EVTYPE_SCAN_IND, sony));
+  check("skip nonconnectable camera",
+        !advert_report(&CAMERA, BLE_HCI_ADV_RPT_EVTYPE_NONCONN_IND, sony));
+  check("still scanning", s_host.scanning);
   check("paired camera", camera_advert());
+  check("ten second connect timeout", s_host.connect_timeout_ms == 10000);
   check("scan stops for the connection", !s_host.scanning);
 }
 
@@ -1013,6 +1028,18 @@ static void test_pairing_window(void) {
   check("unpaired camera, window open", stranger_advert());
   connected();
   check("pairing started", s_host.pairings == 1);
+}
+
+static void test_name_in_scan_response(void) {
+  boot(true);
+  ble_client_set_pairing_window(true);
+  strcpy(s_cfg.camera_name_prefix, "ILCE");
+  run_for(11 * SECOND);
+  check("wait for camera name", !stranger_advert());
+  const uint8_t name[] = "ILCE-7";
+  struct ble_hs_adv_fields fields = {.name = name, .name_len = sizeof(name) - 1};
+  check("name in scan response completes match",
+        advert_report(&STRANGER, BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP, fields));
 }
 
 static void test_bond_store_full(void) {
@@ -1793,9 +1820,9 @@ static void test_connect_stuck(void) {
 static void test_connect_retries(void) {
   boot(true);
   bool tried = true;
-  for (int i = 0; i < 40; ++i) {
+  for (int i = 0; i < 120; ++i) {
     tried = camera_advert() && tried;
-    run_for(30 * SECOND);
+    run_for(s_host.connect_timeout_ms * 1000LL);
     connect_failed(BLE_HS_ETIMEOUT);
     run_for(SECOND / 2);
   }
@@ -1970,7 +1997,7 @@ static void test_no_false_restart(void) {
   run_for(3600 * SECOND);
   check("1 h after a setup timeout",
         s_restart_at_us == 0 && !ble_client_is_connected());
-  // NimBLE repeats a failed attempt up to 3 times, 30 s each.
+  // Even an unusually late completion is still within the watchdog budget.
   s_host.scanning = false;
   check("camera seen again", camera_advert());
   run_for(125 * SECOND);
@@ -2030,6 +2057,7 @@ int main(void) {
   test_link_lost_while_encrypting();
   test_loss_per_camera();
   test_pairing_window();
+  test_name_in_scan_response();
   test_bond_store_full();
   test_bond_without_key();
   test_first_pairing();

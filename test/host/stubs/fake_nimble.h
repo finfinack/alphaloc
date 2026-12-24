@@ -200,9 +200,11 @@ struct ble_gap_conn_desc {
   uint8_t role;
   uint16_t conn_itvl;
 };
-// Kinds of advertising report that ble_client.c tells apart.
+// Legacy advertising report types.
+#define BLE_HCI_ADV_RPT_EVTYPE_ADV_IND 0
 #define BLE_HCI_ADV_RPT_EVTYPE_SCAN_IND 2
 #define BLE_HCI_ADV_RPT_EVTYPE_NONCONN_IND 3
+#define BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP 4
 struct ble_gap_disc_desc {
   uint8_t event_type;
   uint8_t length_data;
