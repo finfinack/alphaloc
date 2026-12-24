@@ -1530,6 +1530,52 @@ static void test_reenable_with_fix(void) {
         !s_host.terminates && !ble_client_is_accepting_location());
 }
 
+static void test_controller_silent(void) {
+  boot(true);
+  run_for(600 * SECOND);
+  check("no restart while synced", !s_restart_at_us);
+
+  s_host.synced = false;
+  run_for(20 * SECOND);
+  s_host.synced = true;
+  ble_hs_cfg.sync_cb();
+  run_for(600 * SECOND);
+  check("temporary sync loss tolerated", !s_restart_at_us);
+
+  s_host.synced = false;
+  int64_t lost_at = s_now;
+  run_for(29 * SECOND);
+  check("no early restart on sync loss", !s_restart_at_us);
+  run_for(10 * SECOND);
+  check("watchdog restarts after sustained sync loss",
+        s_restart_at_us >= lost_at + 35 * SECOND &&
+        s_restart_at_us <= lost_at + 36 * SECOND);
+}
+
+static void test_controller_dead(void) {
+  boot(true);
+  s_host.synced = false;
+  run_for(40 * SECOND);
+  check("first restart", s_restart_at_us != 0);
+  for (int i = 0; i < 2; i++) {
+    boot(false);
+    run_for(29 * SECOND);
+    check("wait for sync on each boot", !s_restart_at_us);
+    run_for(10 * SECOND);
+    check("restart if controller never responds", s_restart_at_us != 0);
+  }
+  boot(false);
+  run_for(3600 * SECOND);
+  check("stay up after three unsuccessful restarts", !s_restart_at_us);
+
+  s_host.synced = true;
+  ble_hs_cfg.sync_cb();
+  run_for(SECOND);
+  s_host.synced = false;
+  run_for(40 * SECOND);
+  check("sync restores restart budget", s_restart_at_us != 0);
+}
+
 int main(void) {
   test_adverts();
   test_scan_rounds();
@@ -1566,6 +1612,8 @@ int main(void) {
   test_persistent_rejections(false);
   test_persistent_rejections(true);
   test_reenable_with_fix();
+  test_controller_silent();
+  test_controller_dead();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;
 }

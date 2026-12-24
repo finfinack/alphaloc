@@ -5,6 +5,7 @@
 
 #include "ble_config_server.h"
 #include "ble_scan.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
@@ -118,6 +119,14 @@ static uint8_t s_connect_idle_checks;
 #define WATCHDOG_INTERVAL_MS 1000
 static struct ble_npl_callout s_watchdog_callout;
 static esp_task_wdt_user_handle_t s_watchdog_user;
+
+// A controller that never answers must not keep rebooting GPS and track logging.
+#define HOST_UNSYNCED_MAX_US (30LL * 1000000LL)
+#define HOST_RESTARTS_MAX 3
+#define HOST_RESTARTS_MAGIC 0xB1E50000u
+static int64_t s_unsynced_since_us;
+// Retained across watchdog resets. The upper bits identify a valid count.
+static RTC_NOINIT_ATTR uint32_t s_host_restarts;
 
 // Each scan round clears the controller's duplicate filter, so devices that
 // were passed over are reported again and judged anew. Short, to notice soon
@@ -2319,6 +2328,8 @@ static void scan_check_cb(struct ble_npl_event *event) {
 }
 
 static void ble_on_sync(void) {
+  s_host_restarts = 0;
+  s_unsynced_since_us = 0;
   schedule_scan_check();
   refresh_bond_count();
   int rc = ble_hs_id_infer_auto(0, &s_own_addr_type);
@@ -2332,9 +2343,38 @@ static void ble_on_sync(void) {
 #endif
 }
 
+// NimBLE can keep processing events while retrying controller sync forever.
+static bool host_needs_restart(void) {
+  if (ble_hs_synced()) {
+    s_unsynced_since_us = 0;
+    return false;
+  }
+  int64_t now = esp_timer_get_time();
+  if (s_unsynced_since_us == 0) {
+    s_unsynced_since_us = now;
+    return false;
+  }
+  if (now - s_unsynced_since_us <= HOST_UNSYNCED_MAX_US) {
+    return false;
+  }
+  uint32_t count = (s_host_restarts & 0xFFFF0000u) == HOST_RESTARTS_MAGIC
+                       ? (s_host_restarts & 0xFFFFu)
+                       : 0;
+  if (count >= HOST_RESTARTS_MAX) {
+    return false;
+  }
+  s_host_restarts = HOST_RESTARTS_MAGIC | (count + 1);
+  return true;
+}
+
 // Restarts AlphaLoc if the host task no longer handles its events.
 static void watchdog_cb(struct ble_npl_event *event) {
   (void)event;
+  if (host_needs_restart()) {
+    // Let the watchdog expire so startup recognizes a fault reset.
+    ESP_LOGE(TAG, "BLE controller does not answer, restarting");
+    return;
+  }
   esp_task_wdt_reset_user(s_watchdog_user);
   int rc = ble_npl_callout_reset(
       &s_watchdog_callout, ble_npl_time_ms_to_ticks32(WATCHDOG_INTERVAL_MS));
@@ -2381,6 +2421,7 @@ void ble_client_init(const app_config_t *cfg) {
   s_dst_off_min = cfg ? cfg->dst_offset_min : 0;
   s_connecting_camera = false;
   s_connect_idle_checks = 0;
+  s_unsynced_since_us = 0;
   memset(s_seen_devices, 0, sizeof(s_seen_devices));
   s_dd21_retry = 0;
   s_location_enabled = false;
