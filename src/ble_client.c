@@ -154,10 +154,12 @@ static int64_t s_last_loc_enable_attempt_us;
 // While refused, stay connected and ask again at this interval.
 #define LOCATION_REFUSED_RETRY_US (10LL * 1000000LL)
 #define LOCATION_WRITE_FAILURES_MAX 3
+#define LOCATION_START_FAILURES_MAX 3
 // Each optional subscription step retries only after another accepted location.
 #define SUBSCRIBE_ATTEMPTS_MAX 3
 static struct {
   uint8_t write_failures; // In a row, at most LOCATION_WRITE_FAILURES_MAX.
+  uint8_t start_failures; // Consecutive local failures before a write starts.
   bool refused;
   // Location was suspended after rejected writes and no write has been
   // accepted since. A camera that keeps rejecting them is reconnected.
@@ -1792,6 +1794,17 @@ static int location_write_cb(uint16_t conn_handle,
   return 0;
 }
 
+static void location_start_failed(int rc) {
+  ESP_LOGW(TAG, "Location write start failed: %d", rc);
+  if (rc == BLE_HS_ENOTCONN) {
+    return; // The disconnect event will clear the link.
+  }
+  if (++s_location_state.start_failures >= LOCATION_START_FAILURES_MAX) {
+    ESP_LOGW(TAG, "Location writes cannot be started, reconnecting");
+    reconnect_camera_discovery();
+  }
+}
+
 static bool send_location_on_host(const gps_fix_t *fix) {
   if (!client_active() || !s_encrypted || s_discovery_reconnect_pending) {
     return false;
@@ -1864,7 +1877,7 @@ static bool send_location_on_host(const gps_fix_t *fix) {
   if (payload_len > max_payload) {
     struct os_mbuf *om = ble_hs_mbuf_from_flat(payload, (uint16_t)payload_len);
     if (om == NULL) {
-      ESP_LOGW(TAG, "Location write failed: no mbuf");
+      location_start_failed(BLE_HS_ENOMEM);
       return false;
     }
     rc = ble_gattc_write_long(s_handles.conn_handle, s_handles.chr_dd11, 0, om,
@@ -1885,9 +1898,10 @@ static bool send_location_on_host(const gps_fix_t *fix) {
   VLOGI("Location write %s (%u bytes)", rc == 0 ? "started" : "failed",
         (unsigned)payload_len);
   if (rc != 0) {
-    ESP_LOGW(TAG, "Location write start failed: %d", rc);
+    location_start_failed(rc);
     return false;
   }
+  s_location_state.start_failures = 0;
   s_location_state.write_started = true;
   s_loc_write_generation = s_loc_enable_generation;
   s_loc_write_in_flight = true;

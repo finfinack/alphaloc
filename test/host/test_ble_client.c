@@ -356,6 +356,7 @@ static struct {
   int remote_starts, dd01_starts, dd01_writes, ff02_writes, ff02_reads;
   int all_services, all_chars;
   int start_rc;
+  bool fail_mbuf;
   int write_status; // Camera response to DD11.
   int writes, long_writes, outstanding, peak, full, disconnects;
   uint8_t last_second;
@@ -600,7 +601,7 @@ int ble_uuid_cmp(const ble_uuid_t *a, const ble_uuid_t *b) {
 static struct os_mbuf s_mbuf;
 
 struct os_mbuf *ble_hs_mbuf_from_flat(const void *buf, uint16_t len) {
-  if (len > sizeof(s_mbuf.buf)) {
+  if (s_camera.fail_mbuf || len > sizeof(s_mbuf.buf)) {
     return NULL;
   }
   memcpy(s_mbuf.buf, buf, len);
@@ -1381,6 +1382,44 @@ static void publish_for(unsigned seconds) {
   }
 }
 
+static void test_location_start_failures(uint16_t mtu, bool fail_mbuf) {
+  start_camera(mtu);
+  s_camera.fail_mbuf = fail_mbuf;
+  s_camera.start_rc = fail_mbuf ? 0 : BLE_HS_ENOMEM;
+  publish_for(10);
+  run_for(SECOND);
+  check("two failed starts tolerated", !s_host.terminates &&
+        s_camera.writes == 1 && ble_client_is_accepting_location());
+  send_fix(NULL);
+  run_for(SECOND);
+  check("third failed start reconnects", s_host.terminates == 1 &&
+        !ble_client_is_accepting_location());
+  link_lost();
+  s_camera.fail_mbuf = false;
+  s_camera.start_rc = 0;
+  connect_camera();
+  check("delivery resumes after reconnect", s_camera.writes == 2);
+}
+
+static void test_transient_start_failures(void) {
+  start_camera(256);
+  for (int i = 0; i < 2; i++) {
+    s_camera.start_rc = BLE_HS_ENOMEM;
+    publish_for(10);
+    run_for(SECOND);
+    s_camera.start_rc = 0;
+    send_fix(NULL);
+    run_for(SECOND);
+    check("good start clears failures", !s_host.terminates &&
+          s_camera.writes == i + 2 && ble_client_location_delivered());
+  }
+  s_camera.start_rc = BLE_HS_ENOTCONN;
+  publish_for(60);
+  run_for(SECOND);
+  check("lost link waits for disconnect",
+        !s_host.terminates && s_camera.writes == 3);
+}
+
 static void test_optional_subscriptions(void) {
   start_camera(256);
   publish_for(60);
@@ -1517,6 +1556,10 @@ int main(void) {
   test_link_off_during_enable(DD30);
   test_link_off_during_enable(DD31);
   test_new_enable_before_old_reply();
+  test_location_start_failures(256, false);
+  test_location_start_failures(23, false);
+  test_location_start_failures(23, true);
+  test_transient_start_failures();
   test_optional_subscriptions();
   test_reenable_without_fix(false);
   test_reenable_without_fix(true);
