@@ -2356,7 +2356,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     }
     if (!s_encrypted && !s_rebond_attempted &&
         enc_failure_needs_rebond(event->enc_change.status) &&
-        pairing_allowed()) {
+        pairing_allowed() && !current_camera()->pairing_closed) {
       if (rc == 0) {
         // Avoid repeated bond deletion and immediate pairing loops.
         s_rebond_attempted = true;
@@ -2370,8 +2370,8 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         ESP_LOGW(TAG, "Camera connection lookup failed: %d", rc);
       }
     } else if (!s_encrypted && has_bonded_peer()) {
-      // Outside the pairing window, a wrong key can also mean that something else
-      // uses the address of the camera, so keep the bond.
+      // Keep the bond when pairing is unavailable. A key error alone does
+      // not prove that the camera at this address has lost its key.
       drop_unencrypted_camera(enc_failure_is_link_loss(event->enc_change.status));
     }
     if (s_encrypted) {

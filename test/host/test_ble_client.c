@@ -80,6 +80,9 @@ static const ble_addr_t STRANGER = {0, {9, 9, 9, 9, 9, 9}};
 // then the tag that says its pairing menu is closed.
 static const uint8_t SONY_ADV[] = {0x2D, 0x01, 0x03, 0x00, 0x64, 0x00,
                                    0x45, 0x31, 0x22, 0xAF, 0x00};
+// As SONY_ADV, but the tag says that the pairing menu is open.
+static const uint8_t SONY_ADV_OPEN[] = {0x2D, 0x01, 0x03, 0x00, 0x64, 0x00,
+                                        0x45, 0x31, 0x22, 0xEF, 0x00};
 
 static struct {
   bool fail_init;
@@ -984,7 +987,8 @@ static void test_setup_deadline(void) {
 // With the pairing window closed the pairing is kept and the camera waits.
 static void test_key_failure(void) {
   boot(true);
-  camera_advert();
+  check("camera menu open outside window",
+        advert(&CAMERA, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
   connected();
   encryption_result(BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING));
   check("link dropped", s_host.terminates == 1);
@@ -1000,9 +1004,42 @@ static void test_key_failure(void) {
 // ---- Pairing ----
 
 static const ble_addr_t CAMERA_B = {0, {2, 2, 2, 2, 2, 2}};
-// As SONY_ADV, but the tag says that the pairing menu is open.
-static const uint8_t SONY_ADV_OPEN[] = {0x2D, 0x01, 0x03, 0x00, 0x64, 0x00,
-                                        0x45, 0x31, 0x22, 0xEF, 0x00};
+static const ble_addr_t CAMERA_C = {0, {3, 3, 3, 3, 3, 3}};
+
+static void test_key_failure_in_window(int status) {
+  boot(true);
+  ble_client_set_pairing_window(true);
+  check("paired camera with menu closed connects", camera_advert());
+  connected();
+  encryption_result(status);
+  check("closed menu preserves both records",
+        s_host.bonded_count == 1 && s_host.peer_key_count == 1);
+  check("closed menu ends link without pairing",
+        s_host.terminates == 1 && !s_host.pairings);
+  link_lost();
+  run_for(14 * SECOND);
+  check("failed camera waits", !camera_advert());
+  run_for(SECOND);
+  check("retry with menu open",
+        advert(&CAMERA, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+  connected();
+  encryption_result(status);
+  check("open menu allows replacement",
+        !s_host.bonded_count && !s_host.peer_key_count &&
+            s_host.pairings == 1 && s_host.terminates == 1);
+
+  boot(true);
+  add_bond(&CAMERA_B);
+  add_bond(&CAMERA_C);
+  ble_client_set_pairing_window(true);
+  // Older cameras can omit the pairing tag after the eight-byte header.
+  check("paired camera without tag connects", advert(&CAMERA, SONY_ADV, 8));
+  connected();
+  encryption_result(status);
+  check("untagged camera can replace its own bond in a full store",
+        s_host.bonded_count == 2 && s_host.peer_key_count == 2 &&
+            s_host.pairings == 1 && !s_host.terminates);
+}
 
 // An unpaired Sony camera with its pairing menu open.
 static bool stranger_advert(void) {
@@ -1043,7 +1080,6 @@ static void test_name_in_scan_response(void) {
 }
 
 static void test_bond_store_full(void) {
-  static const ble_addr_t CAMERA_C = {0, {3, 3, 3, 3, 3, 3}};
   boot(true);
   add_bond(&CAMERA_B);
   add_bond(&CAMERA_C);
@@ -1208,7 +1244,8 @@ static void test_all_zero_address(void) {
   run_for(11 * SECOND);
   check("all-zero address ignored even in the window",
         !advert(&ZERO, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
-  check("valid camera accepted", camera_advert());
+  check("valid camera accepted",
+        advert(&CAMERA, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
   connected();
   s_host.peer = ZERO; // The controller reports a wildcard during rebonding.
   encryption_result(BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING));
@@ -2054,6 +2091,8 @@ int main(void) {
   test_connect_dropped();
   test_setup_deadline();
   test_key_failure();
+  test_key_failure_in_window(BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING));
+  test_key_failure_in_window(BLE_HS_HCI_ERR(BLE_ERR_AUTH_FAIL));
   test_link_lost_while_encrypting();
   test_loss_per_camera();
   test_pairing_window();

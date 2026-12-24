@@ -365,7 +365,7 @@ AlphaLoc acts as a BLE client to Sony cameras
 - **Manufacturer data**: company ID `0x012D`, product ID `0x0003`
 - **Optional name prefix filter**: `camera_name_prefix` (if set)
 - **Optional MAC prefix filter**: `camera_mac_prefix` (if set)
-- **Pairing menu** (unpaired cameras only): tag `0x22` in the manufacturer data,
+- **Pairing menu** (new or replacement pairings): tag `0x22` in the manufacturer data,
   bit `0x40`, is set while the menu is open
 
 Paired cameras connect as soon as they are seen, whatever their name. The MAC
@@ -383,9 +383,11 @@ AlphaLoc waits until the pairing menu of an unpaired camera is open. Before that
 the camera would not answer and block the connection until pairing times out. A
 camera that does not send the tag is tried anyway.
 
-If a paired camera no longer accepts its key, for example because AlphaLoc was
-deleted on it, AlphaLoc pairs again only during the configuration window. At other
-times it disconnects, keeps the pairing and tries again after 15 seconds.
+If a paired camera rejects its key, open the camera's pairing menu during
+AlphaLoc's configuration window to pair again. If the window is closed or the
+camera reports that its menu is closed, AlphaLoc keeps the pairing, disconnects
+and tries again after 15 seconds. Cameras that omit the menu tag can still pair
+again during the window.
 If the link drops during encryption, AlphaLoc can retry that camera immediately
 once. Further drops incur the same 15-second wait until encryption succeeds.
 
