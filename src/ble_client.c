@@ -81,8 +81,6 @@ typedef enum {
   DISC_REM_DSC,
 } disc_state_t;
 
-static const uint8_t SONY_MFG_PREFIX[4] = {0x2D, 0x01, 0x00, 0x03};
-
 static ble_handles_t s_handles;
 static disc_state_t s_disc_state;
 static bool s_discovery_in_progress;
@@ -438,17 +436,6 @@ static void make_sony_uuid(uint16_t first, uint16_t second,
   memcpy(out->value, bytes, sizeof(bytes));
 }
 
-static bool has_sony_mfg_data(const struct ble_hs_adv_fields *fields) {
-  if (fields->mfg_data_len < sizeof(SONY_MFG_PREFIX)) {
-    return false;
-  }
-  uint16_t company_id =
-      (uint16_t)fields->mfg_data[1] << 8 | fields->mfg_data[0];
-  uint16_t product_id =
-      (uint16_t)fields->mfg_data[3] << 8 | fields->mfg_data[2];
-  return company_id == 0x012D && product_id == 0x0003;
-}
-
 // Returns the entry for this address, replacing the least recently seen device
 // when full. Other devices are replaced before cameras.
 static seen_device_t *remember_device(const ble_addr_t *addr, int64_t now) {
@@ -473,7 +460,7 @@ static seen_device_t *remember_device(const ble_addr_t *addr, int64_t now) {
 
 static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
                                   const struct ble_hs_adv_fields *fields) {
-  bool is_camera = has_sony_mfg_data(fields);
+  bool is_camera = sony_adv_is_camera(fields->mfg_data, fields->mfg_data_len);
   bool has_name = fields->name != NULL && fields->name_len > 0;
   if (!is_camera && !has_name) {
     return false;

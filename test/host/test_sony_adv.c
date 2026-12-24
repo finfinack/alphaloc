@@ -25,6 +25,14 @@ static void check(const char *name, const uint8_t *data, size_t len,
   free(copy);
 }
 
+static void check_camera(const char *name, const uint8_t *data, size_t len,
+                         bool want) {
+  if (sony_adv_is_camera(data, len) != want) {
+    printf("FAIL camera %s: want %d\n", name, want);
+    s_failures++;
+  }
+}
+
 #define HEADER 0x2D, 0x01, 0x03, 0x00, 0x64, 0x00, 0x45, 0x31
 
 int main(void) {
@@ -34,6 +42,19 @@ int main(void) {
   // 0x22 as the value of another tag.
   const uint8_t value[] = {HEADER, 0x21, 0x22, 0x00, 0x22, 0xEF, 0x00};
   const uint8_t no_tag[] = {HEADER, 0x21, 0x40, 0x00};
+
+  const uint8_t camera[] = {0x2D, 0x01, 0x03, 0x00};
+  const uint8_t swapped[] = {0x2D, 0x01, 0x00, 0x03};
+  const uint8_t other_company[] = {0x2D, 0x00, 0x03, 0x00};
+  const uint8_t other_type[] = {0x2D, 0x01, 0x01, 0x00};
+  const uint8_t truncated[] = {0x2D, 0x01, 0x03};
+  check_camera("full advert", open, sizeof(open), true);
+  check_camera("prefix only", camera, sizeof(camera), true);
+  check_camera("swapped type", swapped, sizeof(swapped), false);
+  check_camera("other company", other_company, sizeof(other_company), false);
+  check_camera("other type", other_type, sizeof(other_type), false);
+  check_camera("truncated", truncated, sizeof(truncated), false);
+  check_camera("absent", NULL, 0, false);
 
   check("open", open, sizeof(open), false);
   check("closed", closed, sizeof(closed), true);
