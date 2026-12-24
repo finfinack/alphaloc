@@ -573,6 +573,38 @@ static void render_position(char *out, size_t out_len) {
            fix.lat_deg, fix.lon_deg, fix.lat_deg, fix.lon_deg);
 }
 
+static const char *reset_reason_str(void) {
+  switch (esp_reset_reason()) {
+  case ESP_RST_POWERON:
+    // The boards also report a press of RESET as power-on.
+    return "power-on or reset button";
+  case ESP_RST_SW:
+    return "software restart";
+  case ESP_RST_DEEPSLEEP:
+    return "wake from deep sleep";
+  case ESP_RST_PANIC:
+    return "crash";
+  case ESP_RST_TASK_WDT:
+    return "task watchdog";
+  case ESP_RST_INT_WDT:
+    return "interrupt watchdog";
+  case ESP_RST_WDT:
+    return "watchdog";
+  case ESP_RST_BROWNOUT:
+    return "brown-out";
+  case ESP_RST_USB:
+    return "USB reset";
+  case ESP_RST_JTAG:
+    return "JTAG reset";
+  case ESP_RST_EFUSE:
+    return "eFuse error";
+  case ESP_RST_SDIO:
+    return "SDIO reset";
+  default:
+    return "unknown reset";
+  }
+}
+
 // Writes the status items, which the page also reloads by itself.
 static bool render_status(char *out, size_t out_len) {
   gps_status_t gps_status = {0};
@@ -652,15 +684,18 @@ static bool render_status(char *out, size_t out_len) {
 #endif
   char position[384];
   render_position(position, sizeof(position));
+  unsigned uptime_s = (unsigned)(esp_timer_get_time() / 1000000);
   int written = snprintf(
       out, out_len,
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
       "<span>GPS: %s, %s</span></div>"
       "<div class=\"statusitem\">%s</div>"
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>Camera: %s</span></div>%s",
+      "<span>Camera: %s</span></div>%s"
+      "<div class=\"statusitem\">Uptime %uh %02um %02us · %s</div>",
       gps_dot_class, gps_lock_str, satellites, position, cam_dot_class,
-      cam_text, battery);
+      cam_text, battery, uptime_s / 3600, uptime_s / 60 % 60, uptime_s % 60,
+      reset_reason_str());
   return written >= 0 && (size_t)written < out_len;
 }
 

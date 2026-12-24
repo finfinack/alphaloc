@@ -233,10 +233,14 @@ Clearing a camera prefix removes that filter. The page hides saved passwords.
 An empty password field keeps the current password, and the checkbox below it
 removes it.
 
-The page follows the light or dark mode of your phone or computer and updates the
-status by itself. The last position links to OpenStreetMap, which receives the
-position only when you open the link. After saving, it offers a restart, which WiFi and config window
-changes need. Anyone who can open the page can also restart the device.
+The page follows the light or dark mode of your phone or computer. The status
+refreshes every three seconds and shows uptime and the most recent reset reason.
+The boards report both power-on and a press of RESET the same way. An automatic
+startup retry appears as a software restart.
+
+The last position links to OpenStreetMap, which receives the position only when
+you open the link. After saving, the page offers a restart, which WiFi and config
+window changes need. Anyone who can open the page can also restart the device.
 
 Open the page by its IP address. Other names are refused, so that other websites
 cannot reach it through your browser.
