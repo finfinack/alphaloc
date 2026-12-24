@@ -222,6 +222,8 @@ static uint32_t s_loc_write_generation;
 static int64_t s_last_dd21_attempt_us;
 static int64_t s_last_security_attempt_us;
 static int64_t s_last_disc_attempt_us;
+// An unanswered MTU request blocks every later request on the same link.
+#define MTU_ANSWER_TIMEOUT_US (5LL * 1000000LL)
 // Disconnect and rescan if a camera link stays incomplete this long.
 #define CAMERA_SETUP_TIMEOUT_US (60LL * 1000000LL)
 static int64_t s_setup_deadline_us;
@@ -820,6 +822,12 @@ static void start_location_service_discovery(uint16_t conn_handle) {
   discovery_started(rc);
 }
 
+static void mtu_exchange_timed_out(void) {
+  ESP_LOGW(TAG, "MTU exchange timed out; reconnecting without it");
+  current_camera()->mtu_unanswered = true;
+  reconnect_camera_discovery();
+}
+
 static int mtu_exchanged_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error, uint16_t mtu,
                             void *arg) {
@@ -827,9 +835,7 @@ static int mtu_exchanged_cb(uint16_t conn_handle,
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
-    ESP_LOGW(TAG, "MTU exchange timed out; reconnecting without it");
-    current_camera()->mtu_unanswered = true;
-    reconnect_camera_discovery();
+    mtu_exchange_timed_out();
     return 0;
   }
   if (error->status == 0) {
@@ -1333,6 +1339,12 @@ static void retry_camera_setup(void) {
     }
     ESP_LOGI(TAG, "Retrying BLE security");
     start_security();
+    return;
+  }
+
+  if (s_discovery_in_progress && s_disc_state == DISC_MTU &&
+      now - s_last_disc_attempt_us > MTU_ANSWER_TIMEOUT_US) {
+    mtu_exchange_timed_out();
     return;
   }
 

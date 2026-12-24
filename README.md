@@ -459,6 +459,11 @@ normal 30–50 ms range to save battery, unless the camera chose its own interva
 If the link drops during setup, AlphaLoc remembers to use the normal range for
 that camera in RAM.
 
+The Sony A7V negotiated an MTU of 256 bytes in testing. If a camera leaves
+the MTU request unanswered for five seconds, AlphaLoc reconnects on the next
+setup check and skips that request for the camera. It can send locations in
+multiple parts at the default MTU of 23 bytes.
+
 ```
 ADV (Sony) --> connect --> encrypt --> request larger MTU
   |

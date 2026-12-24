@@ -1317,6 +1317,39 @@ static void linking(bool on) {
   notify(DD01, data, sizeof(data));
 }
 
+static void test_mtu_unanswered(void) {
+  prepare_camera(23);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  check("MTU requested", s_host.mtu_cb != NULL);
+  run_for(5 * SECOND);
+  check("allow five seconds for MTU reply", !s_host.terminates);
+  run_for(SECOND);
+  check("unanswered MTU ends link", s_host.terminates == 1);
+  mtu_answered();
+  check("late MTU reply ignored", !s_host.svc_discoveries);
+  link_lost();
+  s_host.mtu_cb = NULL;
+  check("reconnect after MTU timeout", camera_advert());
+  connected();
+  encryption_result(0);
+  check("skip MTU on retry", !s_host.mtu_cb && s_host.svc_discoveries == 1);
+  run_for(10 * SECOND);
+  check("deliver with long writes", s_host.terminates == 1 &&
+        s_camera.long_writes == 1 && ble_client_location_delivered());
+
+  boot(true);
+  camera_advert();
+  connected();
+  encryption_result(0);
+  run_for(5 * SECOND);
+  mtu_answered();
+  run_for(10 * SECOND);
+  check("slow MTU reply keeps link",
+        !s_host.terminates && s_host.svc_discoveries == 1);
+}
+
 static void test_setup_interval(void) {
   prepare_camera(256);
   check("15 ms setup", camera_advert() && !s_host.default_params &&
@@ -2006,6 +2039,7 @@ int main(void) {
   test_encryption_reported_but_off();
   test_all_zero_address();
   test_setup_interval();
+  test_mtu_unanswered();
   test_camera_interval_request(BLE_GAP_EVENT_CONN_UPDATE_REQ);
   test_camera_interval_request(BLE_GAP_EVENT_L2CAP_UPDATE_REQ);
   test_interval_during_enable(false);
