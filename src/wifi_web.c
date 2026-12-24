@@ -576,7 +576,7 @@ static void render_position(char *out, size_t out_len) {
 static const char *reset_reason_str(void) {
   switch (esp_reset_reason()) {
   case ESP_RST_POWERON:
-    // The boards also report a press of RESET as power-on.
+    // The Feather also reports a press of RESET as power-on.
     return "power-on or reset button";
   case ESP_RST_SW:
     return "software restart";

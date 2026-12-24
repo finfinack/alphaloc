@@ -14,14 +14,14 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 
 ## Hardware Support
 
-The project is set up for **PlatformIO** and currently supports:
+AlphaLoc targets the [**Adafruit Feather ESP32-S3**](https://learn.adafruit.com/adafruit-esp32-s3-feather/overview)
+with 8 MB of flash. The standard PlatformIO environment is `esp32s3`.
 
-| Board | Environment | Pinout |
-|-------|-------------|--------|
-| [**DFRobot Beetle ESP32-C6**](https://wiki.dfrobot.com/SKU_DFR1117_Beetle_ESP32_C6) | `esp32c6` | GPS TX: 5, GPS RX: 4, NeoPixel: 6 |
-| [**Adafruit Feather ESP32-S3**](https://learn.adafruit.com/adafruit-esp32-s3-feather/overview)| `esp32s3` | GPS TX: 39, GPS RX: 38, NeoPixel: 6 |
-
-You can easily adapt it to other ESP32 boards by modifying `platformio.ini`.
+| Feather pin | Connect to |
+|-------------|------------|
+| GPIO 39 (TX) | GPS RX |
+| GPIO 38 (RX) | GPS TX |
+| GPIO 6 | NeoPixel data input |
 
 ### Displays (Optional)
 
@@ -94,13 +94,15 @@ it to find the camera faster when you switch it back on.
 
 ### 1. Initial Setup
 
-1. Connect your GPS module (e.g., GY-GPS6MV2 or an Adafruit Ultimate GPS Featherwing) to the defined TX/RX pins.
+1. Stack the Adafruit Ultimate GPS FeatherWing or wire your GPS module using the [pin table](#hardware-support).
 
 2. Flash the firmware using PlatformIO.
 
    ```bash
-   pio run -e esp32c6 -t upload
+   pio run -e esp32s3 -t upload
    ```
+
+   For a display, replace `esp32s3` with the [matching environment](#displays-optional), such as `esp32s3-oledwing` for the OLED FeatherWing.
 
 3. Power on the device.
 
@@ -138,7 +140,7 @@ The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multi
     *   🟣 **Violet**: *Fake* GPS fix (injected when `ALPHALOC_FAKE_GPS=1`).
     *   🔴 **Red**: No position to send. The web page shows `no lock` with satellite counts while the receiver searches. If more than 5 seconds pass without a GPS sentence with a valid checksum, it shows `no data from GPS module`. Check the wiring and baud rate.
 3.  **Third Flash: Battery Level (Optional)**
-    *   Skipped without a battery monitor (such as on the ESP32-C6) or a valid reading.
+    *   Skipped without a battery monitor or a valid reading.
     *   🟢 **Green**: > 50%
     *   🟡 **Yellow**: > 30%
     *   🔴 **Red**: <= 30%
@@ -190,7 +192,7 @@ switches on.
 | Short | Switches the display on, or makes it bright again. |
 | 3 seconds | Opens the configuration window. If the page has kept WiFi on, it reopens pairing. |
 
-This works with the BOOT button of both boards and with button A of the OLED
+This works with the BOOT button on the Feather and with button A of the OLED
 FeatherWing. Do not hold BOOT while switching on or resetting, because the board
 then waits for new firmware instead of starting. The other FeatherWing buttons do
 nothing; button B shares its pin with the LED.
@@ -229,7 +231,7 @@ removes it.
 
 The page follows the light or dark mode of your phone or computer. The status
 refreshes every three seconds and shows uptime and the most recent reset reason.
-The boards report both power-on and a press of RESET the same way. An automatic
+The Feather reports both power-on and a press of RESET the same way. An automatic
 startup retry appears as a software restart.
 
 The last position links to OpenStreetMap, which receives the position only when
@@ -478,23 +480,13 @@ a fix, when the camera focuses, and at the **Send Interval**:
 This project uses the Espressif IoT Development Framework (ESP-IDF) within PlatformIO.
 Check `platformio.ini` for build flags and pin definitions.
 
-```ini
-; Example Override
-build_flags =
-  -DGPS_UART_TX_PIN=5
-  -DGPS_UART_RX_PIN=4
+```bash
+pio run -e esp32s3
 ```
 
 ### Build Environments
 
-The `platformio.ini` file defines several build environments for different purposes:
-
-*   **`env:esp32c6`**: The standard production build for the ESP32-C6. Optimized for size. AlphaLoc itself logs nothing, and the system only warnings and errors.
-*   **`env:esp32c6-debug`**: A debugging environment.
-    *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
-    *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`. Track recording and automatic deletion are disabled.
-*   **`env:esp32c6-debug-gps`**: Debugging environment using *real* GPS data but with verbose logging enabled.
-*   **`env:esp32s3`**: The same for the ESP32-S3.
+*   **`env:esp32s3`** — Standard production build with real GPS, optimized for size. Application logging is off, but the serial console still prints the generated hotspot password.
 *   **`env:esp32s3-debug`**: A debugging environment.
     *   Enables verbose logging (`ALPHALOC_VERBOSE=1`).
     *   **Enables Fake GPS (`ALPHALOC_FAKE_GPS=1`)**: Simulates a stationary location (Munich) for testing without a GPS module or satellite lock. The camera may set its clock to the wrong time, see `ALPHALOC_FAKE_GPS`. Track recording and automatic deletion are disabled.
@@ -510,23 +502,23 @@ You can customize the firmware behavior using these compilation flags in `platfo
 | `ALPHALOC_WIFI_WEB` | Enable internal settings web server. Set to `0` to remove WiFi stack and save power/flash. | `1` |
 | `ALPHALOC_VERBOSE` | Enable extensive debug logging to serial UART. | `0` |
 | `ALPHALOC_FAKE_GPS` | Ignore UART GPS and output a static test location. The time is the build time plus the time since power-on, so it is wrong. Switch off the automatic time correction of the camera, or check its clock afterwards. Track recording and automatic deletion are disabled. Download and **Delete track** still work. | `0` |
-| `ALPHALOC_NEOPIXEL_PIN`| GPIO pin number for the WS2812B NeoPixel. | (Board dependent) |
+| `ALPHALOC_NEOPIXEL_PIN`| GPIO pin number for the WS2812B NeoPixel. | `6` |
 | `ALPHALOC_BUTTON_PIN`, `ALPHALOC_BUTTON_2_PIN` | GPIO pins of buttons that connect to ground. Both do the same. | BOOT button; button A in `esp32s3-oledwing` |
-| `ALPHALOC_BATTERY_MONITOR` | Enable MAX17048 / LC709203F battery monitor over I2C. | `0` |
+| `ALPHALOC_BATTERY_MONITOR` | Enable MAX17048 / LC709203F battery monitor over I2C. | `1` |
 | `ALPHALOC_BATTERY_OFF_MV` | Switch off below this battery voltage, in millivolts, see below. `0` never switches off. | `3400` |
-| `ALPHALOC_BATTERY_SDA_PIN` | I2C SDA pin for battery monitor. | (Board dependent) |
-| `ALPHALOC_BATTERY_SCL_PIN` | I2C SCL pin for battery monitor. | (Board dependent) |
-| `ALPHALOC_BATTERY_I2C_POWER_PIN` | Optional power-enable pin for I2C battery monitor. | (Unset) |
+| `ALPHALOC_BATTERY_SDA_PIN` | I2C SDA pin for battery monitor. | `3` |
+| `ALPHALOC_BATTERY_SCL_PIN` | I2C SCL pin for battery monitor. | `4` |
+| `ALPHALOC_BATTERY_I2C_POWER_PIN` | Power-enable pin for I2C battery monitor. | `7` |
 | `ALPHALOC_DISPLAY_SSD1315` | Enable the 64x32 display. Uses the I2C pins of the battery monitor, and keeps `ALPHALOC_BATTERY_I2C_POWER_PIN` on. | `0` |
 | `ALPHALOC_DISPLAY_SSD1306` | Enable the 128x32 display. Uses the I2C bus in the same way. | `0` |
 | `ALPHALOC_DISPLAY_I2C_ADDR` | I2C address of the 64x32 or 128x32 display. | `0x3C` |
 | `ALPHALOC_DISPLAY_COLUMN_OFFSET` | First column of the 64x32 or 128x32 display. On the 64x32 display, try `0` if the picture is cut off or shifted. | `32` (64x32), `0` (128x32) |
 | `ALPHALOC_DISPLAY_SSD1351` | Enable the 128x128 RGB display. | `0` |
-| `ALPHALOC_DISPLAY_MOSI_PIN`, `_SCK_PIN`, `_CS_PIN`, `_DC_PIN`, `_RST_PIN` | Pins of the RGB display. | (Board dependent) |
+| `ALPHALOC_DISPLAY_MOSI_PIN`, `_SCK_PIN`, `_CS_PIN`, `_DC_PIN`, `_RST_PIN` | Pins of the RGB display. | `35`, `36`, `10`, `11`, `12` in `esp32s3-rgb` |
 | `ALPHALOC_DISPLAY_ROTATION` | Quarter turns: `0` to `3`, or `0` and `2` on the one-colour displays. | `0` (`3` in `esp32s3-rgb`) |
 | `ALPHALOC_LC709203F_APA` | LC709203F pack-size adjustment for a standard 3.7 V / 4.2 V LiPo. | `0x10` (500 mAh) |
-| `GPS_UART_TX_PIN` | TX Pin for GPS Serial (Connects to GPS RX). | (Board dependent) |
-| `GPS_UART_RX_PIN` | RX Pin for GPS Serial (Connects to GPS TX). | (Board dependent) |
+| `GPS_UART_TX_PIN` | Feather TX pin connected to GPS RX. | `39` |
+| `GPS_UART_RX_PIN` | Feather RX pin connected to GPS TX. | `38` |
 | `GPS_UART_BAUD` | Baud rate of the GPS module. | `9600` |
 | `ALPHALOC_STEMMA_QT_DISABLE_PIN` | Pin that switches off the power of an unused STEMMA QT connector. Do not set it on the Feather ESP32-S3 (pin 7), where the battery monitor needs that power. | (Unset) |
 | `ALPHALOC_LIGHT_SLEEP` | Experimental, do not enable: GPS data is lost while the chip sleeps. | `0` |
@@ -552,7 +544,7 @@ after power-on.
 
 #### Low Battery
 
-With a battery monitor (ESP32-S3), AlphaLoc switches itself off when three
+With a battery monitor, AlphaLoc switches itself off when three
 readings in a row, 10 seconds apart, are below 3.4 V. This protects the battery
 from being discharged too far. The LED and display go dark and the camera loses
 the connection. Charge the battery, then press **BOOT** or **RESET** to start again.
@@ -562,7 +554,6 @@ the connection. Charge the battery, then press **BOOT** or **RESET** to start ag
 - Only MediaTek receivers such as the Adafruit Ultimate GPS go into standby. Others,
   such as the u-blox NEO-6M, keep running and can still empty the battery in a day
   or less. Use a power switch with them.
-- The ESP32-C6 build cannot measure the battery and does not switch off.
 
 **Security Best Practices:**
 - Set a strong hotspot password on the web page after first boot.
