@@ -686,6 +686,9 @@ int ble_npl_callout_init(struct ble_npl_callout *callout,
 int ble_npl_callout_reset(struct ble_npl_callout *callout,
                           ble_npl_time_t ticks) {
   s_host.callout_resets++;
+  if (s_host.fail_callouts) {
+    return BLE_HS_ENOMEM;
+  }
   callout->armed = true;
   callout->due_us = s_now + (int64_t)ticks * 1000;
   return 0;
@@ -1992,7 +1995,13 @@ static void test_unreported_link(void) {
 
 static void test_forget(void) {
   start_camera(256);
+  s_host.fail_callouts = true;
+  check("forget scheduling failure reported", !ble_client_forget_cameras());
+  s_host.fail_callouts = false;
+  int resets = s_host.callout_resets;
   check("forget accepted", ble_client_forget_cameras());
+  check("duplicate forget accepted", ble_client_forget_cameras());
+  check("forget scheduled once", s_host.callout_resets == resets + 1);
   run_for(SECOND);
   check("forget stops location delivery immediately",
         !ble_client_is_accepting_location() &&
@@ -2004,6 +2013,21 @@ static void test_forget(void) {
   // As for every link that was told to end: restart if it never ends.
   run_for(80 * SECOND);
   check("restart when the forgotten link never ends", s_restart_at_us != 0);
+}
+
+static void test_forget_again(void) {
+  boot(true);
+  check("first forget accepted", ble_client_forget_cameras());
+  run_for(10000);
+  int resets = s_host.callout_resets;
+  check("later forget scheduled", ble_client_forget_cameras() &&
+        s_host.callout_resets == resets + 1);
+
+  // A new start drops the pending request.
+  boot(true);
+  check("forget accepted after restart", ble_client_forget_cameras());
+  run_for(10000);
+  check("forget ran after restart", shown_bonds() == 0);
 }
 
 static void test_host_reset_while_connected(void) {
@@ -2142,6 +2166,7 @@ int main(void) {
   test_unexpected_link();
   test_unreported_link();
   test_forget();
+  test_forget_again();
   test_host_reset_while_connected();
   test_no_false_restart();
   test_link_vanished_while_ending();

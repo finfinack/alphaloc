@@ -268,6 +268,7 @@ static struct ble_npl_callout s_location_callout;
 static bool s_location_callout_initialized;
 static struct ble_npl_callout s_forget_callout;
 static bool s_forget_callout_initialized;
+static atomic_bool s_forget_pending;
 
 // A location counts as delivered for two send intervals, at least 10 s, plus a
 // margin for the write itself.
@@ -2092,6 +2093,7 @@ void ble_client_get_bond_count(int *count, int *max) {
 
 static void forget_cameras_cb(struct ble_npl_event *event) {
   (void)event;
+  atomic_store(&s_forget_pending, false);
   ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
   int num = load_bonded_peers(peers);
   // Not ble_gap_unpair(): it fails while scanning or advertising.
@@ -2114,10 +2116,20 @@ static void forget_cameras_cb(struct ble_npl_event *event) {
 }
 
 bool ble_client_forget_cameras(void) {
-  // The bond store belongs to the host task, so run it there.
-  return s_forget_callout_initialized &&
-         ble_npl_callout_reset(&s_forget_callout,
-                               ble_npl_time_ms_to_ticks32(1)) == 0;
+  if (!s_forget_callout_initialized) {
+    return false;
+  }
+  // Re-arming a queued callout can rebuild NimBLE's host queue from the
+  // HTTP task on another core. Share the pending request until dequeued.
+  if (atomic_exchange(&s_forget_pending, true)) {
+    return true;
+  }
+  if (ble_npl_callout_reset(&s_forget_callout,
+                            ble_npl_time_ms_to_ticks32(1)) != 0) {
+    atomic_store(&s_forget_pending, false);
+    return false;
+  }
+  return true;
 }
 
 // The camera link is gone, with or without a disconnect event.
@@ -2647,6 +2659,7 @@ bool ble_client_init(const app_config_t *cfg) {
   s_restart_wanted = false;
   s_unsynced_since_us = 0;
   memset(s_seen_devices, 0, sizeof(s_seen_devices));
+  atomic_store(&s_forget_pending, false);
   s_dd21_retry = 0;
   s_location_enabled = false;
   s_loc_enable_in_flight = false;
