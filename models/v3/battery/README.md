@@ -1,145 +1,155 @@
 # AlphaLoc RGB v3 with USB-C and battery backup
 
-The **56 × 96 × 39.5 mm** shell measures **57.8 mm across the switch guards**.
-Both battery sizes have a slide switch on the left, a centred 1.5-inch
-window, an angled USB-C cable and a captive keeper. The GPS patch sits
-to the left and the Wi-Fi/BLE strip sits above the USB plug.
+This case pairs a 1.5″ Waveshare RGB OLED with a USB power bank and a
+protected single-cell backup pack. The switch is on the left and the pack
+sits on the right. The **56 × 96 × 39.5 mm** shell measures **57.8 mm**
+across the switch guards.
 
-**Already have the slide switch version?** Reprint only the base for the
-screwless S3 mount and switch retaining lip. If upgrading from a battery
-case without the switch, also print the display frame. Reuse the lid and
-USB keeper in either case.
+Use the [illustrated guide](../AlphaLoc-assembly.pdf) for parts and
+wiring on pages 2–5, the cable keeper and RGB display on pages 7 and 9,
+and battery installation and testing on pages 10–13. **Thread both ties
+before seating the S3.**
 
-![Battery and switch installation with sections through the saddle and display frame](layout.png)
+## Choose a plate and print
 
-## Choose one plate
+Measure the complete insulated pack including protection board, end caps
+and wrap. Check the lead exit and length. Choose the saddle radius and
+end-stop spacing that fit your pack.
 
-Measure the complete insulated pack, including its protection board, end
-caps and wrap. Check where the leads emerge. The two bases have different
-saddle radii and end stops. Both plates include the same new frame and
-lid and the standard RGB keeper.
-
-| Nominal pack body | Print at 100% | Assembled case |
+| Pack body | Complete plate | Assembled case |
 |---|---|---|
-| Ø18.4 × 65 mm, measured size | [65 mm plate](rgb-battery-65.3mf) | [STEP](rgb-battery-65.step) |
+| Ø18.4 × 65 mm | [65 mm plate](rgb-battery-65.3mf) | [STEP](rgb-battery-65.step) |
 | Ø19 × 69 mm allowance | [69 mm plate](rgb-battery.3mf) | [STEP](rgb-battery.step) |
 
-Both plates include the same [thicker lid tabs](../README.md#reprint-only-the-lid).
-Print just the lid group to upgrade an existing 56 mm battery case.
-The left tabs have clearance for the frame socket, Wi-Fi lead and GPS guide.
-To check tie fit separately, run `battery.py --extras` to generate
-`saddle-test.3mf` from the 69 mm base. Both sizes use the same curved
-3.6 × 1.5 mm through-hole. Try a 2.5 × 1 mm nylon tie and an inert cylinder.
-Keep supports out of the passage. Check for sag across the opening, sharp
-edges and cracks. Each saddle has a 19.2 × 12 mm footprint with a 1.2 mm
-floor under the tunnel. Two braced stops leave a 4 mm lead exit.
+**Prefer plain PETG over PLA** for the hooks and snap tabs. Use the
+[print settings and inspection steps](../README.md#print-and-inspect)
+for the base, battery display frame, lid with both flush inlays and RGB
+keeper. Print at **100%** in the supplied orientations with the appropriate
+PETG profile. Start with a 0.4 mm nozzle and 0.2 mm layers.
 
-## Power and wiring
+Inspect both curved 3.6 × 1.5 mm tie passages. Keep supports out and
+check for sag, sharp edges or cracks. Try two 2.5 × 1 mm nylon ties with
+an inert cylinder the size of the insulated pack. Confirm both ties pass
+freely and the cylinder seats evenly between the stops.
+
+![Battery installation with the switch, lead route, tie tunnel and frame clearance](layout.png)
+
+## Parts and power
+
+Gather the [Feather, GPS, antennas and headers](../README.md#prepare-the-electronics),
+[RGB display and four spacer screws](../README.md#rgb-display), an angled
+USB-C cable, a power bank, two nylon ties, a slide switch, insulated leads
+and a multimeter. The S3 uses the [four printed hooks](../README.md#screwless-s3-mount).
 
 Use a **protected, factory-wired 1S 3.7 V Li-ion pack** rated for 4.2 V
-charging, with a matching two-pin JST-PH plug. Verify polarity against the
-Feather and check the pack's charge-current rating before connection.
-[Adafruit #1781](https://www.adafruit.com/product/1781) is an example
-listed at Ø18 × 69 mm. Check the actual fit, lead length and free play.
-Dimensions alone cannot establish electrical compatibility.
+charging with a matching two-pin JST-PH plug. Verify polarity against the
+Feather and check that the pack accepts the charger’s current before
+connection. [Adafruit #1781](https://www.adafruit.com/product/1781) is
+listed at Ø18 × 69 mm. Check fit and free play with the actual pack.
 [Avoid loose 18650 cells](https://www.cpsc.gov/Newsroom/News-Releases/2021/CPSC-Issues-Consumer-Safety-Warning-Serious-Injury-or-Death-Can-Occur-if-Lithium-Ion-Battery-Cells-Are-Separated-from-Battery-Packs-and-Used-to-Power-Devices).
 
-| Source | Connection on the Feather ESP32-S3 #5885 |
-|---|---|
-| External power bank | UGREEN angled cable into USB-C |
-| Internal backup | Protected pack into the battery JST jack |
+Connect the bank to **USB-C** and the backup pack to the **battery JST
+jack**. The [Feather power circuit](https://learn.adafruit.com/adafruit-esp32-s3-feather/power-management)
+uses USB when available, charges the pack and switches to battery power
+when USB disappears. Keep the GPS and display on regulated 3V.
 
-The [S3 power circuit](https://learn.adafruit.com/adafruit-esp32-s3-feather/power-management)
-uses USB when available, charges the connected pack and switches to the pack
-when USB power disappears. Keep both connections separate. Leave the GPS
-and OLED on the regulated 3V rail as shown on pages 3–4 of the
-[v3 guide](../AlphaLoc-assembly.pdf). Disconnect **both** power sources
-before soldering or servicing. Removing USB alone leaves the unit running
-if the switch is on.
+**Disconnect USB and the pack before soldering or servicing.** The switch
+controls the regulator. In O, USB can still charge the pack and there can
+be standby drain.
 
-### Left side power switch
+## Wire the switch
 
-| Slider position | Contact between Feather EN and GND | Result |
+Orient the open case with GPS up and USB down. Use the
+[Feather EN pin](https://learn.adafruit.com/adafruit-esp32-s3-feather/pinouts)
+between BAT and USB. Leave RST free.
+
+| Slider position | EN to GND | Result |
 |---|---|---|
-| I toward GPS | Open | Runs from USB or the internal pack |
-| O toward USB | Closed | Main 3.3 V rail off, USB charging still available |
+| I toward GPS | Open | Runs from USB or the pack |
+| O toward USB | Closed | Main 3.3 V rail off, USB charging available |
 
-Use the [Feather header pin labelled EN](https://learn.adafruit.com/adafruit-esp32-s3-feather/pinouts)
-between BAT and USB. It controls the regulator. RST is a different pin.
-The switch leaves the battery and USB power circuits connected. Expect
-some standby drain in O.
+1. Check the switch against the pocket. The design assumes an
+   8.5 × 3.9 × 4 mm body, 4 mm slider and 5 mm straight terminals.
+   The 6.4 × 5 mm opening allows a 5.4 × 2.8 mm slider envelope across
+   both positions. Verify full travel.
+2. Hold the disconnected switch as installed. Use a continuity meter to
+   find the pair that closes only at O and opens at I. On a three-pin
+   switch, try the centre and one outer terminal. Verify the pair before
+   soldering.
+3. With both supplies unplugged, wire that pair to EN and GND, one wire
+   per pin. **Never connect the switch across BAT and GND.** Insulate
+   both joints and the unused terminal separately. The insulated row has
+   6.7 × 1.8 mm of space and only 0.3 mm clearance to the board envelope.
 
-1. With the switch disconnected, orient it as installed. Use a multimeter
-   in continuity mode to find the pair that closes only at O and opens at I.
-   On a typical three-pin slide switch this is the centre and one outer
-   terminal. Verify which outer terminal works before soldering.
-2. With the battery and USB unplugged, wire that pair to EN and GND,
-   one wire per pin. Leave the third terminal unconnected. Insulate each
-   joint and the unused terminal individually. Keep all three clear of
-   the GPS board. Never wire the switch across BAT and GND.
-3. Check fit before applying power. The body is 8.5 × 3.9 × 4 mm with a
-   4 mm slider and 5 mm straight terminals. The 6.4 × 5 mm opening assumes
-   the slider occupies at most 5.4 × 2.8 mm across both positions. Verify
-   full travel. The model allows 6.7 mm across the insulated pin row and
-   1.8 mm thickness, with just 0.3 mm to the board envelope. Stop if the
-   frame presses on a joint or the terminals touch the board.
+## Assembly
 
-## Assembly changes for this case
+Dry-fit the full assembly with the inert cylinder first. Keep both supply
+leads disconnected until the mechanical and electrical checks pass.
 
-Both battery lengths use the [screwless S3 mount](../README.md#screwless-s3-mount).
-To replace a matching v3 base with S3 screw holes, keep the lid, switch
-frame and keeper. The RGB display still needs its four spacer screws.
+1. **Thread the ties.** Feed each tie through its saddle from the board
+   side. Leave the heads inboard and tails pointing up the right wall.
+2. **Fit the controller.** Connect the Wi-Fi strip to the S3 w.FL socket.
+   If the battery jack will be hard to reach, fit a short, polarity-checked
+   JST-PH extension. The space above the USB boot for an inline connection
+   is 22 × 8 × 6 mm. Check the connector and wire bends. Keep solder tails
+   under the board at most 2.3 mm long.
+3. **Seat the USB plug and S3 together.** Insert the angled plug into
+   the board with the cable exiting right. Lower the S3 onto the four
+   short pins and press the PCB edges evenly until all four hooks engage.
+   Check the board lies flat and the leads and ties are clear. Slide the
+   keeper down both rails, narrow face out and semicircle over the jacket.
+4. **Seat the switch.** Hold it about 1.2 mm above the left shelf, pins
+   inward. Guide the slider through the wall from inside and lower the
+   body behind the 0.75 mm retaining lip. Keep the case face up until
+   the frame holds the switch down. Route the wires through the frame
+   relief into the centre opening. Check the insulated pins clear the lip
+   and the GPS board.
+5. **Fit the antennas and GPS Wing.** Slide the Wi-Fi strip into the short
+   wall pocket above USB with the liner against the wall, solder inward and
+   feed to the left. Fit the optional 25 × 25 × 8 mm active GPS patch into
+   the offset top cradle, ceramic toward the sky. Seat the GPS Wing and
+   connect the patch to u.FL. Keep coax clear of ties and lid tabs.
+6. **Route the pack leads.** Once the trial fit passes, lower the
+   disconnected pack with the wires toward USB. Guide them through the
+   4 mm gap between the braced stops, over the USB boot and around the
+   left frame post to the JST jack. Stop if the wires rub or kink, or if
+   the pack can slide, rock or touch a screw.
+7. **Secure the pack.** Snug both ties by hand without denting the wrap.
+   Put each head on the upper shoulder facing the boards. A
+   4.2 × 4.8 × 4 mm head there has 0.5 mm nominal clearance to the frame.
+   A head on top of the pack blocks the frame.
+8. **Fit the RGB frame.** Follow the [display wiring and mounting steps](../README.md#rgb-display).
+   Point the connector toward USB. Check the screw heads, leads and
+   switch terminals as the frame drops onto the four posts. It should
+   seat freely. Test full switch travel again.
 
-1. Dry-fit everything unpowered with a dummy pack. Feed both ties through
-   the saddles from the board side before installing the electronics. Leave
-   the tails projecting up along the right wall. Keep the locks inboard.
-2. Keep the pack and bank disconnected. Fit the USB plug to the Feather
-   first. Lower both onto the four short pins. Press the S3 edges until
-   all four hooks engage. Keep the JST lead and ties outside the hooks.
-   If the battery jack is hard to reach, prefit a short,
-   polarity-checked JST-PH extension. Space above the USB boot for an inline
-   connection is 22 × 8 × 6 mm. Check the actual connectors and wire bends.
-   Slide the keeper down its rails with the semicircle over the cable.
-3. Hold the switch about 1.2 mm above the left shelf, pins facing inward.
-   Slide the lever through the wall from inside, then lower the body
-   between the wall and the 0.75 mm lip shown in orange. The lip is part
-   of the base. It stops inward sliding while the frame is off. Keep the
-   case face up until the frame prevents lifting. Check that the insulated
-   pins clear the lip, then route the wires through the frame relief into
-   the central opening. To remove the switch, lift the frame and raise the
-   switch body clear of the lip before moving it inward.
-4. Slide the Wi-Fi strip into the short wall pocket with its liner on,
-   solder inward and feed to the left. The closed lid rib limits lift to
-   0.7 mm. Seat the optional GPS patch in the offset cradle, ceramic toward
-   the sky. Route both coax leads clear of the ties and lid hooks.
-5. Lower the disconnected pack with the wires toward USB. Run the pair
-   between the two braced stops, over the USB boot and around the left
-   frame post to the JST jack. Keep slack away from the keeper and pins.
-   The illustration shows the route schematically. Stop if wires would
-   kink or rub or if the pack can slide, rock or bear against a screw.
-6. Snug both ties by hand without denting the wrap. Place each head on the
-   upper shoulder facing the boards. The model allows a 4.2 × 4.8 × 4 mm
-   head there, with 0.5 mm to the frame. A head on top of the pack will
-   obstruct the frame. Check clearance with the actual display screws and
-   leads before closing. The frame should seat without force.
-7. Check both switch positions with the frame in place. With wiring
-   complete, set O, connect the pack and verify the display stays off.
-   Slide to I and confirm startup.
-   Connect the bank, then unplug **at the bank** while GPS, display and
-   radios are active. Check uptime for resets. Repeat with the actual bank
-   shutting down and with USB restored. The cable stays captive at the case
-   until the lid and keeper are removed. Check GPS reception and BLE range
-   again with the case closed. Supervise charging and use.
+## First power and closing
 
-## Verification
+1. Inspect polarity, insulation and clearance. Check for shorts. Upload
+   `esp32s3-rgb` over USB with the pack disconnected, then unplug USB.
+2. Set O and connect the pack. The display should stay off. Slide to I
+   and confirm startup. Connect the power bank. With GPS, display and
+   radios active, unplug **at the bank** and check uptime for resets.
+   Repeat when the bank shuts itself off and when USB returns.
+3. Switch to O, unplug the bank and check that the wires clear the lid.
+   Engage both left hooks first, then press the right side shut. Stop if
+   the lid bows. Switch on and [test GPS and camera pairing](../README.md#test-and-close)
+   with the case closed. Supervise charging and use.
 
-Run [battery.py](../../battery.py) with the [FreeCAD setup](../../README.md#rebuild).
-The generator checks the printed solids and meshes, component clearances,
-pack and switch insertion, switch retention, tie paths, antenna insertion
-and keeper travel. The parts
-in the STEP files are the printable parts only. The electronics, pack,
-wires and ties in the illustration are clearance models.
+To open, unplug at the bank and set O. Release the right tabs with a
+plastic pick and unhook the left edge. Disconnect the pack before
+servicing. The cable stays captive until the keeper is out. To free the
+switch, lift off the frame and raise the switch above the lip before
+moving it inward.
 
-Both plates and the sample sliced in Bambu Studio at 0.2 mm. Physical
-strength, wire flexibility, RF performance, temperature and power-bank
-handover still need bench testing.
+## CAD and verification
+
+Run [battery.py](../../battery.py) with [FreeCAD’s Python](../README.md#rebuild)
+to generate both sizes. The optional `--extras` flag also produces
+`saddle-test.3mf` from the 69 mm base for trying a tie with an inert
+cylinder. STEP files contain the printable parts. The electronics, ties
+and wire routes in the illustrations are simplified.
+
+The CAD checks cover interference, insertion, switch retention, tie
+paths and keeper travel. Check physical fit, heat, hook strength, GPS and
+Bluetooth reception and power handover on the bench.
