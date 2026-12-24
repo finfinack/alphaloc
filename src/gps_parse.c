@@ -27,6 +27,8 @@
 #define GOOD_FIX_HOLD_US 10000000LL
 // Without an RMC sentence for this long, the receiver is taken to be silent.
 #define GPS_DATA_TIMEOUT_US 5000000LL
+// A fix this recent fits every Max GPS Age setting (MAX_GPS_AGE_MIN_S).
+#define SENDABLE_MAX_AGE_S 5U
 #define NO_SECOND (-1)
 
 // month must be 1..12.
@@ -483,21 +485,25 @@ bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us) {
   if (!nmea_checksum_valid(line)) {
     return false;
   }
+  bool locked = false;
   if (is_sentence(line, "GGA")) {
-    return feed_gga(state, line);
-  }
-  if (is_sentence(line, "RMC")) {
-    return feed_rmc(state, line, now_us);
-  }
-  if (is_sentence(line, "GSA")) {
+    locked = feed_gga(state, line);
+  } else if (is_sentence(line, "RMC")) {
+    locked = feed_rmc(state, line, now_us);
+  } else if (is_sentence(line, "GSA")) {
     state->gsa_constellations |= nmea_gsa_constellations(line);
     state->gsa_pending = true;
     state->gsa_supported = true;
-  }
-  if (is_sentence(line, "GSV")) {
+  } else if (is_sentence(line, "GSV")) {
     nmea_gsv_feed(&state->gsv, line, now_us);
   }
-  return false;
+  // A lock can arrive with an old pending RMC or a good fix held against
+  // weaker ones. Notify again when the first fresh position is stored.
+  bool sendable = state->status.has_lock && state->fix.time_valid &&
+                  gps_fix_usable(&state->fix, now_us, SENDABLE_MAX_AGE_S);
+  bool became_sendable = sendable && !state->sendable;
+  state->sendable = sendable;
+  return locked || became_sendable;
 }
 
 void gps_state_get_status(const gps_state_t *state, int64_t now_us,

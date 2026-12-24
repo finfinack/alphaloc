@@ -41,8 +41,8 @@ typedef struct {
   int tx_pin;
   int rx_pin;
   int baud_rate;
-  // Called by the GPS task when there is a lock where there was none before, so
-  // that the position need not wait for the next regular update. May be NULL.
+  // Called on a new lock and when a fresh position replaces a stale one,
+  // so the camera need not wait for the next regular update. May be NULL.
   void (*on_lock)(void *ctx);
   void *on_lock_ctx;
 } gps_config_t;

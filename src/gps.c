@@ -55,10 +55,10 @@ static void handle_line(const char *line) {
   if (xSemaphoreTake(s_fix_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
     return;
   }
-  bool locked = gps_state_feed(&s_state, line, esp_timer_get_time());
+  bool notify = gps_state_feed(&s_state, line, esp_timer_get_time());
   xSemaphoreGive(s_fix_mutex);
-  if (locked) {
-    VLOGI("GPS lock");
+  if (notify) {
+    VLOGI("GPS lock or fresh position");
     if (s_cfg.on_lock) {
       s_cfg.on_lock(s_cfg.on_lock_ctx);
     }

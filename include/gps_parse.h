@@ -20,6 +20,7 @@ typedef struct {
   // Time of day in the last dated RMC and when it last changed.
   int clock_second;
   int64_t clock_changed_us;
+  bool sendable; // The last sentence left a lock with a fresh position.
   // RMC has the position and GGA its quality. They belong together if they have
   // the same time. Receivers differ in which one they send first.
   gps_fix_t rmc_fix;
@@ -36,8 +37,8 @@ typedef struct {
 } gps_state_t;
 
 void gps_state_init(gps_state_t *state);
-// Takes one line without its line ending. Returns true if it gave a lock where
-// there was none before.
+// Takes one line without its line ending. Reports a new lock or the first
+// fresh position after a lock with a held or expired position.
 bool gps_state_feed(gps_state_t *state, const char *line, int64_t now_us);
 void gps_state_get_status(const gps_state_t *state, int64_t now_us,
                           gps_status_t *out);

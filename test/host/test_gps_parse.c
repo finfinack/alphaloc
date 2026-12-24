@@ -278,6 +278,39 @@ static void test_state(void) {
         s_state.status.constellations == GPS_CONSTELLATION_GLONASS);
 }
 
+static void test_first_sendable_position(void) {
+  const int64_t s = 1000000;
+  // The old RMC was still waiting for its GGA when the receiver fell silent.
+  start();
+  rmc(1, 1);
+  s_now += 301 * s;
+  check("pending RMC still reports a lock", rmc(2, 2));
+  check_state("old pending position", true, true, 1, 301 * s);
+  check("pending position expired", !gps_fix_usable(&s_state.fix, s_now, 300));
+  check("new position after silence reported", gga(2, 1, 8));
+  check_state("new position after silence", true, false, 2, 0);
+  s_now += s;
+  check("steady RMC waits for GGA", !rmc(3, 3));
+  check("no repeat notification", !gga(3, 1, 8));
+
+  // A good position held for ten seconds can exceed the configured max age.
+  start();
+  gga(1, 1, 8);
+  rmc(1, 1);
+  s_now += 6 * s;
+  gga(7, 1, 3);
+  check("lock after a gap reported", rmc(7, 2));
+  check_state("held after a gap", true, true, 1, 6 * s);
+  check("held position expired", !gps_fix_usable(&s_state.fix, s_now, 5));
+  s_now += 4 * s;
+  gga(11, 1, 3);
+  check("position after hold reported", rmc(11, 3));
+  check_state("after hold", true, true, 3, 0);
+  s_now += s;
+  gga(12, 1, 3);
+  check("no repeat notification for weak fixes", !rmc(12, 4));
+}
+
 static void test_receiver_clock(void) {
   const int64_t s = 1000000;
   start();
@@ -330,6 +363,7 @@ static void test_receiver_clock(void) {
 
 int main(void) {
   test_state();
+  test_first_sendable_position();
   test_receiver_clock();
   check_deg("4807.038", "N", true, 48.0 + 7.038 / 60.0);
   check_deg("01131.000", "E", false, 11.0 + 31.0 / 60.0);
