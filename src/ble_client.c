@@ -1784,6 +1784,7 @@ static bool schedule_location_send(void) {
 
 static void location_write_result(const struct ble_gatt_error *error) {
   if (error->status == 0) {
+    VLOGI("Location accepted");
     portENTER_CRITICAL(&s_client_lock);
     s_client.last_accept_us = esp_timer_get_time();
     portEXIT_CRITICAL(&s_client_lock);
@@ -2168,9 +2169,11 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         publish_camera_status(true);
         ESP_LOGI(TAG, "Connected to camera");
         struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(s_handles.conn_handle, &desc) == 0 &&
-            peer_is_bonded(&desc.peer_ota_addr)) {
-          ESP_LOGI(TAG, "Existing bond found; skipping pairing");
+        if (ble_gap_conn_find(s_handles.conn_handle, &desc) == 0) {
+          VLOGI("Connection interval %u x 1.25 ms", desc.conn_itvl);
+          if (peer_is_bonded(&desc.peer_ota_addr)) {
+            ESP_LOGI(TAG, "Existing bond found; skipping pairing");
+          }
         }
         VLOGI("Start security");
         start_security();
