@@ -16,6 +16,13 @@
 #include "ble_client.h"
 #include "gps.h"
 
+#if ALPHALOC_BLE_CONFIG
+// Anyone nearby can replace the hotspot password during setup. A camera
+// connection can stop advertising, and two tasks reset the advertising timer.
+// Writes block the BLE host on flash and can overwrite a concurrent web save.
+#warning "ALPHALOC_BLE_CONFIG=1 enables unauthenticated settings changes and has known reliability issues"
+#endif
+
 static const char *TAG = "ble_cfg_srv";
 
 typedef enum {

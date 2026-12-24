@@ -6,7 +6,7 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 
 - **Automatic Geotagging**: Sends GPS coordinates (latitude, longitude, time) to the camera.
 - **BLE Connection**: Emulates a smartphone location provider for Sony cameras.
-- **Dual Configuration**: Configurable via a Web Interface (WiFi) or BLE characteristics.
+- **Web Configuration** — Change settings over WiFi on your network or AlphaLoc's hotspot. All supplied builds disable configuration over BLE.
 - **Status Indicators**: NeoPixel (RGB LED) feedback for Camera connection, GPS fix, Battery, and WiFi status.
 - **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED, or an Adafruit OLED FeatherWing.
 - **Optional Track Log**: Records where you were and exports it as a GPX file. Off by default.
@@ -197,17 +197,13 @@ nothing; button B shares its pin with the LED.
 
 ### 6. Configuration
 
-> **⚠️ SECURITY WARNING**: The BLE configuration service is **DISABLED by default** for security reasons. When enabled, it allows **UNAUTHENTICATED access** to the device settings during the config window. Passwords can be replaced but not read. Only enable it (`ALPHALOC_BLE_CONFIG=1`) in trusted environments or for initial setup, then rebuild with it disabled.
+> **Security warning** — Keep BLE configuration disabled. With `ALPHALOC_BLE_CONFIG=1`, anyone nearby can change settings during the configuration window without authentication. They can replace passwords without reading them, including the hotspot password that protects the track log. Camera pairing and location sharing work with this service disabled.
 
 AlphaLoc opens a **Configuration Window** (default 5 minutes) when you power it on, press RESET, wake it with BOOT, or restart it from the web interface. After a crash, watchdog reset, or brown-out, the window stays closed. You can open it by holding a [button](#5-buttons) for 3 seconds.
 
 During the window, you can change settings via WiFi (if `ALPHALOC_WIFI_WEB=1`) or BLE (if `ALPHALOC_BLE_CONFIG=1`), and pair more cameras. Any device nearby that poses as a Sony camera can pair too, so keep the window short.
 
 A visible browser tab keeps WiFi on after the window closes. Pairing ends on time. To pair another camera while the page is open, hold the button for 3 seconds again. The new pairing window lasts for the configured time, subject to the one-hour limit on the whole WiFi session.
-
-BLE configuration uses a separate connection from the camera. After a config
-client disconnects, AlphaLoc advertises again while the configuration window
-remains open.
 
 #### Configuration Parameters
 
@@ -277,14 +273,16 @@ switch to a generated one, unless the build sets `ALPHALOC_DEFAULT_AP_PASS`.
 
 **Paired cameras**: AlphaLoc can store a few pairings, and the page shows how many
 are in use. When all are used, a new camera cannot pair. **Forget all** removes
-every pairing, including phones paired for BLE configuration. Then pair each
-camera again (see above), after deleting AlphaLoc on the camera.
+every pairing. Delete AlphaLoc on each camera, then pair each camera again.
 
-To enable this, set the build flag (`ALPHALOC_WIFI_WEB=1` in `platformio.ini`).
+All supplied builds enable the web page (`ALPHALOC_WIFI_WEB=1` in `platformio.ini`).
 
-#### Method B: BLE Configuration
+#### Method B: BLE Configuration (disabled by default)
 
-You can use a generic BLE app (like nRF Connect) to write to the configuration service.
+Only custom builds with `ALPHALOC_BLE_CONFIG=1` offer this service. It uses a
+separate connection from the camera. Connecting a camera can interrupt
+advertising, and a BLE write can delay camera communication or overwrite
+a simultaneous save from the web page.
 
 **Service UUID**: `A17E0001-1F4A-4F5B-9E5A-7B79D5B4F0B1`
 
@@ -326,7 +324,7 @@ build_flags =
   -DALPHALOC_DEFAULT_CAMERA_MAC_PREFIX="\"AA:BB:CC\""
 ```
 
-These values are used as defaults on first boot (or after a factory reset) and can still be changed later via the WiFi or BLE config UIs.
+These values are used as defaults on first boot (or after a factory reset) and can still be changed later on the web page.
 
 ### 7. Track Log
 
@@ -600,10 +598,8 @@ the connection. Charge the battery, then press **BOOT** or **RESET** to start ag
 - The ESP32-C6 build cannot measure the battery and does not switch off.
 
 **Security Best Practices:**
-- Keep `ALPHALOC_BLE_CONFIG=0` in production builds
-- Only enable BLE config for initial setup in controlled environments
-- Use WiFi config (`ALPHALOC_WIFI_WEB=1`) with strong AP password instead
-- Set your own hotspot password on the web page after first boot
+- Keep `ALPHALOC_BLE_CONFIG=0` and use the WiFi settings page.
+- Set a strong hotspot password on the web page after first boot.
 - Before passing AlphaLoc on, export any tracks you want to keep. Run
   `pio run -e <environment> -t erase` for your board to erase the entire flash.
   This removes the firmware, settings, pairing keys and track log. It also
