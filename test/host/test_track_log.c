@@ -17,8 +17,14 @@ static uint8_t s_mem[SECTORS * TRACK_SECTOR_SIZE];
 static int s_erases;
 static int s_writes_left = -1; // Power fails after these, if not negative.
 static bool s_read_fails;
+static bool s_fail_next_read;
+static bool s_fail_next_erase;
 
 static bool mem_read(uint32_t offset, void *data, size_t len) {
+  if (s_fail_next_read) {
+    s_fail_next_read = false;
+    return false;
+  }
   if (s_read_fails || offset + len > sizeof(s_mem)) {
     return false;
   }
@@ -46,6 +52,10 @@ static bool mem_write(uint32_t offset, const void *data, size_t len) {
 }
 
 static bool mem_erase(uint32_t offset, size_t len) {
+  if (s_fail_next_erase) {
+    s_fail_next_erase = false;
+    return false;
+  }
   if (offset % TRACK_SECTOR_SIZE != 0 || len != TRACK_SECTOR_SIZE ||
       offset + len > sizeof(s_mem)) {
     return false;
@@ -193,6 +203,43 @@ static void test_expiry(void) {
   expect("cleared flash", !in_memory(T0 + 9002));
   append(5, 3);
   check("continues after clear", 5, 3);
+}
+
+static void test_clear(void) {
+  reset(0xFF);
+  s_erases = 0;
+  expect("clear empty", track_log_clear(&s_log));
+  expect("no erase of blank sectors", s_erases == 0);
+  append(0, PER_SECTOR + 1);
+  s_erases = 0;
+  expect("clear two sectors", track_log_clear(&s_log));
+  expect("one erase per used sector", s_erases == 2);
+  check("cleared both sectors", 0, 0);
+
+  // An erased header can hide positions, even in the last slot.
+  append(0, PER_SECTOR);
+  memset(s_mem, 0xFF, TRACK_SECTOR_SIZE - sizeof(track_point_t));
+  expect("open with erased header", track_log_open(&s_log, &k_flash));
+  check("invisible point", 0, 0);
+  uint32_t last = T0 + PER_SECTOR - 1;
+  expect("point still in flash", in_memory(last));
+  s_erases = 0;
+  expect("clear damaged sector", track_log_clear(&s_log));
+  expect("hidden point erased", s_erases == 1 && !in_memory(last));
+
+  append(0, 1);
+  s_fail_next_read = true;
+  expect("report failed blank check", !track_log_clear(&s_log));
+  expect("unreadable sector erased", !in_memory(T0));
+
+  append(0, PER_SECTOR + 1);
+  s_fail_next_erase = true;
+  expect("report failed erase", !track_log_clear(&s_log));
+  expect("later sectors still cleared", !in_memory(T0 + PER_SECTOR));
+  check("failed sector still readable", 0, PER_SECTOR);
+  expect("retry clear", track_log_clear(&s_log));
+  append(7, 2);
+  check("continues after retry", 7, 2);
 }
 
 static void test_faults(void) {
@@ -353,6 +400,7 @@ static void test_gpx(void) {
 int main(void) {
   test_log();
   test_expiry();
+  test_clear();
   test_faults();
   test_read_while_writing();
   test_due();

@@ -4,7 +4,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <time.h>
 
 // A sector starts with a header, which takes the place of one point.
@@ -36,6 +35,7 @@ typedef struct {
 
 _Static_assert(sizeof(track_point_t) == SLOT_SIZE, "one point per slot");
 _Static_assert(sizeof(sector_header_t) == SLOT_SIZE, "one header per slot");
+_Static_assert(SLOTS % BATCH == 0, "read whole batches within a sector");
 
 static uint32_t slot_offset(uint32_t sector, uint32_t slot) {
   return sector * TRACK_SECTOR_SIZE + slot * SLOT_SIZE;
@@ -80,6 +80,15 @@ static uint32_t first_seq(const track_log_t *log) {
   return log->head_seq > log->sectors ? log->head_seq - log->sectors + 1 : 1;
 }
 
+static bool blank(const uint8_t *data, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    if (data[i] != 0xFF) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool track_log_open(track_log_t *log, const track_flash_t *flash) {
   *log = (track_log_t){.flash = flash,
                        .sectors = flash->size / TRACK_SECTOR_SIZE};
@@ -102,14 +111,11 @@ bool track_log_open(track_log_t *log, const track_flash_t *flash) {
   // Continue after the last slot that is not free. It may be damaged, if the
   // power failed while it was written.
   for (uint32_t slot = SLOTS - 1; slot >= FIRST_SLOT; --slot) {
-    static const uint8_t blank[SLOT_SIZE] = {
-        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     uint8_t data[SLOT_SIZE];
     if (!flash->read(slot_offset(log->head_sector, slot), data, sizeof(data))) {
       return false;
     }
-    if (memcmp(data, blank, sizeof(data)) != 0) {
+    if (!blank(data, sizeof(data))) {
       log->next_slot = slot + 1;
       return true;
     }
@@ -254,10 +260,25 @@ bool track_log_expire(track_log_t *log, uint32_t oldest, uint32_t newest) {
   return true;
 }
 
+// Skip a slow erase only if every byte is blank. A missing header
+// or a failed read can hide positions that still need deleting.
+static bool clear_sector(const track_log_t *log, uint32_t sector) {
+  uint8_t data[BATCH * SLOT_SIZE];
+  for (uint32_t slot = 0; slot < SLOTS; slot += BATCH) {
+    bool read_ok =
+        log->flash->read(slot_offset(sector, slot), data, sizeof(data));
+    if (!read_ok || !blank(data, sizeof(data))) {
+      bool erased = log->flash->erase(slot_offset(sector, 0), TRACK_SECTOR_SIZE);
+      return erased && read_ok;
+    }
+  }
+  return true;
+}
+
 bool track_log_clear(track_log_t *log) {
   bool ok = true;
   for (uint32_t sector = 0; sector < log->sectors; ++sector) {
-    ok = log->flash->erase(slot_offset(sector, 0), TRACK_SECTOR_SIZE) && ok;
+    ok = clear_sector(log, sector) && ok;
   }
   // After a failure, some points may be left.
   return track_log_open(log, log->flash) && ok;
