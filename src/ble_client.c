@@ -127,6 +127,7 @@ typedef struct {
   int64_t ignore_until_us;
   bool is_camera;
   bool pairing_closed; // Its pairing menu is not open.
+  bool retried_link_loss; // One immediate retry until encryption succeeds.
   bool mtu_unanswered; // It never answered the MTU request, so stop asking.
   char name[CONFIG_STR_MAX_32];
 } seen_device_t;
@@ -667,10 +668,24 @@ static void reconnect_camera_discovery(void) {
   schedule_camera_setup_retry();
 }
 
-// Ends a link that is not going to be encrypted, so that it does not block other
-// cameras until the setup deadline.
-static void drop_unencrypted_camera(void) {
-  ignore_camera();
+static bool enc_failure_is_link_loss(int status) {
+  return status == BLE_HS_ENOTCONN ||
+         status == BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO) ||
+         status == BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) ||
+         status == BLE_HS_HCI_ERR(BLE_ERR_CONN_TERM_LOCAL) ||
+         status == BLE_HS_HCI_ERR(BLE_ERR_LMP_LL_RSP_TMO) ||
+         status == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT);
+}
+
+static void drop_unencrypted_camera(bool link_lost) {
+  // A broken link says nothing about the key. Limit immediate retries so a
+  // camera that keeps dropping cannot block other cameras.
+  seen_device_t *dev = current_camera();
+  if (link_lost && !dev->retried_link_loss) {
+    dev->retried_link_loss = true;
+  } else {
+    ignore_camera();
+  }
   reconnect_camera_discovery();
 }
 
@@ -682,18 +697,18 @@ static void start_security(void) {
   if (rc == 0) {
     enum peer_bond bond = peer_bond_status(&desc.peer_id_addr);
     if (bond == BOND_ERROR) {
-      drop_unencrypted_camera();
+      drop_unencrypted_camera(false);
       return;
     }
     if (bond != BOND_READY && !pairing_allowed()) {
       ESP_LOGW(TAG, "Camera is not paired and the pairing window is closed");
-      drop_unencrypted_camera();
+      drop_unencrypted_camera(false);
       return;
     }
     // The NVS store persists new records only when the record count changes.
     // Remove just this incomplete identity before pairing again.
     if (bond == BOND_INCOMPLETE && !delete_peer_bond(&desc.peer_id_addr)) {
-      drop_unencrypted_camera();
+      drop_unencrypted_camera(false);
       return;
     }
     rc = ble_gap_security_initiate(s_handles.conn_handle);
@@ -2108,7 +2123,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
           ESP_LOGW(TAG, "Retrying pairing after missing or invalid camera key");
           start_security();
         } else {
-          drop_unencrypted_camera();
+          drop_unencrypted_camera(false);
         }
       } else {
         ESP_LOGW(TAG, "Camera connection lookup failed: %d", rc);
@@ -2116,9 +2131,10 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     } else if (!s_encrypted && has_bonded_peer()) {
       // Outside the pairing window, a wrong key can also mean that something else
       // uses the address of the camera, so keep the bond.
-      drop_unencrypted_camera();
+      drop_unencrypted_camera(enc_failure_is_link_loss(event->enc_change.status));
     }
     if (s_encrypted) {
+      current_camera()->retried_link_loss = false;
       s_bonded_camera = desc.sec_state.bonded;
       refresh_bond_count(); // Pairing may have added a bond.
       if (!s_retried_disc_after_enc && s_disc_state == DISC_NONE &&

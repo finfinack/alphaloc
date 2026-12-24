@@ -384,6 +384,8 @@ camera that does not send the tag is tried anyway.
 If a paired camera no longer accepts its key, for example because AlphaLoc was
 deleted on it, AlphaLoc pairs again only during the configuration window. At other
 times it disconnects, keeps the pairing and tries again after 15 seconds.
+If the link drops during encryption, AlphaLoc can retry that camera immediately
+once. Further drops incur the same 15-second wait until encryption succeeds.
 
 By default, AlphaLoc listens for camera advertisements for 45 ms out of every
 50 ms (90%). The scan duty cycle stays the same on USB and battery power, even

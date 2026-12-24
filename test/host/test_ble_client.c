@@ -942,6 +942,77 @@ static void test_all_zero_address(void) {
         s_host.bonded_count == 2 && s_host.peer_key_count == 2);
 }
 
+// The link is up, encryption ends with this status, then the link is gone.
+static void encryption_fails(int status) {
+  connected();
+  encryption_result(status);
+  link_lost();
+}
+
+// A link that breaks while it is being encrypted says nothing about the key.
+static void test_link_lost_while_encrypting(void) {
+  boot(true);
+  camera_advert();
+  encryption_fails(BLE_HS_ENOTCONN);
+  run_for(SECOND);
+  check("first loss: tried again at once", camera_advert());
+  int64_t failed_us = s_now;
+  encryption_fails(BLE_HS_ENOTCONN);
+  run_until(failed_us + SECOND);
+  check("second loss in a row: ignored", !camera_advert());
+  run_until(failed_us + 15 * SECOND - 1);
+  check("second loss in a row: ignored for 15 s", !camera_advert());
+  run_until(failed_us + 15 * SECOND);
+  check("second loss in a row: tried again after 15 s", camera_advert());
+  connected();
+  encryption_result(0);
+  link_lost();
+  camera_advert();
+  encryption_fails(BLE_HS_ENOTCONN);
+  run_for(SECOND);
+  check("loss after a good link: tried again at once", camera_advert());
+
+  boot(true);
+  camera_advert();
+  encryption_fails(BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO));
+  run_for(SECOND);
+  check("loss reported by the controller: tried again at once",
+        camera_advert());
+
+  // 30 s without an answer is not a lost link.
+  boot(true);
+  camera_advert();
+  failed_us = s_now;
+  encryption_fails(BLE_HS_ETIMEOUT);
+  run_until(failed_us + SECOND);
+  check("no answer: ignored", !camera_advert());
+  run_until(failed_us + 15 * SECOND);
+  check("no answer: tried again after 15 s", camera_advert());
+  check("no answer: pairing kept", s_host.bonded_count == 1);
+}
+
+static void test_loss_per_camera(void) {
+  boot(true);
+  add_bond(&CAMERA_B);
+  check("first camera connects", camera_advert());
+  encryption_fails(BLE_HS_ENOTCONN);
+  check("second camera connects",
+        advert(&CAMERA_B, SONY_ADV, sizeof(SONY_ADV)));
+  encryption_fails(BLE_HS_ENOTCONN);
+  check("second camera gets its own retry",
+        advert(&CAMERA_B, SONY_ADV, sizeof(SONY_ADV)));
+
+  boot(true);
+  ble_client_set_pairing_window(true);
+  run_for(11 * SECOND);
+  check("unpaired camera connects", stranger_advert());
+  encryption_fails(BLE_HS_ENOTCONN);
+  run_for(11 * SECOND);
+  check("unpaired camera still waits 15 s", !stranger_advert());
+  run_for(4 * SECOND);
+  check("unpaired camera can try again", stranger_advert());
+}
+
 int main(void) {
   test_adverts();
   test_scan_rounds();
@@ -950,6 +1021,8 @@ int main(void) {
   test_connect_dropped();
   test_setup_deadline();
   test_key_failure();
+  test_link_lost_while_encrypting();
+  test_loss_per_camera();
   test_pairing_window();
   test_bond_without_key();
   test_first_pairing();
