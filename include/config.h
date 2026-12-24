@@ -8,6 +8,7 @@
 
 #define CONFIG_STR_MAX_32 32
 #define CONFIG_STR_MAX_64 64
+#define CONFIG_SSID_MAX_BYTES 32
 
 #define GPS_INTERVAL_MIN_MS 1000U
 #define GPS_INTERVAL_MAX_MS 60000U
@@ -36,9 +37,9 @@ typedef struct
   char tz_rule[CONFIG_STR_MAX_64]; // See timezone.h; empty uses the offsets.
   int16_t tz_offset_min;
   int16_t dst_offset_min;
-  char wifi_ssid[CONFIG_STR_MAX_32];
+  char wifi_ssid[CONFIG_SSID_MAX_BYTES + 1];
   char wifi_pass[CONFIG_STR_MAX_64];
-  char ap_ssid[CONFIG_STR_MAX_32];
+  char ap_ssid[CONFIG_SSID_MAX_BYTES + 1];
   char ap_pass[CONFIG_STR_MAX_64];
 } app_config_t;
 

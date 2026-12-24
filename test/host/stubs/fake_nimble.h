@@ -10,6 +10,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -22,10 +23,6 @@
 #define MYNEWT_VAL_BLE_STORE_MAX_BONDS 3
 
 // ---- ESP-IDF ----
-typedef int esp_err_t;
-#define ESP_OK 0
-#define ESP_FAIL (-1)
-const char *esp_err_to_name(esp_err_t err);
 void esp_restart(void);
 #define RTC_NOINIT_ATTR
 typedef void *esp_task_wdt_user_handle_t;

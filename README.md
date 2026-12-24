@@ -227,9 +227,11 @@ remains open.
 | **Record Positions** | Switches the [track log](#7-track-log) on. Needs a hotspot password. Web interface only. | Off |
 | **Delete Positions After** | How long (days) the track log keeps positions, 1 to 90. Web interface only. | `7` |
 
-In the web interface, clearing a camera prefix removes that filter. Empty WiFi
-and AP SSIDs keep their existing names. Saved passwords are never shown: an empty
-password field keeps the current one, and the checkbox below it removes it.
+Network and hotspot names can each use up to 32 bytes. Some characters, such
+as ü, use more than one byte. Leaving a name blank keeps the existing name.
+Clearing a camera prefix removes that filter. The page hides saved passwords.
+An empty password field keeps the current password, and the checkbox below it
+removes it.
 
 The page follows the light or dark mode of your phone or computer and updates the
 status by itself. The last position links to OpenStreetMap, which receives the

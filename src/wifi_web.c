@@ -1,6 +1,5 @@
 #include "wifi_web.h"
 
-#include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +24,7 @@
 #include "mbedtls/base64.h"
 #include "timezone.h"
 #include "track.h"
+#include "web_form.h"
 #include "web_logo.h"
 
 #ifndef ALPHALOC_BATTERY_MONITOR
@@ -143,9 +143,10 @@ static bool start_softap(void) {
     s_netif_ap = esp_netif_create_default_wifi_ap();
   }
   wifi_config_t wifi_cfg = {0};
-  strncpy((char *)wifi_cfg.ap.ssid, cfg.ap_ssid,
-          sizeof(wifi_cfg.ap.ssid) - 1);
-  wifi_cfg.ap.ssid_len = strlen((char *)wifi_cfg.ap.ssid);
+  // A full-length SSID occupies all 32 bytes in the driver.
+  size_t ssid_len = strnlen(cfg.ap_ssid, sizeof(wifi_cfg.ap.ssid));
+  memcpy(wifi_cfg.ap.ssid, cfg.ap_ssid, ssid_len);
+  wifi_cfg.ap.ssid_len = (uint8_t)ssid_len;
   strncpy((char *)wifi_cfg.ap.password, cfg.ap_pass,
           sizeof(wifi_cfg.ap.password) - 1);
   wifi_cfg.ap.authmode = strlen((char *)wifi_cfg.ap.password) == 0
@@ -249,101 +250,6 @@ static bool parse_u32_range(const char *value, uint32_t min, uint32_t max,
     return false;
   }
   *out = (uint32_t)v;
-  return true;
-}
-
-static bool url_decode(char *dst, const char *src, size_t src_len,
-                        size_t dst_len) {
-  if (dst_len == 0) {
-    return false;
-  }
-  size_t di = 0;
-  for (size_t si = 0; si < src_len; ++si) {
-    if (di + 1 >= dst_len) {
-      return false;
-    }
-    if (src[si] == '+') {
-      dst[di++] = ' ';
-    } else if (src[si] == '%') {
-      if (src_len - si < 3 ||
-          !isxdigit((unsigned char)src[si + 1]) ||
-          !isxdigit((unsigned char)src[si + 2])) {
-        return false;
-      }
-      char hex[3] = {src[si + 1], src[si + 2], '\0'};
-      char decoded = (char)strtoul(hex, NULL, 16);
-      if (decoded == '\0') {
-        return false;
-      }
-      dst[di++] = decoded;
-      si += 2;
-    } else {
-      dst[di++] = src[si];
-    }
-  }
-  dst[di] = '\0';
-  return true;
-}
-
-typedef enum {
-  FORM_MISSING,
-  FORM_PRESENT,
-  FORM_INVALID,
-} form_result_t;
-
-static form_result_t form_get(const char *body, const char *key, char *out,
-                              size_t out_len) {
-  if (!out || out_len == 0) {
-    return FORM_INVALID;
-  }
-  out[0] = '\0';
-  const char *p = body;
-  size_t key_len = strlen(key);
-  while (p && *p) {
-    const char *amp = strchr(p, '&');
-    const char *end = amp ? amp : p + strlen(p);
-    const char *eq = memchr(p, '=', (size_t)(end - p));
-    size_t klen = (size_t)((eq ? eq : end) - p);
-    if (klen == key_len && strncmp(p, key, key_len) == 0) {
-      if (!eq) {
-        return FORM_INVALID;
-      }
-      size_t vlen = (size_t)(end - eq - 1);
-      if (!url_decode(out, eq + 1, vlen, out_len)) {
-        out[0] = '\0';
-        return FORM_INVALID;
-      }
-      return FORM_PRESENT;
-    }
-    if (!amp) {
-      break;
-    }
-    p = amp + 1;
-  }
-  return FORM_MISSING;
-}
-
-// Reads a password field and its "no password" checkbox. The page never shows
-// saved passwords, so an empty field keeps the current one.
-static bool form_get_password(const char *body, const char *key,
-                              const char *clear_key, char *pass,
-                              size_t pass_len) {
-  char value[CONFIG_STR_MAX_64];
-  char clear[4];
-  form_result_t result = form_get(body, key, value, sizeof(value));
-  form_result_t clear_result = form_get(body, clear_key, clear, sizeof(clear));
-  if (result == FORM_INVALID || clear_result == FORM_INVALID) {
-    return false;
-  }
-  if (clear_result == FORM_PRESENT) {
-    if (value[0] != '\0') {
-      return false;
-    }
-    pass[0] = '\0';
-  } else if (value[0] != '\0') {
-    strncpy(pass, value, pass_len - 1);
-    pass[pass_len - 1] = '\0';
-  }
   return true;
 }
 
@@ -815,8 +721,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
       strcmp(query, "saved") == 0;
   char camera_name[CONFIG_STR_MAX_32 * 6];
   char camera_mac[MAC_PREFIX_LEN * 6];
-  char wifi_ssid[CONFIG_STR_MAX_32 * 6];
-  char ap_ssid[CONFIG_STR_MAX_32 * 6];
+  char wifi_ssid[CONFIG_SSID_MAX_BYTES * 6 + 1];
+  char ap_ssid[CONFIG_SSID_MAX_BYTES * 6 + 1];
   const esp_app_desc_t *app = esp_app_get_description();
   char version[sizeof(app->version) * 6];
   html_escape_attr(version, sizeof(version), app->version);
@@ -978,8 +884,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
             : "",
       status, CONFIG_STR_MAX_32 - 1, camera_name, MAC_PREFIX_LEN - 1,
       camera_mac, zone_options, (int)cfg.tz_offset_min, (int)cfg.dst_offset_min,
-      CONFIG_STR_MAX_32 - 1, wifi_ssid, CONFIG_STR_MAX_64 - 1, wifi_pass_hint,
-      CONFIG_STR_MAX_32 - 1, ap_ssid, CONFIG_STR_MAX_64 - 1, ap_pass_hint,
+      CONFIG_SSID_MAX_BYTES, wifi_ssid, CONFIG_STR_MAX_64 - 1, wifi_pass_hint,
+      CONFIG_SSID_MAX_BYTES, ap_ssid, CONFIG_STR_MAX_64 - 1, ap_pass_hint,
       track_field, scan_options, MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S,
       MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S, (unsigned)cfg.max_gps_age_s,
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
@@ -1095,7 +1001,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
   result = form_get(body, "wifi_ssid", value, sizeof(next.wifi_ssid));
   if (result == FORM_INVALID) {
     return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                               "Invalid WiFi SSID field");
+                               "Invalid network name. Use up to 32 bytes.");
   }
   if (result == FORM_PRESENT && value[0] != '\0') {
     strncpy(next.wifi_ssid, value, sizeof(next.wifi_ssid) - 1);
@@ -1110,7 +1016,8 @@ static esp_err_t handle_save(httpd_req_t *req) {
 
   result = form_get(body, "ap_ssid", value, sizeof(next.ap_ssid));
   if (result == FORM_INVALID) {
-    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid AP SSID field");
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid hotspot name. Use up to 32 bytes.");
   }
   if (result == FORM_PRESENT && value[0] != '\0') {
     strncpy(next.ap_ssid, value, sizeof(next.ap_ssid) - 1);
@@ -1374,8 +1281,8 @@ void wifi_web_start(app_config_t *cfg) {
     config_validate(&cfg_snapshot);
   }
   wifi_config_t wifi_cfg = {0};
-  strncpy((char *)wifi_cfg.sta.ssid, cfg_snapshot.wifi_ssid,
-          sizeof(wifi_cfg.sta.ssid) - 1);
+  memcpy(wifi_cfg.sta.ssid, cfg_snapshot.wifi_ssid,
+         strnlen(cfg_snapshot.wifi_ssid, sizeof(wifi_cfg.sta.ssid)));
   strncpy((char *)wifi_cfg.sta.password, cfg_snapshot.wifi_pass,
           sizeof(wifi_cfg.sta.password) - 1);
   if (cfg_snapshot.wifi_ssid[0] == '\0') {
