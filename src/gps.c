@@ -191,16 +191,16 @@ void gps_standby(const gps_config_t *cfg) {
   }
 }
 
-void gps_init(const gps_config_t *cfg) {
+bool gps_init(const gps_config_t *cfg) {
   if (!cfg) {
     ESP_LOGE(TAG, "GPS config is null");
-    return;
+    return false;
   }
   s_cfg = *cfg;
   s_fix_mutex = xSemaphoreCreateMutex();
   if (s_fix_mutex == NULL) {
     ESP_LOGE(TAG, "Failed to create GPS mutex");
-    return;
+    return false;
   }
   gps_state_init(&s_state);
 
@@ -223,12 +223,12 @@ void gps_init(const gps_config_t *cfg) {
     xSemaphoreGive(s_fix_mutex);
   }
   ESP_LOGI(TAG, "Fake GPS enabled");
-  return;
+  return true;
 #endif
 
   // Without GPS, the settings page still works and shows that there is no fix.
   if (start_uart(&s_cfg) != ESP_OK) {
-    return;
+    return false;
   }
   // Wakes a receiver left in standby. Others ignore the empty line.
   uart_write_bytes(s_cfg.uart_num, "\r\n", 2);
@@ -237,9 +237,10 @@ void gps_init(const gps_config_t *cfg) {
   BaseType_t ret = xTaskCreate(gps_task, "gps_task", 6144, NULL, 5, NULL);
   if (ret != pdPASS) {
     ESP_LOGE(TAG, "Failed to create GPS task");
-    return;
+    return false;
   }
   ESP_LOGI(TAG, "GPS task started");
+  return true;
 }
 
 bool gps_get_latest(gps_fix_t *out_fix) {

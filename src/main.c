@@ -10,6 +10,7 @@
 #include "display.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #if CONFIG_PM_ENABLE
@@ -459,8 +460,8 @@ static void display_task(void *arg) {
 
 // Keep the config window closed after unattended restarts. Starting WiFi
 // after a brown-out could also cause another brown-out.
-static bool started_by_user(void) {
-  switch (esp_reset_reason()) {
+static bool started_by_user(esp_reset_reason_t reason) {
+  switch (reason) {
   case ESP_RST_POWERON:   // Power applied or RESET pressed.
   case ESP_RST_EXT:
   case ESP_RST_SW:        // Restart from the web interface.
@@ -471,6 +472,39 @@ static bool started_by_user(void) {
   default:
     return false;
   }
+}
+
+#define START_RETRY_MAGIC 0x57A27000u
+#define START_RETRIES_MAX 3
+static RTC_NOINIT_ATTR struct {
+  uint32_t magic;
+  uint32_t retries;
+  esp_reset_reason_t reason;
+} s_start_retry;
+
+// Preserve the original reset reason so retrying a fault reset cannot open
+// WiFi or pairing. After the last retry, keep the working services available.
+static esp_reset_reason_t check_start(bool ok) {
+  esp_reset_reason_t reason = esp_reset_reason();
+  uint32_t retries = 0;
+  if (reason == ESP_RST_SW && s_start_retry.magic == START_RETRY_MAGIC) {
+    reason = s_start_retry.reason;
+    retries = s_start_retry.retries;
+  }
+  s_start_retry.magic = 0;
+  if (ok) {
+    return reason;
+  }
+  if (retries >= START_RETRIES_MAX) {
+    ESP_LOGE(TAG, "Startup still failing after %u retries", (unsigned)retries);
+    return reason;
+  }
+  ESP_LOGE(TAG, "Startup failed, restarting");
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  s_start_retry.reason = reason;
+  s_start_retry.retries = retries + 1;
+  s_start_retry.magic = START_RETRY_MAGIC;
+  esp_restart();
 }
 
 void app_main(void) {
@@ -573,9 +607,8 @@ void app_main(void) {
   config_load(&s_cfg);
   config_validate(&s_cfg);
 
-  gps_init(&gps_cfg);
-
-  ble_client_init(&s_cfg);
+  bool gps_started = gps_init(&gps_cfg);
+  bool ble_started = ble_client_init(&s_cfg);
   ble_client_set_focus_callback(send_latest_location, &s_cfg);
 
   BaseType_t ret;
@@ -591,6 +624,8 @@ void app_main(void) {
   if (ret != pdPASS) {
     ESP_LOGE(TAG, "Failed to create location_publisher_task");
   }
+  esp_reset_reason_t reason =
+      check_start(gps_started && ble_started && ret == pdPASS);
 
 #if ALPHALOC_WIFI_WEB
   track_init(&s_cfg);
@@ -599,7 +634,7 @@ void app_main(void) {
   if (!s_nvs_ok) {
     ESP_LOGE(TAG, "NVS unavailable: settings use defaults, no config window");
   }
-  if (started_by_user()) {
+  if (started_by_user(reason)) {
     open_config_window();
   }
   buttons_init(on_button);

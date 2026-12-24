@@ -47,7 +47,8 @@ typedef struct {
   void *on_lock_ctx;
 } gps_config_t;
 
-void gps_init(const gps_config_t *cfg);
+// False if the GPS task or its UART could not be initialized.
+bool gps_init(const gps_config_t *cfg);
 // Puts a MediaTek receiver (Adafruit Ultimate GPS) into standby. Other receivers
 // ignore this and keep running. Call instead of gps_init(), before deep sleep;
 // gps_init() wakes the receiver again.

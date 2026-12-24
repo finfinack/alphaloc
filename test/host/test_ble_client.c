@@ -82,6 +82,8 @@ static const uint8_t SONY_ADV[] = {0x2D, 0x01, 0x03, 0x00, 0x64, 0x00,
                                    0x45, 0x31, 0x22, 0xAF, 0x00};
 
 static struct {
+  bool fail_init;
+  bool fail_callouts;
   bool synced;
   bool scanning;
   bool scan_stuck; // The scan round does not end.
@@ -644,6 +646,9 @@ int ble_npl_callout_init(struct ble_npl_callout *callout,
                          void *arg) {
   (void)queue;
   (void)arg;
+  if (s_host.fail_callouts) {
+    return BLE_HS_ENOMEM;
+  }
   callout->fn = fn;
   callout->armed = false;
   for (size_t i = 0; i < s_callout_count; ++i) {
@@ -670,7 +675,7 @@ void ble_npl_callout_stop(struct ble_npl_callout *callout) {
   callout->armed = false;
 }
 
-esp_err_t nimble_port_init(void) { return ESP_OK; }
+esp_err_t nimble_port_init(void) { return s_host.fail_init ? ESP_FAIL : ESP_OK; }
 struct ble_npl_eventq *nimble_port_get_dflt_eventq(void) { return NULL; }
 void nimble_port_run(void) {} // run_until() is the event loop.
 void nimble_port_freertos_deinit(void) {}
@@ -795,7 +800,7 @@ static void boot(bool synced) {
   s_watched = false;
   s_restart_at_us = 0;
   config_set_defaults(&s_cfg);
-  ble_client_init(&s_cfg);
+  check("BLE started", ble_client_init(&s_cfg));
   ble_client_set_pairing_window(false);
   if (synced) {
     ble_hs_cfg.sync_cb();
@@ -858,6 +863,17 @@ static void mtu_answered(void) {
 }
 
 // ---- Tests ----
+
+// Exercise startup failures before the first boot initializes the callouts.
+static void test_init_failures(void) {
+  config_set_defaults(&s_cfg);
+  s_host.fail_init = true;
+  check("NimBLE failure reported", !ble_client_init(&s_cfg));
+  s_host.fail_init = false;
+  s_host.fail_callouts = true;
+  check("missing timers reported", !ble_client_init(&s_cfg));
+  s_host.fail_callouts = false;
+}
 
 static void test_adverts(void) {
   boot(true);
@@ -1826,6 +1842,7 @@ static void test_scan_start_recovers(void) {
 }
 
 int main(void) {
+  test_init_failures();
   test_adverts();
   test_scan_rounds();
   test_link();

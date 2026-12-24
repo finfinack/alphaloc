@@ -2504,7 +2504,7 @@ static void ble_host_task(void *param) {
   nimble_port_freertos_deinit();
 }
 
-void ble_client_init(const app_config_t *cfg) {
+bool ble_client_init(const app_config_t *cfg) {
   s_cfg = cfg;
   memset(&s_handles, 0, sizeof(s_handles));
   s_bonded_camera = false;
@@ -2558,7 +2558,7 @@ void ble_client_init(const app_config_t *cfg) {
   esp_err_t err = nimble_port_init();
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Bluetooth setup failed: %s", esp_err_to_name(err));
-    return;
+    return false;
   }
   if (!s_location_callout_initialized) {
     int rc = ble_npl_callout_init(&s_location_callout,
@@ -2638,6 +2638,9 @@ void ble_client_init(const app_config_t *cfg) {
   }
 
   nimble_port_freertos_init(ble_host_task);
+  // Keep the host running even with a missing timer if retries are exhausted.
+  return s_location_callout_initialized && s_setup_retry_initialized &&
+         s_scan_check_initialized;
 }
 
 void ble_client_set_pairing_window(bool open) {

@@ -11,7 +11,8 @@ struct ble_gap_event;
 
 typedef void (*ble_focus_cb_t)(void *ctx);
 
-void ble_client_init(const app_config_t *cfg);
+// False if NimBLE or a timer needed for camera delivery failed to start.
+bool ble_client_init(const app_config_t *cfg);
 void ble_client_set_focus_callback(ble_focus_cb_t cb, void *ctx);
 bool ble_client_is_connected(void);
 bool ble_client_is_bonded(void);
