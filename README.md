@@ -604,6 +604,12 @@ the connection. Charge the battery, then press **BOOT** or **RESET** to start ag
 - Only enable BLE config for initial setup in controlled environments
 - Use WiFi config (`ALPHALOC_WIFI_WEB=1`) with strong AP password instead
 - Set your own hotspot password on the web page after first boot
+- Before passing AlphaLoc on, export any tracks you want to keep. Run
+  `pio run -e <environment> -t erase` for your board to erase the entire flash.
+  This removes the firmware, settings, pairing keys and track log. It also
+  clears old passwords the WiFi driver may have saved in earlier releases.
+  A firmware update alone leaves those copies in place. Rebuild and flash
+  without personal credentials in `platformio.secrets.ini`.
 - Treat a lost or stolen AlphaLoc like a lost key. The WiFi passwords and the
   pairing keys of your cameras are stored unencrypted, and anyone with USB access
   can read them. Change the password of your WiFi network, and delete AlphaLoc in

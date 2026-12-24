@@ -1363,6 +1363,11 @@ void wifi_web_start(app_config_t *cfg) {
     wifi_init_config_t cfg_init = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&cfg_init);
   }
+  if (err == ESP_OK) {
+    // AlphaLoc supplies both passwords on every start. Keep the driver from
+    // saving a second copy in flash that can outlive a settings change.
+    err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  }
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "WiFi initialization failed: %s", esp_err_to_name(err));
     wifi_cleanup_resources();
