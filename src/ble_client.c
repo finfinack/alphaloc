@@ -154,6 +154,8 @@ static int64_t s_last_loc_enable_attempt_us;
 // While refused, stay connected and ask again at this interval.
 #define LOCATION_REFUSED_RETRY_US (10LL * 1000000LL)
 #define LOCATION_WRITE_FAILURES_MAX 3
+// Each optional subscription step retries only after another accepted location.
+#define SUBSCRIBE_ATTEMPTS_MAX 3
 static struct {
   uint8_t write_failures; // In a row, at most LOCATION_WRITE_FAILURES_MAX.
   bool refused;
@@ -162,6 +164,9 @@ static struct {
   bool writes_rejected;
   bool write_started; // Since location was last enabled.
   bool dd01_started;
+  uint8_t dd01_attempts;
+  uint8_t remote_attempts;
+  uint8_t ff02_attempts;
 } s_location_state;
 // Host task only. Long writes share the camera's prepare queue, so only one
 // location can be outstanding, even across a change of linking state.
@@ -254,7 +259,7 @@ static void schedule_dsc_retry(void);
 static void try_start_ff02_dsc(uint16_t conn_handle);
 static void try_start_pending_dsc(uint16_t conn_handle);
 static void enable_location_updates(uint16_t conn_handle);
-static void subscribe_after_location(void);
+static void subscribe_ff02(void);
 static void retry_camera_setup(void);
 static void schedule_camera_setup_retry(void);
 static void reset_camera_setup_state(void);
@@ -265,9 +270,11 @@ static int dd21_read_cb(uint16_t conn_handle,
 static int cccd_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg);
+#if ALPHALOC_VERBOSE
 static int cccd_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg);
+#endif
 typedef struct {
   const char *label;
   uint16_t handle;
@@ -787,9 +794,9 @@ static void start_camera_discovery(uint16_t conn_handle) {
   }
 }
 
-static void start_remote_service_discovery(uint16_t conn_handle) {
+static bool start_remote_service_discovery(uint16_t conn_handle) {
   if (!begin_discovery(conn_handle, DISC_REM_SVC)) {
-    return;
+    return false;
   }
   ble_uuid128_t svc_uuid;
   make_sony_uuid(0xFF00, 0xFF00, &svc_uuid);
@@ -797,7 +804,7 @@ static void start_remote_service_discovery(uint16_t conn_handle) {
   int rc =
       ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb,
                                 (void *)(uintptr_t)s_discovery_generation);
-  discovery_started(rc);
+  return discovery_started(rc) == 0;
 }
 
 static int start_char_discovery(uint16_t conn_handle, uint16_t start,
@@ -814,17 +821,21 @@ static void start_all_char_discovery(uint16_t conn_handle) {
   start_char_discovery(conn_handle, 1, 0xFFFF, DISC_ALL_CHR);
 }
 
-// Once per connection, for the FF02 focus notifications.
+// Retry failed starts, but stop if the camera has no remote service.
 static void discover_remote_service(uint16_t conn_handle) {
-  if (s_remote_disc_started) {
+  if (s_remote_disc_started ||
+      s_location_state.remote_attempts >= SUBSCRIBE_ATTEMPTS_MAX ||
+      s_discovery_in_progress || s_dsc_in_progress ||
+      s_discovery_reconnect_pending) {
     return;
   }
-  s_remote_disc_started = true;
+  s_location_state.remote_attempts++;
   if (s_handles.rem_svc_start != 0) {
-    start_char_discovery(conn_handle, s_handles.rem_svc_start,
-                         s_handles.rem_svc_end, DISC_REM_CHR);
+    s_remote_disc_started =
+        start_char_discovery(conn_handle, s_handles.rem_svc_start,
+                             s_handles.rem_svc_end, DISC_REM_CHR) == 0;
   } else {
-    start_remote_service_discovery(conn_handle);
+    s_remote_disc_started = start_remote_service_discovery(conn_handle);
   }
 }
 
@@ -894,6 +905,10 @@ static void enable_notifications(uint16_t conn_handle) {
     VLOGI("Deferring notifications until encryption");
     return;
   }
+  if (s_location_state.ff02_attempts >= SUBSCRIBE_ATTEMPTS_MAX) {
+    return;
+  }
+  s_location_state.ff02_attempts++;
   s_cccd_ff02_ctx.handle = s_handles.cccd_ff02;
   s_cccd_ff02_ctx.chr_handle = s_handles.chr_ff02;
   uint8_t val_le[2] = {0x01, 0x00};
@@ -924,15 +939,18 @@ static int cccd_write_cb(uint16_t conn_handle,
     return 0;
   }
   ESP_LOGI(TAG, "%s CCCD write ok", label);
+#if ALPHALOC_VERBOSE
   if (ctx) {
     int rc = ble_gattc_read(conn_handle, ctx->handle, cccd_read_cb, ctx);
     if (rc != 0) {
       ESP_LOGW(TAG, "%s CCCD read start failed: %d", label, rc);
     }
   }
+#endif
   return 0;
 }
 
+#if ALPHALOC_VERBOSE
 static int cccd_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg) {
@@ -953,6 +971,7 @@ static int cccd_read_cb(uint16_t conn_handle,
   ESP_LOGI(TAG, "%s CCCD value=0x%04X", label, val);
   return 0;
 }
+#endif
 
 static void try_start_ff02_dsc(uint16_t conn_handle) {
   if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
@@ -1435,6 +1454,11 @@ static int gatt_disc_all_svc_cb(uint16_t conn_handle,
           conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
           DISC_REM_CHR);
     }
+    if (s_handles.chr_dd11 != 0) {
+      // The full characteristic scan only looks for location characteristics.
+      ESP_LOGI(TAG, "Remote service not found; no focus notifications");
+      return 0;
+    }
     ESP_LOGW(TAG,
              "Sony services not found in all-svc scan; scanning all characteristics");
     start_all_char_discovery(conn_handle);
@@ -1530,7 +1554,7 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
       if (s_handles.chr_dd11 == 0) {
         ESP_LOGW(TAG, "DD11 not found in full characteristic scan");
       }
-      // Location first, the remote service in subscribe_after_location().
+      // Remote discovery follows the first accepted location.
       enable_location_updates(conn_handle);
       return 0;
     }
@@ -1582,7 +1606,7 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
     if (!s_ff02_cccd_deferred) {
       ESP_LOGW(TAG, "FF02 CCCD not found; notifications unavailable");
     }
-    subscribe_after_location();
+    subscribe_ff02();
   } else if (error->status != 0) {
     ESP_LOGW(TAG, "FF02 descriptor discovery failed: %d", error->status);
     finish_discovery();
@@ -1637,39 +1661,37 @@ static int dd01_dsc_cb(uint16_t conn_handle,
   return 0;
 }
 
-// DD01 reports location linking being switched on or off on the camera. It is
-// optional, so this is tried once per connection and failures are only logged.
+// DD01 reports location linking being switched on or off on the camera.
 static void subscribe_dd01(void) {
   if (s_location_state.dd01_started || s_handles.chr_dd01 == 0 ||
+      s_location_state.dd01_attempts >= SUBSCRIBE_ATTEMPTS_MAX ||
       s_discovery_in_progress || s_dsc_in_progress) {
     return;
   }
-  s_location_state.dd01_started = true;
   uint16_t end = s_handles.end_dd01 ? s_handles.end_dd01
                                     : s_handles.loc_svc_end;
   if (end <= s_handles.chr_dd01) {
+    s_location_state.dd01_started = true;
     ESP_LOGW(TAG, "DD01 has no descriptor range");
     return;
   }
+  s_location_state.dd01_attempts++;
   int rc = ble_gattc_disc_all_dscs(s_handles.conn_handle, s_handles.chr_dd01,
                                    end, dd01_dsc_cb, NULL);
+  s_location_state.dd01_started = rc == 0;
   if (rc != 0) {
     ESP_LOGW(TAG, "DD01 descriptor discovery start failed: %d", rc);
   }
 }
 
-// Location comes first, as the subscriptions are of no use without it. Called
-// for each accepted location and again after the FF02 discovery it starts.
-static void subscribe_after_location(void) {
+// Called after FF02 discovery and on subsequent accepted locations.
+static void subscribe_ff02(void) {
   // Written only by this task.
   if (s_client.last_accept_us == 0) {
     return;
   }
-  subscribe_dd01();
-  discover_remote_service(s_handles.conn_handle);
   if (s_ff02_cccd_deferred && !s_ff02_cccd_sent && s_encrypted &&
       s_handles.cccd_ff02 != 0) {
-    ESP_LOGI(TAG, "Enabling FF02 notifications after first location write");
     enable_notifications(s_handles.conn_handle);
   }
 }
@@ -1716,7 +1738,9 @@ static void location_write_result(const struct ble_gatt_error *error) {
       s_location_state.write_failures = 0;
       publish_camera_status(false);
     }
-    subscribe_after_location();
+    subscribe_dd01();
+    discover_remote_service(s_handles.conn_handle);
+    subscribe_ff02();
     return;
   }
   bool refused = location_refused(error->status);
@@ -1725,8 +1749,13 @@ static void location_write_result(const struct ble_gatt_error *error) {
   } else if (s_location_state.write_failures < LOCATION_WRITE_FAILURES_MAX) {
     s_location_state.write_failures++;
   }
-  ESP_LOGW(TAG, "Camera rejected location: status=%d failures=%u",
-           error->status, s_location_state.write_failures);
+  if (error->status == BLE_HS_ETIMEOUT) {
+    ESP_LOGW(TAG, "Camera did not answer the location write: failures=%u",
+             s_location_state.write_failures);
+  } else {
+    ESP_LOGW(TAG, "Camera rejected location: status=%d failures=%u",
+             error->status, s_location_state.write_failures);
+  }
   if (s_location_state.write_failures >= LOCATION_WRITE_FAILURES_MAX) {
     suspend_location(refused);
   }

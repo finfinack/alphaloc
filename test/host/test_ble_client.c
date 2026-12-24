@@ -351,6 +351,10 @@ static struct {
   uint16_t mtu;
   bool silent;
   bool no_lock; // Older cameras have neither DD30 nor DD31.
+  bool no_remote;
+  int fail_remote, fail_dd01, fail_ff02, reject_ff02;
+  int remote_starts, dd01_starts, dd01_writes, ff02_writes, ff02_reads;
+  int all_services, all_chars;
   int start_rc;
   int write_status; // Camera response to DD11.
   int writes, long_writes, outstanding, peak, full, disconnects;
@@ -404,7 +408,7 @@ static void finish_request(int status) {
   struct ble_gatt_error end = {.status = status ? status : BLE_HS_EDONE};
   switch (req.kind) {
   case SERVICE:
-    if (!status) {
+    if (!status && req.handle && !(req.handle == REMOTE && s_camera.no_remote)) {
       struct ble_gatt_svc svc = {.start_handle = req.handle,
                                  .end_handle = req.handle + 12};
       req.service(CONN, &ok, &svc, req.arg);
@@ -445,6 +449,9 @@ static void finish_request(int status) {
       if (status == 0) {
         status = s_camera.write_status;
       }
+    } else if (!status && req.kind == WRITE && req.handle == FF02 + 1 &&
+               s_camera.ff02_writes <= s_camera.reject_ff02) {
+      status = BLE_HS_ATT_ERR(0x80);
     }
     struct ble_gatt_error result = {.status = status};
     req.attr(CONN, &result, &attr, req.arg);
@@ -475,9 +482,8 @@ int ble_gattc_exchange_mtu(uint16_t conn_handle, ble_gatt_mtu_fn *cb,
 int ble_gattc_disc_all_svcs(uint16_t conn_handle, ble_gatt_disc_svc_fn *cb,
                             void *cb_arg) {
   (void)conn_handle;
-  (void)cb;
-  (void)cb_arg;
-  return 0;
+  s_camera.all_services++;
+  return enqueue((request_t){.kind = SERVICE, .service = cb, .arg = cb_arg});
 }
 
 int ble_gattc_disc_svc_by_uuid(uint16_t conn_handle, const ble_uuid_t *uuid,
@@ -490,6 +496,9 @@ int ble_gattc_disc_svc_by_uuid(uint16_t conn_handle, const ble_uuid_t *uuid,
   assert(uuid->type == BLE_UUID_TYPE_128);
   const ble_uuid128_t *sony = (const ble_uuid128_t *)uuid;
   uint16_t handle = sony->value[13] == 0xDD ? LOC : REMOTE;
+  if (handle == REMOTE && ++s_camera.remote_starts <= s_camera.fail_remote) {
+    return BLE_HS_ENOMEM;
+  }
   return enqueue((request_t){.kind = SERVICE, .handle = handle,
                              .service = cb, .arg = cb_arg});
 }
@@ -499,6 +508,9 @@ int ble_gattc_disc_all_chrs(uint16_t conn_handle, uint16_t start_handle,
                             void *cb_arg) {
   (void)conn_handle;
   assert(end_handle > start_handle);
+  if (start_handle == 1 && end_handle == 0xFFFF) {
+    s_camera.all_chars++;
+  }
   return enqueue((request_t){.kind = CHARS, .handle = start_handle,
                              .chr = cb, .arg = cb_arg});
 }
@@ -508,6 +520,9 @@ int ble_gattc_disc_all_dscs(uint16_t conn_handle, uint16_t start_handle,
                             void *cb_arg) {
   (void)conn_handle;
   assert(end_handle > start_handle);
+  if (start_handle == DD01 && ++s_camera.dd01_starts <= s_camera.fail_dd01) {
+    return BLE_HS_ENOMEM;
+  }
   return enqueue((request_t){.kind = DESCRIPTORS, .handle = start_handle,
                              .dsc = cb, .arg = cb_arg});
 }
@@ -515,6 +530,9 @@ int ble_gattc_disc_all_dscs(uint16_t conn_handle, uint16_t start_handle,
 int ble_gattc_read(uint16_t conn_handle, uint16_t attr_handle,
                    ble_gatt_attr_fn *cb, void *cb_arg) {
   (void)conn_handle;
+  if (attr_handle == FF02 + 1) {
+    s_camera.ff02_reads++;
+  }
   return enqueue((request_t){.kind = READ, .handle = attr_handle,
                              .attr = cb, .arg = cb_arg});
 }
@@ -523,6 +541,13 @@ static int camera_write(uint16_t handle, const uint8_t *data, uint16_t len,
                         ble_gatt_attr_fn *cb, void *arg, bool long_write) {
   if (handle == DD11 && s_camera.start_rc) {
     return s_camera.start_rc;
+  }
+  if (handle == DD01 + 1) {
+    s_camera.dd01_writes++;
+  } else if (handle == FF02 + 1) {
+    if (++s_camera.ff02_writes <= s_camera.fail_ff02) {
+      return BLE_HS_ENOMEM;
+    }
   }
   // Prepare writes carry MTU - 5 bytes, followed by one Execute Write.
   unsigned part = s_camera.mtu - 5;
@@ -1356,6 +1381,74 @@ static void publish_for(unsigned seconds) {
   }
 }
 
+static void test_optional_subscriptions(void) {
+  start_camera(256);
+  publish_for(60);
+  check("subscribe once", s_camera.remote_starts == 1 &&
+        s_camera.dd01_starts == 1 && s_camera.dd01_writes == 1 &&
+        s_camera.ff02_writes == 1);
+#if ALPHALOC_VERBOSE
+  check("verbose subscription readback", s_camera.ff02_reads == 1);
+#else
+  check("no release subscription readback", s_camera.ff02_reads == 0);
+#endif
+
+  prepare_camera(256);
+  s_camera.no_remote = true;
+  connect_camera();
+  publish_for(600);
+  check("missing remote stops after service scan",
+        s_camera.remote_starts == 1 && s_camera.all_services == 1 &&
+        !s_camera.all_chars && !s_camera.ff02_writes && s_camera.writes > 100);
+
+  prepare_camera(256);
+  s_camera.fail_remote = s_camera.fail_dd01 = 1;
+  connect_camera();
+  check("wait for next location", !s_camera.dd01_writes && !s_camera.ff02_writes);
+  send_fix(NULL);
+  run_for(SECOND);
+  check("retry both discovery starts", s_camera.remote_starts == 2 &&
+        s_camera.dd01_starts == 2 && s_camera.dd01_writes == 1 &&
+        s_camera.ff02_writes == 1);
+
+  prepare_camera(256);
+  s_camera.fail_remote = s_camera.fail_dd01 = 200;
+  connect_camera();
+  publish_for(600);
+  check("limit discovery starts", s_camera.remote_starts == 3 &&
+        s_camera.dd01_starts == 3 && s_camera.writes > 100 && !s_host.terminates);
+
+  prepare_camera(256);
+  s_camera.fail_ff02 = 200;
+  connect_camera();
+  publish_for(600);
+  check("limit failed focus subscription starts", s_camera.ff02_writes == 3 &&
+        s_camera.writes > 100 && !s_host.terminates);
+
+  prepare_camera(256);
+  s_camera.reject_ff02 = 1;
+  connect_camera();
+  publish_for(60);
+  run_for(SECOND);
+  check("retry rejected focus subscription once", s_camera.ff02_writes == 2);
+  int before = s_camera.writes;
+  focus();
+  run_for(SECOND);
+  check("focus still sends immediately", s_camera.writes == before + 1);
+
+  prepare_camera(256);
+  s_camera.reject_ff02 = 200;
+  connect_camera();
+  publish_for(600);
+  run_for(SECOND);
+  check("limit rejected focus subscriptions", s_camera.ff02_writes == 3 &&
+        s_camera.writes > 100 && !s_host.terminates);
+  link_lost();
+  s_camera.reject_ff02 = 0;
+  connect_camera();
+  check("retry focus on new link", s_camera.ff02_writes == 4);
+}
+
 static void test_reenable_without_fix(bool no_lock) {
   prepare_camera(256);
   s_camera.no_lock = no_lock;
@@ -1424,6 +1517,7 @@ int main(void) {
   test_link_off_during_enable(DD30);
   test_link_off_during_enable(DD31);
   test_new_enable_before_old_reply();
+  test_optional_subscriptions();
   test_reenable_without_fix(false);
   test_reenable_without_fix(true);
   test_persistent_rejections(false);
