@@ -17,6 +17,9 @@ typedef struct {
 static const ble_scan_mode_t k_scan_modes[] = {
     {30, 160, 48}, {60, 80, 48}, {80, 80, 64}, {90, 80, 72}, {100, 80, 80}};
 
+// Search for another camera while one is connected. Not a setting.
+static const ble_scan_mode_t k_background_scan_mode = {10, 160, 16};
+
 #define BLE_SCAN_MODE_COUNT (sizeof(k_scan_modes) / sizeof(k_scan_modes[0]))
 
 static inline const ble_scan_mode_t *ble_scan_mode(uint32_t percent) {

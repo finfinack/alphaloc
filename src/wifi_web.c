@@ -35,7 +35,7 @@
 #include "battery.h"
 #endif
 
-#define STATUS_LEN 1280
+#define STATUS_LEN 1440
 // The page asks for the status every 3 seconds while it is visible.
 #define IN_USE_TIMEOUT_S 30U
 
@@ -605,41 +605,58 @@ static const char *reset_reason_str(void) {
   }
 }
 
+// Writes one status item for each camera that can be connected.
+static void render_cameras(char *out, size_t out_len, unsigned max_cameras) {
+  static const struct {
+    const char *dot;
+    const char *text;
+  } k_status[] = {
+      [BLE_CAMERA_OFF] = {"dot-red", "disconnected"},
+      [BLE_CAMERA_PAIR] = {"dot-blue", "connected, not bonded"},
+      [BLE_CAMERA_WAIT] = {"dot-yellow",
+                           "connected, bonded, location not accepted"},
+      [BLE_CAMERA_IDLE] = {"dot-cyan",
+                           "connected, bonded, no location sent recently"},
+      [BLE_CAMERA_OK] = {"dot-green", "connected, bonded, receiving locations"},
+  };
+  size_t used = 0;
+  out[0] = '\0';
+  for (unsigned i = 0; i < max_cameras && used < out_len; ++i) {
+    ble_camera_status_t status = ble_client_camera_status(i);
+    char number[8] = "";
+    if (max_cameras > 1) {
+      snprintf(number, sizeof(number), " %u", (i + 1) % 10);
+    }
+    int n = snprintf(out + used, out_len - used,
+                     "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
+                     "<span>Camera%s: %s</span></div>",
+                     k_status[status].dot, number, k_status[status].text);
+    if (n < 0) {
+      return;
+    }
+    used += (size_t)n;
+  }
+}
+
 // Writes the status items, which the page also reloads by itself.
 static bool render_status(char *out, size_t out_len) {
+  app_config_t cfg;
+  if (!config_get_snapshot(s_cfg, &cfg)) {
+    cfg = *s_cfg;
+    config_validate(&cfg);
+  }
   gps_status_t gps_status = {0};
   char gps_const_str[32] = "n/a";
   if (gps_get_status(&gps_status)) {
     constellation_to_str(gps_status.constellations, gps_const_str,
                          sizeof(gps_const_str));
   }
-  const char *cam_dot_class;
-  const char *cam_text;
-  if (!ble_client_is_connected()) {
-    cam_dot_class = "dot-red";
-    cam_text = "disconnected";
-  } else if (!ble_client_is_bonded()) {
-    cam_dot_class = "dot-blue";
-    cam_text = "connected, not bonded";
-  } else if (!ble_client_is_accepting_location()) {
-    cam_dot_class = "dot-yellow";
-    cam_text = "connected, bonded, location not accepted";
-  } else if (!ble_client_location_delivered()) {
-    cam_dot_class = "dot-cyan";
-    cam_text = "connected, bonded, no location sent recently";
-  } else {
-    cam_dot_class = "dot-green";
-    cam_text = "connected, bonded, receiving locations";
-  }
+  char cameras[160 * CAMERAS_MAX];
+  render_cameras(cameras, sizeof(cameras), cfg.max_cameras);
   // Without a lock, the last position is still sent until it is too old.
   bool held = false;
   gps_fix_t fix;
   if (!gps_status.has_lock && gps_get_latest(&fix)) {
-    app_config_t cfg;
-    if (!config_get_snapshot(s_cfg, &cfg)) {
-      cfg = *s_cfg;
-      config_validate(&cfg);
-    }
     held = gps_fix_usable(&fix, esp_timer_get_time(), cfg.max_gps_age_s);
   }
   const char *gps_dot_class = gps_status.has_lock
@@ -691,13 +708,10 @@ static bool render_status(char *out, size_t out_len) {
       out, out_len,
       "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
       "<span>GPS: %s, %s</span></div>"
-      "<div class=\"statusitem\">%s</div>"
-      "<div class=\"statusitem\"><span class=\"dot %s\"></span>"
-      "<span>Camera: %s</span></div>%s"
+      "<div class=\"statusitem\">%s</div>%s%s"
       "<div class=\"statusitem\">Uptime %uh %02um %02us · %s</div>",
-      gps_dot_class, gps_lock_str, satellites, position, cam_dot_class,
-      cam_text, battery, uptime_s / 3600, uptime_s / 60 % 60, uptime_s % 60,
-      reset_reason_str());
+      gps_dot_class, gps_lock_str, satellites, position, cameras, battery,
+      uptime_s / 3600, uptime_s / 60 % 60, uptime_s % 60, reset_reason_str());
   return written >= 0 && (size_t)written < out_len;
 }
 
@@ -804,7 +818,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
     cfg = *s_cfg;
     config_validate(&cfg);
   }
-  const size_t page_len = 14336;
+  const size_t page_len = 15360;
   char *page = malloc(page_len);
   if (!page) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -821,8 +835,8 @@ static esp_err_t handle_root(httpd_req_t *req) {
   bool saved =
       httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
       strcmp(query, "saved") == 0;
-  char camera_name[CONFIG_STR_MAX_32 * 6];
-  char camera_mac[MAC_PREFIX_LEN * 6];
+  char camera_name[CONFIG_STR_MAX_64 * 6];
+  char camera_mac[MAC_PREFIX_LIST_LEN * 6];
   char wifi_ssid[CONFIG_SSID_MAX_BYTES * 6 + 1];
   char ap_ssid[CONFIG_SSID_MAX_BYTES * 6 + 1];
   const esp_app_desc_t *app = esp_app_get_description();
@@ -908,15 +922,16 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "<div class=\"panel\" id=\"status\">%s</div>"
       "<form name=\"settings\" method=\"POST\" action=\"/save\">"
       "<fieldset><legend>Camera</legend>"
-      "<label>Name prefix<input name=\"cam_name\" maxlength=\"%d\" "
+      "<label>Name prefixes<input name=\"cam_name\" maxlength=\"%d\" "
       "aria-describedby=\"name-hint\" "
       "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
-      "<small id=\"name-hint\">Only applies when pairing new cameras.</small>"
-      "<label>MAC prefix<input name=\"cam_mac\" maxlength=\"%d\" "
+      "<small id=\"name-hint\">Separate several with commas, such as "
+      "ILCE-7, ZV-E1. Only applies when pairing new cameras.</small>"
+      "<label>MAC prefixes<input name=\"cam_mac\" maxlength=\"%d\" "
       "aria-describedby=\"mac-hint\" "
       "autocapitalize=\"off\" spellcheck=\"false\" value=\"%s\"></label>"
-      "<small id=\"mac-hint\">Applies to all cameras, including already "
-      "paired ones.</small>"
+      "<small id=\"mac-hint\">Separate several with commas. Applies to all "
+      "cameras, including already paired ones.</small>"
       "</fieldset>"
       "<fieldset><legend>Time</legend>"
       "<label>Time zone (daylight saving is automatic)"
@@ -948,6 +963,13 @@ static esp_err_t handle_root(httpd_req_t *req) {
       "</fieldset>"
       "%s"
       "<fieldset><legend>Advanced</legend>"
+      "<label>Cameras connected at the same time"
+      "<select name=\"cam_max\" aria-describedby=\"cam-max-hint\">"
+      "<option value=\"1\">1 (default)</option>"
+      "<option value=\"2\"%s>2</option></select></label>"
+      "<small id=\"cam-max-hint\">With 2, AlphaLoc keeps searching at a low "
+      "rate while only one of several paired cameras is connected. This uses "
+      "more power.</small>"
       "<label>Bluetooth scan duty cycle"
       "<select name=\"scan_pct\" aria-describedby=\"scan-hint\">"
       "%s</select></label>"
@@ -984,11 +1006,12 @@ static esp_err_t handle_root(httpd_req_t *req) {
               "action=\"/restart\">Saved. WiFi and config window changes apply "
               "after a restart. <button>Restart</button></form>"
             : "",
-      status, CONFIG_STR_MAX_32 - 1, camera_name, MAC_PREFIX_LEN - 1,
+      status, CONFIG_STR_MAX_64 - 1, camera_name, MAC_PREFIX_LIST_LEN - 1,
       camera_mac, zone_options, (int)cfg.tz_offset_min, (int)cfg.dst_offset_min,
       CONFIG_SSID_MAX_BYTES, wifi_ssid, CONFIG_STR_MAX_64 - 1, wifi_pass_hint,
       CONFIG_SSID_MAX_BYTES, ap_ssid, CONFIG_STR_MAX_64 - 1, ap_pass_hint,
-      track_field, scan_options, MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S,
+      track_field, cfg.max_cameras > 1 ? " selected" : "", scan_options,
+      MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S,
       MAX_GPS_AGE_MIN_S, MAX_GPS_AGE_MAX_S, (unsigned)cfg.max_gps_age_s,
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
       GPS_INTERVAL_MIN_MS / 1000, GPS_INTERVAL_MAX_MS / 1000,
@@ -1013,7 +1036,7 @@ static esp_err_t handle_root(httpd_req_t *req) {
 
 static esp_err_t handle_save(httpd_req_t *req) {
   // Maximum-length strings and normal numeric fields fit when percent-encoded.
-  char body[1152];
+  char body[1408];
   if (body_unexpected(req, sizeof(body) - 1)) {
     return ESP_FAIL;
   }
@@ -1061,7 +1084,7 @@ static esp_err_t handle_save(httpd_req_t *req) {
   if (result == FORM_PRESENT) {
     strncpy(next.camera_mac_prefix, value, sizeof(next.camera_mac_prefix) - 1);
     next.camera_mac_prefix[sizeof(next.camera_mac_prefix) - 1] = '\0';
-    if (!mac_prefix_normalize(next.camera_mac_prefix)) {
+    if (!mac_prefix_list_normalize(next.camera_mac_prefix)) {
       return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                  "Invalid camera MAC prefix field");
     }
@@ -1144,6 +1167,18 @@ static esp_err_t handle_save(httpd_req_t *req) {
   }
   if (result == FORM_PRESENT) {
     next.scan_pct = (uint8_t)scan_pct;
+  }
+
+  result = form_get(body, "cam_max", value, sizeof(value));
+  uint32_t max_cameras = 0;
+  if (result == FORM_INVALID ||
+      (result == FORM_PRESENT &&
+       !parse_u32_range(value, 1, CAMERAS_MAX, &max_cameras))) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "Invalid number of cameras");
+  }
+  if (result == FORM_PRESENT) {
+    next.max_cameras = (uint8_t)max_cameras;
   }
 
   result = form_get(body, "max_age_s", value, sizeof(value));

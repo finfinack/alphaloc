@@ -145,6 +145,11 @@ static void draw_text(uint8_t *frame, int x, int y, int scale,
 
 #define LINE_SIZE 24
 
+static display_camera_t shown_camera(const display_status_t *status) {
+  return status->two_cameras && status->alternate ? status->camera_2
+                                                  : status->camera;
+}
+
 static void format_camera(const display_status_t *status, char *line) {
   static const char *const words[] = {
       [DISPLAY_CAMERA_OFF] = "OFF",
@@ -153,7 +158,11 @@ static void format_camera(const display_status_t *status, char *line) {
       [DISPLAY_CAMERA_IDLE] = "IDLE",
       [DISPLAY_CAMERA_OK] = "OK",
   };
-  snprintf(line, LINE_SIZE, "CAM %s", words[status->camera]);
+  // "CAM1 PAIR" would not fit on the RGB display.
+  const char *label = !status->two_cameras ? "CAM"
+                      : status->alternate  ? "C2"
+                                           : "C1";
+  snprintf(line, LINE_SIZE, "%s %s", label, words[shown_camera(status)]);
 }
 
 static void format_gps(const display_status_t *status, char *line) {
@@ -322,7 +331,7 @@ void display_render_status(const display_status_t *status, int dx, int dy,
   memset(frame, 0, DISPLAY_FRAME_SIZE);
 
   format_camera(status, line);
-  draw_row(frame, 0, dx, dy, camera_colors[status->camera], line);
+  draw_row(frame, 0, dx, dy, camera_colors[shown_camera(status)], line);
 
   format_gps(status, line);
   draw_row(frame, 1, dx, dy, gps_colors[status->gps], line);

@@ -6,6 +6,7 @@ AlphaLoc is an ESP32 application that allows embedding GPS location data directl
 
 - **Automatic Geotagging**: Sends GPS coordinates (latitude, longitude, time) to the camera.
 - **BLE Connection**: Emulates a smartphone location provider for Sony cameras.
+- **Two Cameras**: Optionally sends the location to two cameras at the same time.
 - **Web Configuration** — Change settings over WiFi on your network or AlphaLoc's hotspot.
 - **Status Indicators**: NeoPixel (RGB LED) feedback for Camera connection, GPS fix, Battery, and WiFi status.
 - **Optional Display**: Status screen on a Waveshare 0.49" or 1.5" RGB OLED, or an Adafruit OLED FeatherWing.
@@ -90,6 +91,9 @@ the camera is off. Scanning stops once the camera connects. In the web interface
 lower **Advanced → Bluetooth scan duty cycle** for longer battery life or raise
 it to find the camera faster when you switch it back on.
 
+With [two cameras](#using-two-cameras) allowed, AlphaLoc keeps searching at a low
+rate while only one of them is connected, which shortens the runtime.
+
 ## Usage
 
 ### 1. Initial Setup
@@ -122,6 +126,30 @@ within the [configuration window](#6-configuration) (5 minutes by default).
 Once a camera is paired, AlphaLoc only connects to paired cameras outside that
 window.
 
+#### Using two cameras
+
+By default, AlphaLoc sends the location to one camera at a time. To use two at
+once, set **Advanced → Cameras connected at the same time** to `2`, then pair
+both cameras one after the other. The setting applies within about 10 seconds,
+without a restart.
+
+Both cameras receive every location, also when only one of them focuses. If one
+camera is switched off or stops responding, the other one keeps receiving
+locations. While one paired camera is missing, AlphaLoc searches for it:
+
+| Situation | Bluetooth search |
+|-----------|------------------|
+| No camera connected | At the **Bluetooth scan duty cycle** |
+| One connected, for 30 seconds after a camera connected or disconnected | At the **Bluetooth scan duty cycle**, or 10% while a camera is being set up |
+| One connected, after that | 10%, so the other camera can take a few seconds longer to connect |
+| One connected, no other camera paired | None, except while the configuration window is open so that you can pair a second one |
+| Both connected | None |
+
+AlphaLoc also searches for paired cameras you no longer use. Use **Forget all**
+and pair the ones you need again to avoid that.
+
+#### Security
+
 Pair in a private place. AlphaLoc uses Bluetooth “Just Works” pairing without
 a passkey. Older cameras may use [legacy pairing](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/architecture%2C-change-history%2C-and-conventions/architecture.html),
 which leaves the pairing exchange vulnerable to eavesdropping.
@@ -134,7 +162,7 @@ when the camera connects. You can reconnect an already paired camera to check.
 
 The NeoPixel LED provides a visual "heartbeat" every 5 seconds. It flashes multiple colors in sequence to report the status of different subsystems:
 
-**Sequence:** [Camera Status] -> [GPS Status] -> [Battery Status] -> [WiFi Status] -> [Sleep]. A status that does not apply is skipped, so there are 2 to 4 flashes.
+**Sequence:** [Camera Status] -> [GPS Status] -> [Battery Status] -> [WiFi Status] -> [Sleep]. A status that does not apply is skipped, so there are 2 to 4 flashes. With [two cameras](#using-two-cameras) allowed, the first two flashes show one camera each, so there are 3 to 5.
 
 1.  **First Flash: Camera Connection**
     *   🟢 **Green**: Connected to camera, bonded, and the camera receives locations.
@@ -169,7 +197,7 @@ With a display, each line shows a label and its status:
 
 | Line | Meaning |
 |------|---------|
-| `CAM` | `OK`: receives locations. `IDLE`: accepts locations, but none was sent recently. `WAIT`: bonded, but does not accept locations. `PAIR`: connected, not bonded. `OFF`: not connected. |
+| `CAM` | `OK`: receives locations. `IDLE`: accepts locations, but none was sent recently. `WAIT`: bonded, but does not accept locations. `PAIR`: connected, not bonded. `OFF`: not connected. With [two cameras](#using-two-cameras) allowed, `C1` and `C2` take turns every 5 seconds. |
 | `GPS` | `OK`, `WEAK` or `NONE`, as for the LED. `HOLD`: no fix, but the last position is still sent. `FAKE` with `ALPHALOC_FAKE_GPS=1`. |
 | `SAT` | Satellites in use. Without a fix, two numbers show the search: `3/11` means that 3 of the 11 satellites in the sky are received well (9 at most is shown). A fix needs at least 4. If the first number stays at 0, move to a place with a better view of the sky. |
 | `AGE` | Time since the last fix, in seconds (`S`) or minutes (`M`). On the 1.5" display, the dot is red once the position is too old to be sent (**Max GPS Age**). |
@@ -217,13 +245,14 @@ A visible browser tab keeps WiFi on after the window closes. Pairing ends on tim
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| **Camera Name Prefix** | Filter which new cameras to connect to. Cameras that are already paired always connect. A camera that sends no name does not match. Empty removes the name filter. | (Empty) |
-| **Camera MAC Prefix** | Connect only to cameras whose MAC address starts with this, such as `AA:BB:CC` or `aabbcc`. Applies to paired cameras too. Empty matches any. | (Empty) |
+| **Camera Name Prefixes** | Filter which new cameras to connect to. Separate several with commas, such as `ILCE-7, ZV-E1`; one of them has to match. Up to 63 characters. Cameras that are already paired always connect. A camera that sends no name does not match. Empty removes the name filter. | (Empty) |
+| **Camera MAC Prefixes** | Connect only to cameras whose MAC address starts with this, such as `AA:BB:CC` or `aabbcc`. Separate several with commas; three full addresses fit. Applies to paired cameras too. Empty matches any. | (Empty) |
 | **Time Zone** | Your time zone. Daylight saving is applied automatically. Choose "Manual offsets" to use the two values below instead. | Central Europe |
 | **TZ Offset** | Timezone offset in minutes (e.g., `60` for UTC+1). Only used with manual offsets. | `60` |
 | **DST Offset** | Daylight Savings Time offset in minutes. Only used with manual offsets. | `0` |
 | **WiFi SSID/Pass** | Network name and password on the web page. Credentials for connecting to your home WiFi. Without a network, the hotspot starts right away. | (Empty) |
 | **AP SSID/Pass** | Hotspot name and password on the web page. Credentials for the hotspot created by AlphaLoc. | `AlphaLoc` / generated per device |
+| **Cameras Connected at the Same Time** | `1` or `2`, see [Using two cameras](#using-two-cameras). `2` uses more battery while one of several paired cameras is off. | `1` |
 | **Max GPS Age** | How long (seconds) to reuse old coordinates if GPS signal is lost, 15 to 3600. A longer time keeps a rough location where there is no signal, but it can be further off. | `300` |
 | **Send Interval** | How often (seconds) the location is sent to the camera, 1 to 60. | `5` |
 | **Config Window** | How long (seconds) settings can be changed and more cameras paired after power-on or a long button press, 60 to 3600. WiFi stays on during this time, so a long window uses more battery. | `300` |
@@ -365,8 +394,8 @@ AlphaLoc acts as a BLE client to Sony cameras
 ### Advertisement Filters
 
 - **Manufacturer data**: company ID `0x012D`, product ID `0x0003`
-- **Optional name prefix filter**: `camera_name_prefix` (if set)
-- **Optional MAC prefix filter**: `camera_mac_prefix` (if set)
+- **Optional name prefix filter**: one of `camera_name_prefix` (if set)
+- **Optional MAC prefix filter**: one of `camera_mac_prefix` (if set)
 - **Pairing menu** (new or replacement pairings): tag `0x22` in the manufacturer data,
   bit `0x40`, is set while the menu is open
 
@@ -395,7 +424,12 @@ once. Further drops incur the same 15-second wait until encryption succeeds.
 
 By default, AlphaLoc listens for camera advertisements for 45 ms out of every
 50 ms (90%). The scan duty cycle stays the same on USB and battery power, even
-after hours of searching. Scanning stops as soon as a camera is selected.
+after hours of searching. Scanning stops as soon as a camera is selected. With
+[two cameras](#using-two-cameras) allowed, it then continues at a lower rate if
+another one could connect.
+
+Only one new camera can pair at a time. If a second camera cannot be reached while
+the first is connected, AlphaLoc waits 15 seconds before it tries again.
 
 ### Services and Identifiers
 
@@ -498,7 +532,7 @@ a fix, when the camera focuses, and at the **Send Interval**:
 ## Configuration Options
 
 - **Advanced → Bluetooth scan duty cycle** controls how much time AlphaLoc spends listening while searching. Choose 30%, 60%, 80%, 90% (default) or 100% for continuous scanning. Higher values favor faster discovery and use more power. Saving applies the setting on the next scan round without a restart.
-- **Camera Name Prefix**: Limits connection to new cameras whose name starts with this text (Default: empty, any camera). Already paired cameras always connect.
+- **Camera Name Prefixes**: Limits connection to new cameras whose name starts with one of these comma-separated texts (Default: empty, any camera). Already paired cameras always connect.
 - **Time Zone**: Used with GPS time to send the camera the current UTC and daylight saving offsets. Fixed offsets in minutes can be set instead.
 - **Max GPS Age** controls how long to keep sending the last known location if GPS signal is lost. The range is 15 to 3600 seconds, with a default of 300. AlphaLoc raises older settings below 15 seconds to 15 when it loads them. Reused locations are sent with their fix date/time advanced by the time elapsed since the fix. While the last position is held, the GPS LED is yellow and the display shows `GPS HOLD`.
 

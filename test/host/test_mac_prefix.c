@@ -21,6 +21,17 @@ static void check(const char *input, const char *want) {
   }
 }
 
+static void check_list(const char *input, const char *want) {
+  char list[MAC_PREFIX_LIST_LEN];
+  strcpy(list, input);
+  bool ok = mac_prefix_list_normalize(list);
+  if (ok != (want != NULL) || strcmp(list, want ? want : input) != 0) {
+    printf("FAIL list \"%s\": %s, \"%s\"\n", input, ok ? "valid" : "invalid",
+           list);
+    s_failures++;
+  }
+}
+
 int main(void) {
   check("", "");
   check("AA:BB:CC", "AA:BB:CC");
@@ -37,6 +48,19 @@ int main(void) {
   check("AA:GG", NULL);
   check("Sony", NULL);
   check(":", NULL);
+
+  check_list("", "");
+  check_list("aabbcc", "AA:BB:CC");
+  check_list("aabbcc, dd-ee", "AA:BB:CC,DD:EE");
+  check_list(" AA:BB , ,CC:DD,", "AA:BB,CC:DD");
+  check_list("AA:BB:CC:DD:EE:01,AA:BB:CC:DD:EE:02,AA:BB:CC:DD:EE:03",
+             "AA:BB:CC:DD:EE:01,AA:BB:CC:DD:EE:02,AA:BB:CC:DD:EE:03");
+  check_list("AA:BB,Sony", NULL);
+  check_list("AA:BB:CC:DD:EE:FF:00", NULL);
+  check_list(",", NULL);
+  check_list(" ", NULL);
+  // Four addresses fit without separators, but not with them.
+  check_list("aabbccddee01,aabbccddee02,aabbccddee03,aabbccddee04", NULL);
 
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;

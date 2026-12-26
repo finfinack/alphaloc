@@ -57,6 +57,8 @@ typedef enum {
 
 typedef struct {
   display_camera_t camera;
+  bool two_cameras; // They take turns, see alternate.
+  display_camera_t camera_2;
   display_gps_t gps;
   uint8_t satellites; // In use.
   // While searching, see gps.h.

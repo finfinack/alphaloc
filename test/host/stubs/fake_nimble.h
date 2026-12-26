@@ -356,13 +356,19 @@ void ble_svc_gatt_init(void);
 int ble_svc_gap_device_name_set(const char *name);
 
 // ---- NimBLE: port ----
-struct ble_npl_event;
+struct ble_npl_event {
+  void *arg;
+};
+static inline void *ble_npl_event_get_arg(struct ble_npl_event *event) {
+  return event->arg;
+}
 struct ble_npl_eventq;
 typedef void ble_npl_event_fn(struct ble_npl_event *event);
 typedef uint32_t ble_npl_time_t;
 // The test keeps a list of all callouts and fires those that are due.
 struct ble_npl_callout {
   ble_npl_event_fn *fn;
+  void *arg;
   int64_t due_us;
   bool armed;
 };

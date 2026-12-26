@@ -91,6 +91,7 @@ void config_set_defaults(app_config_t *cfg)
   cfg->config_window_s = 300;
   cfg->display_off_s = 30;
   cfg->scan_pct = BLE_SCAN_DEFAULT_PCT;
+  cfg->max_cameras = 1;
   cfg->track_log = false;
   cfg->track_days = 7;
   config_set_str_default(cfg->tz_rule, sizeof(cfg->tz_rule), DEFAULT_TZ_RULE);
@@ -182,6 +183,10 @@ void config_validate(app_config_t *cfg)
   {
     cfg->scan_pct = defaults.scan_pct;
   }
+  if (cfg->max_cameras < 1 || cfg->max_cameras > CAMERAS_MAX)
+  {
+    cfg->max_cameras = defaults.max_cameras;
+  }
   if (cfg->track_days < 1 || cfg->track_days > TRACK_DAYS_MAX)
   {
     cfg->track_days = defaults.track_days;
@@ -206,7 +211,7 @@ void config_validate(app_config_t *cfg)
   config_terminate_str(cfg->camera_name_prefix,
                        sizeof(cfg->camera_name_prefix));
   config_terminate_str(cfg->camera_mac_prefix, sizeof(cfg->camera_mac_prefix));
-  if (!mac_prefix_normalize(cfg->camera_mac_prefix))
+  if (!mac_prefix_list_normalize(cfg->camera_mac_prefix))
   {
     // Kept, because without the filter any camera could connect.
     ESP_LOGW(TAG, "Camera MAC prefix is not valid and matches no camera");
@@ -312,6 +317,7 @@ bool config_load(app_config_t *cfg)
   nvs_get_u32(nvs, "cfg_win_s", &cfg->config_window_s);
   nvs_get_u32(nvs, "disp_off_s", &cfg->display_off_s);
   nvs_get_u8(nvs, "scan_pct", &cfg->scan_pct);
+  nvs_get_u8(nvs, "cam_max", &cfg->max_cameras);
   uint8_t track_log = 0;
   nvs_get_u8(nvs, "track_log", &track_log);
   cfg->track_log = track_log != 0;
@@ -395,6 +401,8 @@ static bool config_save_unlocked(const app_config_t *cfg)
     err = nvs_set_u32(nvs, "disp_off_s", cfg->display_off_s);
   if (err == ESP_OK)
     err = nvs_set_u8(nvs, "scan_pct", cfg->scan_pct);
+  if (err == ESP_OK)
+    err = nvs_set_u8(nvs, "cam_max", cfg->max_cameras);
   if (err == ESP_OK)
     err = nvs_set_u8(nvs, "track_log", cfg->track_log);
   if (err == ESP_OK)

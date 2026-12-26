@@ -19,6 +19,7 @@
 #include "location_payload.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
+#include "prefix_list.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "sony_adv.h"
@@ -89,22 +90,91 @@ typedef enum {
   DISC_REM_DSC,
 } disc_state_t;
 
-static ble_handles_t s_handles;
-static disc_state_t s_disc_state;
-static bool s_discovery_in_progress;
-static uint32_t s_discovery_generation;
-static bool s_discovery_reconnect_pending;
-static bool s_dd21_in_progress;
-static struct ble_npl_callout s_setup_retry_callout;
-static bool s_setup_retry_initialized;
+typedef enum {
+  DSC_NONE = 0,
+  DSC_FF02,
+} dsc_target_t;
+
+// One camera link. Belongs to the NimBLE host task after initialization, except
+// for status, which s_client_lock protects.
+typedef struct {
+  ble_handles_t handles; // conn_handle is BLE_HS_CONN_HANDLE_NONE if unused.
+  ble_addr_t addr;
+  // Setup and security.
+  struct ble_npl_callout setup_retry_callout;
+  bool setup_retry_initialized;
+  bool using_setup_interval;
+  bool encrypted;
+  bool bonded;
+  bool rebond_attempted;
+  bool retried_disc_after_enc;
+  int64_t last_security_attempt_us;
+  int64_t setup_deadline_us;
+  int64_t disconnect_deadline_us;
+  // Discovery.
+  disc_state_t disc_state;
+  bool discovery_in_progress;
+  bool discovery_reconnect_pending;
+  uint32_t discovery_generation;
+  int64_t last_disc_attempt_us;
+  int8_t last_chr_interest;
+  bool remote_disc_started;
+  struct ble_npl_callout dsc_retry_callout;
+  bool dsc_retry_initialized;
+  dsc_target_t dsc_target;
+  uint8_t dsc_retry_count;
+  bool dsc_in_progress;
+  bool dsc_pending_ff02;
+  bool ff02_cccd_deferred;
+  bool ff02_cccd_sent;
+  bool notify_pending;
+  // Location.
+  bool dd21_in_progress;
+  bool dd21_pending;
+  bool dd21_ready;
+  uint8_t dd21_retry;
+  int64_t last_dd21_attempt_us;
+  bool require_tz_dst;
+  bool location_enabled;
+  bool loc_enable_in_flight;
+  uint32_t loc_enable_generation;
+  int64_t last_loc_enable_attempt_us;
+  // Long writes share the camera's prepare queue, so only one location can be
+  // outstanding, even across a change of linking state.
+  bool loc_write_in_flight;
+  uint32_t loc_write_generation;
+  struct {
+    uint8_t write_failures; // In a row, at most LOCATION_WRITE_FAILURES_MAX.
+    uint8_t start_failures; // Consecutive local failures before a write starts.
+    bool refused;
+    // Location was suspended after rejected writes and no write has been
+    // accepted since. A camera that keeps rejecting them is reconnected.
+    bool writes_rejected;
+    bool write_started; // Since location was last enabled.
+    bool dd01_started;
+    uint8_t dd01_attempts;
+    uint8_t remote_attempts;
+    uint8_t ff02_attempts;
+  } location_state;
+  struct {
+    bool connected;
+    bool bonded;
+    bool ready;
+    bool accepting;
+    bool pending; // s_client.fix waits to be sent.
+    int64_t last_accept_us; // Last write the camera accepted, 0 for none.
+  } status;
+} camera_t;
+static camera_t s_cameras[CAMERAS_MAX];
+// The camera being connected, or NULL. NimBLE handles one attempt at a time.
+static camera_t *s_connecting;
+
 static uint8_t s_own_addr_type;
 static const app_config_t *s_cfg;
 static ble_focus_cb_t s_focus_cb;
 static void *s_focus_ctx;
-static bool s_require_tz_dst;
 static int16_t s_tz_off_min;
 static int16_t s_dst_off_min;
-static bool s_connecting_camera;
 
 // Setup makes many sequential requests. Keep NimBLE's defaults except for
 // the interval, then restore the normal range to save camera battery.
@@ -118,7 +188,6 @@ static const struct ble_gap_conn_params s_setup_conn_params = {
     .min_ce_len = BLE_GAP_INITIAL_CONN_MIN_CE_LEN,
     .max_ce_len = BLE_GAP_INITIAL_CONN_MAX_CE_LEN,
 };
-static bool s_using_setup_interval;
 
 // Restart a scan that failed to start or a connection attempt NimBLE dropped
 // without an event. A link being set up is resolved by the controller within
@@ -137,7 +206,6 @@ static uint8_t s_connect_idle_checks;
 #define DISCONNECT_STUCK_US (60LL * 1000000LL)
 #define SCAN_FAILED_CHECKS_MAX 6
 static int64_t s_connect_active_since_us;
-static int64_t s_disconnect_deadline_us;
 static uint8_t s_scan_failed_checks;
 static bool s_restart_wanted;
 
@@ -165,6 +233,12 @@ static int64_t s_scan_round_started_us;
 #define PAIRED_HEAD_START_US (10LL * 1000000LL)
 static int64_t s_search_started_us;
 
+// With one camera connected, search for another at full rate only for a while
+// after an encrypted link came up or ended. A camera that is switched off or
+// keeps failing would otherwise drain the battery.
+#define FAST_SEARCH_US (30LL * 1000000LL)
+static int64_t s_link_changed_us;
+
 // A camera may report a service change on every connection. Give discovery
 // a chance to finish even if the reports keep coming.
 #define SERVICE_CHANGE_RECONNECTS_MAX 2
@@ -182,19 +256,6 @@ typedef struct {
   char name[CONFIG_STR_MAX_32];
 } seen_device_t;
 static seen_device_t s_seen_devices[SEEN_DEVICES_MAX];
-static ble_addr_t s_camera_addr;
-static uint8_t s_dd21_retry;
-static bool s_location_enabled;
-static bool s_loc_enable_in_flight;
-static uint32_t s_loc_enable_generation;
-static bool s_dd21_ready;
-static bool s_dd21_pending;
-static bool s_encrypted;
-static bool s_notify_pending;
-static bool s_remote_disc_started;
-static bool s_dsc_pending_ff02;
-static bool s_dsc_in_progress;
-static int64_t s_last_loc_enable_attempt_us;
 
 // Reported camera answers to location requests: location linking is off in the
 // camera menu, or another device holds the location lock.
@@ -207,62 +268,21 @@ static int64_t s_last_loc_enable_attempt_us;
 #define LOCATION_START_FAILURES_MAX 3
 // Each optional subscription step retries only after another accepted location.
 #define SUBSCRIBE_ATTEMPTS_MAX 3
-static struct {
-  uint8_t write_failures; // In a row, at most LOCATION_WRITE_FAILURES_MAX.
-  uint8_t start_failures; // Consecutive local failures before a write starts.
-  bool refused;
-  // Location was suspended after rejected writes and no write has been
-  // accepted since. A camera that keeps rejecting them is reconnected.
-  bool writes_rejected;
-  bool write_started; // Since location was last enabled.
-  bool dd01_started;
-  uint8_t dd01_attempts;
-  uint8_t remote_attempts;
-  uint8_t ff02_attempts;
-} s_location_state;
-// Host task only. Long writes share the camera's prepare queue, so only one
-// location can be outstanding, even across a change of linking state.
-static bool s_loc_write_in_flight;
-static uint32_t s_loc_write_generation;
-static int64_t s_last_dd21_attempt_us;
-static int64_t s_last_security_attempt_us;
-static int64_t s_last_disc_attempt_us;
 // An unanswered MTU request blocks every later request on the same link.
 #define MTU_ANSWER_TIMEOUT_US (5LL * 1000000LL)
 // Disconnect and rescan if a camera link stays incomplete this long.
 #define CAMERA_SETUP_TIMEOUT_US (60LL * 1000000LL)
-static int64_t s_setup_deadline_us;
-typedef enum {
-  DSC_NONE = 0,
-  DSC_FF02,
-} dsc_target_t;
-static dsc_target_t s_dsc_target;
-static uint8_t s_dsc_retry_count;
-static struct ble_npl_callout s_dsc_retry_callout;
-static bool s_dsc_retry_initialized;
-static int8_t s_last_chr_interest;
-static bool s_ff02_cccd_deferred;
-static bool s_ff02_cccd_sent;
 #if ALPHALOC_VERBOSE
 static bool s_payload_logged;
 #endif
 static atomic_bool s_pairing_window;
-static bool s_bonded_camera;
-static bool s_rebond_attempted;
-static bool s_retried_disc_after_enc;
 
 // The status/mailbox and focus callback pair are protected by this lock.
 // Camera/GATT state belongs to the NimBLE host task after initialization.
 static portMUX_TYPE s_client_lock = portMUX_INITIALIZER_UNLOCKED;
 static struct {
   bool active;
-  bool connected;
-  bool bonded;
-  bool ready;
-  bool accepting;
-  bool pending;
   bool wakeup_pending;
-  int64_t last_accept_us; // Last write the camera accepted, 0 for none.
   int64_t accept_window_us; // How long an accepted write counts as recent.
   int bond_count;
   gps_fix_t fix;
@@ -285,40 +305,61 @@ static bool client_active(void) {
   return active;
 }
 
+static bool camera_linked(const camera_t *cam) {
+  return cam->handles.conn_handle != BLE_HS_CONN_HANDLE_NONE;
+}
+
+static camera_t *camera_by_conn(uint16_t conn_handle) {
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    if (conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+        s_cameras[i].handles.conn_handle == conn_handle) {
+      return &s_cameras[i];
+    }
+  }
+  return NULL;
+}
+
+// Shared by all cameras, so that a late answer cannot match a request to
+// another camera that got the same connection handle.
+static uint32_t next_generation(void) {
+  static uint32_t s_generation;
+  return ++s_generation;
+}
+
 // Host-only: invalidate pending data whenever the connection or setup changes.
-// Clearing the copied fix also handles reused connection/attribute handles.
-static void publish_camera_status(bool invalidate_location) {
+// Clearing the pending flag also handles reused connection/attribute handles.
+static void publish_camera_status(camera_t *cam, bool invalidate_location) {
   portENTER_CRITICAL(&s_client_lock);
-  s_client.connected = s_client.active &&
-                       s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE;
-  s_client.bonded = s_client.connected && s_bonded_camera;
-  s_client.ready = s_client.connected && s_location_callout_initialized &&
-                   s_encrypted && s_location_enabled &&
-                   !s_discovery_reconnect_pending && s_handles.chr_dd11 != 0 &&
-                   (s_handles.chr_dd21 == 0 || s_dd21_ready);
-  s_client.accepting =
-      s_client.ready &&
-      s_location_state.write_failures < LOCATION_WRITE_FAILURES_MAX;
-  if (!s_client.ready) {
-    s_client.last_accept_us = 0;
+  cam->status.connected = s_client.active && camera_linked(cam);
+  cam->status.bonded = cam->status.connected && cam->bonded;
+  cam->status.ready =
+      cam->status.connected && s_location_callout_initialized &&
+      cam->encrypted && cam->location_enabled &&
+      !cam->discovery_reconnect_pending && cam->handles.chr_dd11 != 0 &&
+      (cam->handles.chr_dd21 == 0 || cam->dd21_ready);
+  cam->status.accepting =
+      cam->status.ready &&
+      cam->location_state.write_failures < LOCATION_WRITE_FAILURES_MAX;
+  if (!cam->status.ready) {
+    cam->status.last_accept_us = 0;
   }
   if (invalidate_location) {
-    s_client.pending = false;
+    cam->status.pending = false;
   }
   portEXIT_CRITICAL(&s_client_lock);
 }
 
 static void ble_start_scan(void);
 static void start_scan_round(void);
-static void schedule_dsc_retry(void);
-static void try_start_ff02_dsc(uint16_t conn_handle);
-static void try_start_pending_dsc(uint16_t conn_handle);
-static void enable_location_updates(uint16_t conn_handle);
-static void subscribe_ff02(void);
-static void retry_camera_setup(void);
-static void schedule_camera_setup_retry(void);
-static void reset_camera_setup_state(void);
-static void camera_link_closed(void);
+static void schedule_dsc_retry(camera_t *cam);
+static void try_start_ff02_dsc(camera_t *cam);
+static void try_start_pending_dsc(camera_t *cam);
+static void enable_location_updates(camera_t *cam);
+static void subscribe_ff02(camera_t *cam);
+static void retry_camera_setup(camera_t *cam);
+static void schedule_camera_setup_retry(camera_t *cam);
+static void reset_camera_setup_state(camera_t *cam);
+static void camera_link_closed(camera_t *cam);
 static bool enc_failure_needs_rebond(int status);
 static int dd21_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
@@ -331,13 +372,6 @@ static int cccd_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg);
 #endif
-typedef struct {
-  const char *label;
-  uint16_t handle;
-  uint16_t chr_handle;
-} cccd_ctx_t;
-
-static cccd_ctx_t s_cccd_ff02_ctx = {"FF02", 0, 0};
 // Host task only. Also updates the count that ble_client_get_bond_count()
 // reports. Keep the last good count on error.
 static int load_bonded_peers(ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)]) {
@@ -468,72 +502,63 @@ static bool enc_failure_needs_rebond(int status) {
 
 // Invalidate outstanding requests and forget the discovered services. Retrying
 // on the same link must preserve encryption and the original setup deadline.
-static void clear_discovery_state(uint16_t conn_handle) {
-  if (s_dsc_retry_initialized) {
-    ble_npl_callout_stop(&s_dsc_retry_callout);
+static void clear_discovery_state(camera_t *cam, uint16_t conn_handle) {
+  if (cam->dsc_retry_initialized) {
+    ble_npl_callout_stop(&cam->dsc_retry_callout);
   }
-  s_handles = (ble_handles_t){.conn_handle = conn_handle};
-  s_disc_state = DISC_NONE;
-  s_discovery_in_progress = false;
-  s_discovery_generation++;
-  s_dd21_in_progress = false;
-  s_location_enabled = false;
-  s_loc_enable_in_flight = false;
-  s_loc_enable_generation++;
-  s_loc_write_in_flight = false;
-  s_dd21_retry = 0;
-  s_dd21_ready = false;
-  s_dd21_pending = false;
-  s_notify_pending = false;
-  s_remote_disc_started = false;
-  s_dsc_pending_ff02 = false;
-  s_dsc_in_progress = false;
-  s_dsc_target = DSC_NONE;
-  s_dsc_retry_count = 0;
-  s_last_chr_interest = 0;
-  s_ff02_cccd_deferred = false;
-  s_ff02_cccd_sent = false;
-  s_retried_disc_after_enc = false;
-  memset(&s_location_state, 0, sizeof(s_location_state));
-  s_last_disc_attempt_us = 0;
-  s_last_dd21_attempt_us = 0;
-  s_last_loc_enable_attempt_us = 0;
+  cam->handles = (ble_handles_t){.conn_handle = conn_handle};
+  cam->disc_state = DISC_NONE;
+  cam->discovery_in_progress = false;
+  cam->discovery_generation = next_generation();
+  cam->dd21_in_progress = false;
+  cam->location_enabled = false;
+  cam->loc_enable_in_flight = false;
+  cam->loc_enable_generation = next_generation();
+  cam->loc_write_in_flight = false;
+  cam->dd21_retry = 0;
+  cam->dd21_ready = false;
+  cam->dd21_pending = false;
+  cam->notify_pending = false;
+  cam->remote_disc_started = false;
+  cam->dsc_pending_ff02 = false;
+  cam->dsc_in_progress = false;
+  cam->dsc_target = DSC_NONE;
+  cam->dsc_retry_count = 0;
+  cam->last_chr_interest = 0;
+  cam->ff02_cccd_deferred = false;
+  cam->ff02_cccd_sent = false;
+  cam->retried_disc_after_enc = false;
+  memset(&cam->location_state, 0, sizeof(cam->location_state));
+  cam->last_disc_attempt_us = 0;
+  cam->last_dd21_attempt_us = 0;
+  cam->last_loc_enable_attempt_us = 0;
 }
 
 // At startup and after disconnect. Per-camera retry limits survive reconnects.
-static void clear_link_state(void) {
-  clear_discovery_state(BLE_HS_CONN_HANDLE_NONE);
-  s_discovery_reconnect_pending = false;
-  s_connecting_camera = false;
-  s_using_setup_interval = false;
-  s_encrypted = false;
-  s_last_security_attempt_us = 0;
-  s_setup_deadline_us = 0;
-  s_bonded_camera = false;
-  s_rebond_attempted = false;
+static void clear_link_state(camera_t *cam) {
+  clear_discovery_state(cam, BLE_HS_CONN_HANDLE_NONE);
+  cam->discovery_reconnect_pending = false;
+  if (s_connecting == cam) {
+    s_connecting = NULL;
+  }
+  cam->using_setup_interval = false;
+  cam->encrypted = false;
+  cam->last_security_attempt_us = 0;
+  cam->setup_deadline_us = 0;
+  cam->bonded = false;
+  cam->rebond_attempted = false;
 }
 
-static void reset_camera_setup_state(void) {
-  clear_discovery_state(s_handles.conn_handle);
-  publish_camera_status(true);
-  schedule_camera_setup_retry();
+static void reset_camera_setup_state(camera_t *cam) {
+  clear_discovery_state(cam, cam->handles.conn_handle);
+  publish_camera_status(cam, true);
+  schedule_camera_setup_retry(cam);
 }
 
 static void addr_to_str(const ble_addr_t *addr, char *out, size_t len) {
   snprintf(out, len, "%02X:%02X:%02X:%02X:%02X:%02X", addr->val[5],
            addr->val[4], addr->val[3], addr->val[2], addr->val[1],
            addr->val[0]);
-}
-
-static bool str_prefix_match(const char *value, const char *prefix) {
-  if (prefix == NULL || prefix[0] == '\0') {
-    return true;
-  }
-  if (value == NULL) {
-    return false;
-  }
-  size_t prefix_len = strlen(prefix);
-  return strncasecmp(value, prefix, prefix_len) == 0;
 }
 
 static void log_mfg_data(const uint8_t *data, uint8_t len) {
@@ -593,6 +618,79 @@ static seen_device_t *remember_device(const ble_addr_t *addr, int64_t now) {
   return slot;
 }
 
+static unsigned max_cameras(void) {
+  app_config_t cfg;
+  if (!config_get_snapshot(s_cfg, &cfg)) {
+    cfg = *s_cfg;
+    config_validate(&cfg);
+  }
+  return cfg.max_cameras;
+}
+
+static unsigned linked_cameras(void) {
+  unsigned count = 0;
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    count += camera_linked(&s_cameras[i]);
+  }
+  return count;
+}
+
+// NULL if as many cameras are connected as the settings allow.
+static camera_t *free_camera(void) {
+  unsigned max = max_cameras();
+  for (size_t i = 0; i < max && i < CAMERAS_MAX; ++i) {
+    if (!camera_linked(&s_cameras[i])) {
+      return &s_cameras[i];
+    }
+  }
+  return NULL;
+}
+
+// Also true if the list of paired cameras is not available.
+static bool paired_camera_missing(void) {
+  int connected = 0;
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    connected += camera_linked(&s_cameras[i]) && s_cameras[i].bonded;
+  }
+  if (connected == 0) {
+    return has_bonded_peer();
+  }
+  ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+  int num = load_bonded_peers(peers);
+  return num < 0 || num > connected;
+}
+
+static bool scan_wanted(void) {
+  if (s_connecting != NULL || free_camera() == NULL) {
+    return false;
+  }
+  return linked_cameras() == 0 || atomic_load(&s_pairing_window) ||
+         paired_camera_missing();
+}
+
+static bool camera_addr_linked(const ble_addr_t *addr) {
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    // Resolved identity types 2/3 stand for the same address as 0/1.
+    if (camera_linked(&s_cameras[i]) &&
+        (s_cameras[i].addr.type & 1) == (addr->type & 1) &&
+        memcmp(s_cameras[i].addr.val, addr->val, sizeof(addr->val)) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// One camera at a time can pair. Otherwise a second one could use the free
+// bond slot, or the exception for the first pairing, before the first is saved.
+static bool camera_pairing(void) {
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    if (camera_linked(&s_cameras[i]) && !s_cameras[i].bonded) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
                                   const struct ble_hs_adv_fields *fields) {
   bool is_camera = sony_adv_is_camera(fields->mfg_data, fields->mfg_data_len);
@@ -627,8 +725,11 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
   }
   char addr_str[18];
   addr_to_str(&desc->addr, addr_str, sizeof(addr_str));
-  if (!str_prefix_match(addr_str, cfg.camera_mac_prefix)) {
+  if (!prefix_list_match(addr_str, cfg.camera_mac_prefix)) {
     VLOGI("ADV ignored: mac %s != %s", addr_str, cfg.camera_mac_prefix);
+    return false;
+  }
+  if (camera_addr_linked(&desc->addr)) {
     return false;
   }
   if (now < dev->ignore_until_us) {
@@ -642,6 +743,10 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
   if (bond == BOND_READY) {
     VLOGI("ADV matched paired camera: %s", addr_str);
     return true;
+  }
+  if (camera_pairing()) {
+    VLOGI("ADV deferred: %s waits until the other camera is paired", addr_str);
+    return false;
   }
   if (!pairing_allowed()) {
     VLOGI("ADV ignored: %s is not paired, pairing window closed", addr_str);
@@ -667,12 +772,13 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
       VLOGI("ADV deferred: no name yet from %s", addr_str);
       return false;
     }
-    if (!str_prefix_match(dev->name, cfg.camera_name_prefix)) {
+    if (!prefix_list_match(dev->name, cfg.camera_name_prefix)) {
       VLOGI("ADV ignored: name does not match %s", cfg.camera_name_prefix);
       return false;
     }
   }
-  if (now - s_search_started_us < PAIRED_HEAD_START_US && has_bonded_peer()) {
+  if (now - s_search_started_us < PAIRED_HEAD_START_US &&
+      paired_camera_missing()) {
     VLOGI("ADV deferred: looking for a paired camera before %s", addr_str);
     return false;
   }
@@ -684,24 +790,25 @@ static bool should_connect_camera(const struct ble_gap_disc_desc *desc,
 // again while the pairing window is open.
 #define IGNORE_CAMERA_US (15LL * 1000000LL)
 
-// The entry of the camera that is connected or being connected.
-static seen_device_t *current_camera(void) {
-  seen_device_t *dev = remember_device(&s_camera_addr, esp_timer_get_time());
+// The entry of a camera that is connected or being connected.
+static seen_device_t *seen_camera(const camera_t *cam) {
+  seen_device_t *dev = remember_device(&cam->addr, esp_timer_get_time());
   dev->is_camera = true;
   return dev;
 }
 
-static void ignore_camera(void) {
-  current_camera()->ignore_until_us = esp_timer_get_time() + IGNORE_CAMERA_US;
+static void ignore_camera(camera_t *cam) {
+  seen_camera(cam)->ignore_until_us = esp_timer_get_time() + IGNORE_CAMERA_US;
 }
 
 // Keeps a camera that does not pair from blocking the others.
-static void ignore_unpaired_camera(const ble_addr_t *peer_id_addr) {
-  if (s_bonded_camera || peer_is_bonded(&s_camera_addr) ||
+static void ignore_unpaired_camera(camera_t *cam,
+                                   const ble_addr_t *peer_id_addr) {
+  if (cam->bonded || peer_is_bonded(&cam->addr) ||
       peer_is_bonded(peer_id_addr)) {
     return;
   }
-  ignore_camera();
+  ignore_camera(cam);
   ESP_LOGI(TAG, "Camera did not pair; ignoring it for a while");
 }
 
@@ -721,68 +828,68 @@ static int gatt_disc_all_svc_cb(uint16_t conn_handle,
 static bool uuid_matches(const ble_uuid_any_t *uuid, uint16_t first,
                          uint16_t second);
 static bool uuid16_matches(const ble_uuid_any_t *uuid, uint16_t short_uuid);
-static void start_all_char_discovery(uint16_t conn_handle);
+static void start_all_char_discovery(camera_t *cam);
 
-static bool begin_discovery(uint16_t conn_handle, disc_state_t state) {
-  if (!client_active() || conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-      conn_handle != s_handles.conn_handle || s_discovery_reconnect_pending ||
-      s_discovery_in_progress || s_dsc_in_progress) {
+static bool begin_discovery(camera_t *cam, disc_state_t state) {
+  if (!client_active() || !camera_linked(cam) ||
+      cam->discovery_reconnect_pending || cam->discovery_in_progress ||
+      cam->dsc_in_progress) {
     return false;
   }
-  s_discovery_generation++;
-  s_disc_state = state;
-  s_discovery_in_progress = state != DISC_REM_DSC;
-  s_dsc_in_progress = state == DISC_REM_DSC;
+  cam->discovery_generation = next_generation();
+  cam->disc_state = state;
+  cam->discovery_in_progress = state != DISC_REM_DSC;
+  cam->dsc_in_progress = state == DISC_REM_DSC;
   return true;
 }
 
 // A broken link fails its procedures with BLE_HS_ENOTCONN before the app sees
 // the disconnect. A procedure started then would outlive the link and, when it
 // times out, end a new link that got the same handle.
-static bool discovery_callback_current(uint16_t conn_handle,
+static bool discovery_callback_current(const camera_t *cam,
                                        const struct ble_gatt_error *error,
                                        void *arg) {
-  return error->status != BLE_HS_ENOTCONN &&
-         conn_handle == s_handles.conn_handle && client_active() &&
-         !s_discovery_reconnect_pending &&
-         (s_discovery_in_progress || s_dsc_in_progress) &&
-         (uintptr_t)arg == s_discovery_generation;
+  return error->status != BLE_HS_ENOTCONN && cam != NULL && client_active() &&
+         !cam->discovery_reconnect_pending &&
+         (cam->discovery_in_progress || cam->dsc_in_progress) &&
+         (uintptr_t)arg == cam->discovery_generation;
 }
 
-static void finish_discovery(void) {
-  s_discovery_in_progress = false;
-  s_dsc_in_progress = false;
+static void finish_discovery(camera_t *cam) {
+  cam->discovery_in_progress = false;
+  cam->dsc_in_progress = false;
 }
 
-static void reconnect_camera_discovery(void) {
-  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+static void reconnect_camera_discovery(camera_t *cam) {
+  if (!camera_linked(cam)) {
     return;
   }
-  if (!s_discovery_reconnect_pending) {
-    s_discovery_reconnect_pending = true;
-    s_disconnect_deadline_us = esp_timer_get_time() + DISCONNECT_STUCK_US;
-    s_discovery_generation++;
-    s_location_enabled = false;
-    s_loc_enable_in_flight = false;
-    s_loc_enable_generation++;
-    s_loc_write_in_flight = false;
-    publish_camera_status(true);
-    if (s_dsc_retry_initialized) {
-      ble_npl_callout_stop(&s_dsc_retry_callout);
+  if (!cam->discovery_reconnect_pending) {
+    cam->discovery_reconnect_pending = true;
+    cam->disconnect_deadline_us = esp_timer_get_time() + DISCONNECT_STUCK_US;
+    cam->discovery_generation = next_generation();
+    cam->location_enabled = false;
+    cam->loc_enable_in_flight = false;
+    cam->loc_enable_generation = next_generation();
+    cam->loc_write_in_flight = false;
+    publish_camera_status(cam, true);
+    if (cam->dsc_retry_initialized) {
+      ble_npl_callout_stop(&cam->dsc_retry_callout);
     }
   }
   // Keep discovery blocked until DISCONNECT; old procedures may still be live.
-  s_last_disc_attempt_us = esp_timer_get_time();
-  int rc = ble_gap_terminate(s_handles.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+  cam->last_disc_attempt_us = esp_timer_get_time();
+  int rc =
+      ble_gap_terminate(cam->handles.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
   if (rc == BLE_HS_ENOTCONN) {
     ESP_LOGW(TAG, "Camera link already gone");
-    camera_link_closed();
+    camera_link_closed(cam);
     return;
   }
   if (rc != 0 && rc != BLE_HS_EALREADY) {
     ESP_LOGW(TAG, "Camera discovery reconnect failed: %d", rc);
   }
-  schedule_camera_setup_retry();
+  schedule_camera_setup_retry(cam);
 }
 
 static bool enc_failure_is_link_loss(int status) {
@@ -794,45 +901,45 @@ static bool enc_failure_is_link_loss(int status) {
          status == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT);
 }
 
-static void drop_unencrypted_camera(bool link_lost) {
+static void drop_unencrypted_camera(camera_t *cam, bool link_lost) {
   // A broken link says nothing about the key. Limit immediate retries so a
   // camera that keeps dropping cannot block other cameras.
-  seen_device_t *dev = current_camera();
+  seen_device_t *dev = seen_camera(cam);
   if (link_lost && !dev->retried_link_loss) {
     dev->retried_link_loss = true;
   } else {
-    ignore_camera();
+    ignore_camera(cam);
   }
-  reconnect_camera_discovery();
+  reconnect_camera_discovery(cam);
 }
 
 // Encrypts the link with the stored key. Without one, this pairs.
-static void start_security(void) {
-  s_last_security_attempt_us = esp_timer_get_time();
+static void start_security(camera_t *cam) {
+  cam->last_security_attempt_us = esp_timer_get_time();
   struct ble_gap_conn_desc desc;
-  int rc = ble_gap_conn_find(s_handles.conn_handle, &desc);
+  int rc = ble_gap_conn_find(cam->handles.conn_handle, &desc);
   if (rc == 0) {
     enum peer_bond bond = peer_bond_status(&desc.peer_id_addr);
     if (bond == BOND_ERROR) {
-      drop_unencrypted_camera(false);
+      drop_unencrypted_camera(cam, false);
       return;
     }
     if (bond != BOND_READY && !pairing_allowed()) {
       ESP_LOGW(TAG, "Camera is not paired and the pairing window is closed");
-      drop_unencrypted_camera(false);
+      drop_unencrypted_camera(cam, false);
       return;
     }
     // The NVS store persists new records only when the record count changes.
     // Remove just this incomplete identity before pairing again.
     if (bond == BOND_INCOMPLETE && !delete_peer_bond(&desc.peer_id_addr)) {
-      drop_unencrypted_camera(false);
+      drop_unencrypted_camera(cam, false);
       return;
     }
-    rc = ble_gap_security_initiate(s_handles.conn_handle);
+    rc = ble_gap_security_initiate(cam->handles.conn_handle);
     if (rc == BLE_HS_ENOTSUP) {
       // NimBLE can still refuse pairing if its peer key store is full.
       ESP_LOGW(TAG, "Security start unsupported, dropping camera");
-      drop_unencrypted_camera(false);
+      drop_unencrypted_camera(cam, false);
       return;
     }
   }
@@ -841,40 +948,42 @@ static void start_security(void) {
   }
 }
 
-static int discovery_started(int rc) {
+static int discovery_started(camera_t *cam, int rc) {
   if (rc != 0) {
-    finish_discovery();
+    finish_discovery(cam);
     ESP_LOGW(TAG, "Discovery start failed: %d", rc);
   }
   return rc;
 }
 
-static void start_location_service_discovery(uint16_t conn_handle) {
-  if (!begin_discovery(conn_handle, DISC_LOC_SVC)) {
+static void start_location_service_discovery(camera_t *cam) {
+  if (!begin_discovery(cam, DISC_LOC_SVC)) {
     return;
   }
   ble_uuid128_t svc_uuid;
   make_sony_uuid(0xDD00, 0xDD00, &svc_uuid);
   int rc =
-      ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb,
-                                (void *)(uintptr_t)s_discovery_generation);
-  discovery_started(rc);
+      ble_gattc_disc_svc_by_uuid(cam->handles.conn_handle, &svc_uuid.u,
+                                 gatt_disc_svc_cb,
+                                (void *)(uintptr_t)cam->discovery_generation);
+  discovery_started(cam, rc);
 }
 
-static void mtu_exchange_timed_out(void) {
+static void mtu_exchange_timed_out(camera_t *cam) {
   ESP_LOGW(TAG, "MTU exchange timed out; reconnecting without it");
-  current_camera()->mtu_unanswered = true;
-  reconnect_camera_discovery();
+  seen_camera(cam)->mtu_unanswered = true;
+  reconnect_camera_discovery(cam);
 }
 
 static int mtu_exchanged_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error, uint16_t mtu,
                             void *arg) {
-  if (!discovery_callback_current(conn_handle, error, arg)) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!discovery_callback_current(cam, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
-    mtu_exchange_timed_out();
+    mtu_exchange_timed_out(cam);
     return 0;
   }
   if (error->status == 0) {
@@ -882,92 +991,94 @@ static int mtu_exchanged_cb(uint16_t conn_handle,
   } else {
     ESP_LOGW(TAG, "MTU exchange failed: %d", error->status);
   }
-  finish_discovery();
-  start_location_service_discovery(conn_handle);
+  finish_discovery(cam);
+  start_location_service_discovery(cam);
   return 0;
 }
 
 // Asks for a larger MTU, so that a location fits in one write, then starts
 // discovery. Without it, locations are sent as long writes.
-static void start_camera_discovery(uint16_t conn_handle) {
-  if (current_camera()->mtu_unanswered) {
-    start_location_service_discovery(conn_handle);
+static void start_camera_discovery(camera_t *cam) {
+  if (seen_camera(cam)->mtu_unanswered) {
+    start_location_service_discovery(cam);
     return;
   }
-  if (!begin_discovery(conn_handle, DISC_MTU)) {
+  if (!begin_discovery(cam, DISC_MTU)) {
     return;
   }
-  int rc = ble_gattc_exchange_mtu(conn_handle, mtu_exchanged_cb,
-                                  (void *)(uintptr_t)s_discovery_generation);
+  int rc = ble_gattc_exchange_mtu(cam->handles.conn_handle, mtu_exchanged_cb,
+                                  (void *)(uintptr_t)cam->discovery_generation);
   if (rc != 0) {
     // BLE_HS_EALREADY: the camera has already asked.
     VLOGI("MTU exchange not started: %d", rc);
-    finish_discovery();
-    start_location_service_discovery(conn_handle);
+    finish_discovery(cam);
+    start_location_service_discovery(cam);
   }
 }
 
-static bool start_remote_service_discovery(uint16_t conn_handle) {
-  if (!begin_discovery(conn_handle, DISC_REM_SVC)) {
+static bool start_remote_service_discovery(camera_t *cam) {
+  if (!begin_discovery(cam, DISC_REM_SVC)) {
     return false;
   }
   ble_uuid128_t svc_uuid;
   make_sony_uuid(0xFF00, 0xFF00, &svc_uuid);
   VLOGI("Starting remote service discovery");
   int rc =
-      ble_gattc_disc_svc_by_uuid(conn_handle, &svc_uuid.u, gatt_disc_svc_cb,
-                                (void *)(uintptr_t)s_discovery_generation);
-  return discovery_started(rc) == 0;
+      ble_gattc_disc_svc_by_uuid(cam->handles.conn_handle, &svc_uuid.u,
+                                 gatt_disc_svc_cb,
+                                (void *)(uintptr_t)cam->discovery_generation);
+  return discovery_started(cam, rc) == 0;
 }
 
-static int start_char_discovery(uint16_t conn_handle, uint16_t start,
-                                 uint16_t end, disc_state_t state) {
-  if (!begin_discovery(conn_handle, state)) {
+static int start_char_discovery(camera_t *cam, uint16_t start, uint16_t end,
+                                disc_state_t state) {
+  if (!begin_discovery(cam, state)) {
     return 0;
   }
-  return discovery_started(ble_gattc_disc_all_chrs(
-      conn_handle, start, end, gatt_disc_chrs_cb,
-      (void *)(uintptr_t)s_discovery_generation));
+  return discovery_started(cam, ble_gattc_disc_all_chrs(
+      cam->handles.conn_handle, start, end, gatt_disc_chrs_cb,
+      (void *)(uintptr_t)cam->discovery_generation));
 }
 
-static void start_all_char_discovery(uint16_t conn_handle) {
-  start_char_discovery(conn_handle, 1, 0xFFFF, DISC_ALL_CHR);
+static void start_all_char_discovery(camera_t *cam) {
+  start_char_discovery(cam, 1, 0xFFFF, DISC_ALL_CHR);
 }
 
 // Retry failed starts, but stop if the camera has no remote service.
-static void discover_remote_service(uint16_t conn_handle) {
-  if (s_remote_disc_started ||
-      s_location_state.remote_attempts >= SUBSCRIBE_ATTEMPTS_MAX ||
-      s_discovery_in_progress || s_dsc_in_progress ||
-      s_discovery_reconnect_pending) {
+static void discover_remote_service(camera_t *cam) {
+  if (cam->remote_disc_started ||
+      cam->location_state.remote_attempts >= SUBSCRIBE_ATTEMPTS_MAX ||
+      cam->discovery_in_progress || cam->dsc_in_progress ||
+      cam->discovery_reconnect_pending) {
     return;
   }
-  s_location_state.remote_attempts++;
-  if (s_handles.rem_svc_start != 0) {
-    s_remote_disc_started =
-        start_char_discovery(conn_handle, s_handles.rem_svc_start,
-                             s_handles.rem_svc_end, DISC_REM_CHR) == 0;
+  cam->location_state.remote_attempts++;
+  if (cam->handles.rem_svc_start != 0) {
+    cam->remote_disc_started =
+        start_char_discovery(cam, cam->handles.rem_svc_start,
+                             cam->handles.rem_svc_end, DISC_REM_CHR) == 0;
   } else {
-    s_remote_disc_started = start_remote_service_discovery(conn_handle);
+    cam->remote_disc_started = start_remote_service_discovery(cam);
   }
 }
 
-static int start_all_service_discovery(uint16_t conn_handle) {
-  if (!begin_discovery(conn_handle, DISC_ALL_SVC)) {
+static int start_all_service_discovery(camera_t *cam) {
+  if (!begin_discovery(cam, DISC_ALL_SVC)) {
     return 0;
   }
-  return discovery_started(ble_gattc_disc_all_svcs(
-      conn_handle, gatt_disc_all_svc_cb,
-      (void *)(uintptr_t)s_discovery_generation));
+  return discovery_started(cam, ble_gattc_disc_all_svcs(
+      cam->handles.conn_handle, gatt_disc_all_svc_cb,
+      (void *)(uintptr_t)cam->discovery_generation));
 }
 
-static void start_dd21_read(uint16_t conn_handle) {
-  if (s_dd21_in_progress || s_discovery_reconnect_pending) {
+static void start_dd21_read(camera_t *cam) {
+  if (cam->dd21_in_progress || cam->discovery_reconnect_pending) {
     return;
   }
-  s_last_dd21_attempt_us = esp_timer_get_time();
-  int rc = ble_gattc_read(conn_handle, s_handles.chr_dd21, dd21_read_cb, NULL);
-  s_dd21_in_progress = (rc == 0);
+  cam->last_dd21_attempt_us = esp_timer_get_time();
+  int rc = ble_gattc_read(cam->handles.conn_handle, cam->handles.chr_dd21,
+                          dd21_read_cb, NULL);
+  cam->dd21_in_progress = (rc == 0);
   if (rc != 0) {
     ESP_LOGW(TAG, "DD21 read start failed: %d", rc);
   }
@@ -977,16 +1088,17 @@ static int dd21_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg) {
   (void)arg;
-  if (!client_active() || conn_handle != s_handles.conn_handle ||
-      s_discovery_reconnect_pending || error->status == BLE_HS_ENOTCONN) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!client_active() || cam == NULL || cam->discovery_reconnect_pending ||
+      error->status == BLE_HS_ENOTCONN) {
     return 0;
   }
-  s_dd21_in_progress = false;
+  cam->dd21_in_progress = false;
   if (error->status != 0 || attr == NULL || attr->om == NULL) {
     ESP_LOGW(TAG, "DD21 read failed: %d", error->status);
-    if (s_dd21_retry < 2 && s_handles.chr_dd21 != 0) {
-      s_dd21_retry++;
-      start_dd21_read(conn_handle);
+    if (cam->dd21_retry < 2 && cam->handles.chr_dd21 != 0) {
+      cam->dd21_retry++;
+      start_dd21_read(cam);
     }
     return 0;
   }
@@ -1000,64 +1112,61 @@ static int dd21_read_cb(uint16_t conn_handle,
     return 0;
   }
   // Include the offsets if the reply is too short to contain the flag.
-  s_require_tz_dst = len < 5 || (buf[4] & 0x02) != 0;
-  s_dd21_ready = true;
+  cam->require_tz_dst = len < 5 || (buf[4] & 0x02) != 0;
+  cam->dd21_ready = true;
   ESP_LOGI(TAG, "DD21 flag byte=0x%02X require_tz_dst=%d", buf[4],
-           s_require_tz_dst);
-  enable_location_updates(conn_handle);
+           cam->require_tz_dst);
+  enable_location_updates(cam);
   return 0;
 }
 
-static void enable_notifications(uint16_t conn_handle) {
-  if (s_handles.cccd_ff02 == 0) {
+static void enable_notifications(camera_t *cam) {
+  if (cam->handles.cccd_ff02 == 0) {
     ESP_LOGW(TAG, "CCCD handle not found");
     return;
   }
-  if (!s_encrypted) {
-    s_notify_pending = true;
+  if (!cam->encrypted) {
+    cam->notify_pending = true;
     VLOGI("Deferring notifications until encryption");
     return;
   }
-  if (s_location_state.ff02_attempts >= SUBSCRIBE_ATTEMPTS_MAX) {
+  if (cam->location_state.ff02_attempts >= SUBSCRIBE_ATTEMPTS_MAX) {
     return;
   }
-  s_location_state.ff02_attempts++;
-  s_cccd_ff02_ctx.handle = s_handles.cccd_ff02;
-  s_cccd_ff02_ctx.chr_handle = s_handles.chr_ff02;
+  cam->location_state.ff02_attempts++;
   uint8_t val_le[2] = {0x01, 0x00};
-  int rc = ble_gattc_write_flat(conn_handle, s_handles.cccd_ff02, val_le,
-                                sizeof(val_le), cccd_write_cb,
-                                &s_cccd_ff02_ctx);
+  int rc = ble_gattc_write_flat(cam->handles.conn_handle,
+                                cam->handles.cccd_ff02, val_le,
+                                sizeof(val_le), cccd_write_cb, NULL);
   if (rc != 0) {
     ESP_LOGW(TAG, "FF02 CCCD write start failed: %d", rc);
     return;
   }
   ESP_LOGI(TAG, "Subscribing to FF02 notifications");
-  s_ff02_cccd_sent = true;
-  s_notify_pending = false;
+  cam->ff02_cccd_sent = true;
+  cam->notify_pending = false;
 }
 
 static int cccd_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
-  if (!client_active() || conn_handle != s_handles.conn_handle) {
+  (void)arg;
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!client_active() || cam == NULL) {
     return 0;
   }
-  cccd_ctx_t *ctx = (cccd_ctx_t *)arg;
-  const char *label = ctx ? ctx->label : "CCCD";
   if (error->status != 0) {
-    s_ff02_cccd_sent = false;
-    ESP_LOGW(TAG, "%s CCCD write failed: %d", label, error->status);
+    cam->ff02_cccd_sent = false;
+    ESP_LOGW(TAG, "FF02 CCCD write failed: %d", error->status);
     return 0;
   }
-  ESP_LOGI(TAG, "%s CCCD write ok", label);
+  ESP_LOGI(TAG, "FF02 CCCD write ok");
 #if ALPHALOC_VERBOSE
-  if (ctx) {
-    int rc = ble_gattc_read(conn_handle, ctx->handle, cccd_read_cb, ctx);
-    if (rc != 0) {
-      ESP_LOGW(TAG, "%s CCCD read start failed: %d", label, rc);
-    }
+  int rc = ble_gattc_read(conn_handle, cam->handles.cccd_ff02, cccd_read_cb,
+                          NULL);
+  if (rc != 0) {
+    ESP_LOGW(TAG, "FF02 CCCD read start failed: %d", rc);
   }
 #endif
   return 0;
@@ -1068,104 +1177,102 @@ static int cccd_read_cb(uint16_t conn_handle,
                         const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg) {
   (void)conn_handle;
-  cccd_ctx_t *ctx = (cccd_ctx_t *)arg;
-  const char *label = ctx ? ctx->label : "CCCD";
+  (void)arg;
   if (error->status != 0 || attr == NULL || attr->om == NULL) {
-    ESP_LOGW(TAG, "%s CCCD read failed: %d", label, error->status);
+    ESP_LOGW(TAG, "FF02 CCCD read failed: %d", error->status);
     return 0;
   }
   uint8_t buf[2] = {0};
   int rc = ble_hs_mbuf_to_flat(attr->om, buf, sizeof(buf), NULL);
   if (rc != 0) {
-    ESP_LOGW(TAG, "%s CCCD read decode failed: %d", label, rc);
+    ESP_LOGW(TAG, "FF02 CCCD read decode failed: %d", rc);
     return 0;
   }
   uint16_t val = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
-  ESP_LOGI(TAG, "%s CCCD value=0x%04X", label, val);
+  ESP_LOGI(TAG, "FF02 CCCD value=0x%04X", val);
   return 0;
 }
 #endif
 
-static void try_start_ff02_dsc(uint16_t conn_handle) {
-  if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-      conn_handle != s_handles.conn_handle) {
+static void try_start_ff02_dsc(camera_t *cam) {
+  if (!camera_linked(cam)) {
     return;
   }
-  if (s_handles.chr_ff02 == 0 || s_handles.cccd_ff02 != 0) {
+  if (cam->handles.chr_ff02 == 0 || cam->handles.cccd_ff02 != 0) {
     return;
   }
-  if (s_dsc_in_progress || s_discovery_in_progress ||
-      s_discovery_reconnect_pending) {
-    s_dsc_pending_ff02 = true;
+  if (cam->dsc_in_progress || cam->discovery_in_progress ||
+      cam->discovery_reconnect_pending) {
+    cam->dsc_pending_ff02 = true;
     return;
   }
-  if (!s_encrypted) {
-    s_dsc_pending_ff02 = true;
-    schedule_dsc_retry();
+  if (!cam->encrypted) {
+    cam->dsc_pending_ff02 = true;
+    schedule_dsc_retry(cam);
     return;
   }
-  uint16_t end = s_handles.end_ff02
-                     ? s_handles.end_ff02
-                     : (s_handles.rem_svc_end ? s_handles.rem_svc_end : 0xFFFF);
-  if (end <= s_handles.chr_ff02) {
-    s_dsc_pending_ff02 = false;
+  uint16_t end = cam->handles.end_ff02      ? cam->handles.end_ff02
+                 : cam->handles.rem_svc_end ? cam->handles.rem_svc_end
+                                            : 0xFFFF;
+  if (end <= cam->handles.chr_ff02) {
+    cam->dsc_pending_ff02 = false;
     ESP_LOGW(TAG, "FF02 has no descriptor range");
     return;
   }
-  if (!begin_discovery(conn_handle, DISC_REM_DSC)) {
+  if (!begin_discovery(cam, DISC_REM_DSC)) {
     return;
   }
-  s_dsc_target = DSC_FF02;
-  int rc = ble_gattc_disc_all_dscs(conn_handle, s_handles.chr_ff02, end,
-                                   gatt_disc_dsc_cb,
-                                   (void *)(uintptr_t)s_discovery_generation);
+  cam->dsc_target = DSC_FF02;
+  int rc = ble_gattc_disc_all_dscs(cam->handles.conn_handle,
+                                   cam->handles.chr_ff02, end, gatt_disc_dsc_cb,
+                                   (void *)(uintptr_t)cam->discovery_generation);
   if (rc == 0) {
-    s_dsc_pending_ff02 = false;
+    cam->dsc_pending_ff02 = false;
     return;
   }
-  finish_discovery();
-  s_dsc_target = DSC_NONE;
-  s_dsc_pending_ff02 = true;
+  finish_discovery(cam);
+  cam->dsc_target = DSC_NONE;
+  cam->dsc_pending_ff02 = true;
   ESP_LOGW(TAG, "Descriptor discovery start failed: %d", rc);
-  schedule_dsc_retry();
+  schedule_dsc_retry(cam);
 }
 
-static void try_start_pending_dsc(uint16_t conn_handle) {
-  if (s_dsc_in_progress) {
+static void try_start_pending_dsc(camera_t *cam) {
+  if (cam->dsc_in_progress) {
     return;
   }
-  if (s_dsc_pending_ff02) {
-    try_start_ff02_dsc(conn_handle);
+  if (cam->dsc_pending_ff02) {
+    try_start_ff02_dsc(cam);
   }
 }
 
 static void dsc_retry_cb(struct ble_npl_event *event) {
-  (void)event;
-  if (!client_active() || s_discovery_reconnect_pending ||
-      s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-      !s_dsc_pending_ff02 || s_dsc_in_progress) {
+  camera_t *cam = ble_npl_event_get_arg(event);
+  if (!client_active() || cam->discovery_reconnect_pending ||
+      !camera_linked(cam) ||
+      !cam->dsc_pending_ff02 || cam->dsc_in_progress) {
     return;
   }
-  if (!s_encrypted || s_discovery_in_progress) {
-    schedule_dsc_retry();
+  if (!cam->encrypted || cam->discovery_in_progress) {
+    schedule_dsc_retry(cam);
     return;
   }
-  if (s_dsc_retry_count >= 4) {
-    s_dsc_pending_ff02 = false;
+  if (cam->dsc_retry_count >= 4) {
+    cam->dsc_pending_ff02 = false;
     ESP_LOGW(TAG, "FF02 descriptor discovery retries exhausted");
     return;
   }
-  s_dsc_retry_count++;
-  try_start_pending_dsc(s_handles.conn_handle);
+  cam->dsc_retry_count++;
+  try_start_pending_dsc(cam);
 }
 
-static void schedule_dsc_retry(void) {
-  if (!s_dsc_retry_initialized || !client_active() ||
-      s_discovery_reconnect_pending ||
-      s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+static void schedule_dsc_retry(camera_t *cam) {
+  if (!cam->dsc_retry_initialized || !client_active() ||
+      cam->discovery_reconnect_pending ||
+      !camera_linked(cam)) {
     return;
   }
-  int rc = ble_npl_callout_reset(&s_dsc_retry_callout,
+  int rc = ble_npl_callout_reset(&cam->dsc_retry_callout,
                                 ble_npl_time_ms_to_ticks32(500));
   if (rc != 0) {
     ESP_LOGW(TAG, "Descriptor retry scheduling failed: %d", rc);
@@ -1189,24 +1296,24 @@ static bool location_refused(int status) {
 }
 
 // Stops sending until the setup retry has enabled location again.
-static void suspend_location(bool refused) {
-  s_location_enabled = false;
+static void suspend_location(camera_t *cam, bool refused) {
+  cam->location_enabled = false;
   // Late DD30/DD31 replies must not override a newer link-off notification.
-  s_loc_enable_in_flight = false;
-  s_loc_enable_generation++;
-  s_location_state.refused = refused;
-  s_location_state.writes_rejected = !refused;
-  s_last_loc_enable_attempt_us = esp_timer_get_time();
-  publish_camera_status(true);
-  schedule_camera_setup_retry();
+  cam->loc_enable_in_flight = false;
+  cam->loc_enable_generation = next_generation();
+  cam->location_state.refused = refused;
+  cam->location_state.writes_rejected = !refused;
+  cam->last_loc_enable_attempt_us = esp_timer_get_time();
+  publish_camera_status(cam, true);
+  schedule_camera_setup_retry(cam);
 }
 
 // Once per link, even if location linking is toggled or GPS has no fix.
-static void restore_conn_interval(void) {
-  if (!s_using_setup_interval) {
+static void restore_conn_interval(camera_t *cam) {
+  if (!cam->using_setup_interval) {
     return;
   }
-  s_using_setup_interval = false;
+  cam->using_setup_interval = false;
   const struct ble_gap_upd_params params = {
       .itvl_min = BLE_GAP_INITIAL_CONN_ITVL_MIN,
       .itvl_max = BLE_GAP_INITIAL_CONN_ITVL_MAX,
@@ -1215,56 +1322,57 @@ static void restore_conn_interval(void) {
       .min_ce_len = BLE_GAP_INITIAL_CONN_MIN_CE_LEN,
       .max_ce_len = BLE_GAP_INITIAL_CONN_MAX_CE_LEN,
   };
-  int rc = ble_gap_update_params(s_handles.conn_handle, &params);
+  int rc = ble_gap_update_params(cam->handles.conn_handle, &params);
   if (rc != 0) {
     ESP_LOGW(TAG, "Connection interval update failed: %d", rc);
   }
 }
 
-static void location_enable_failed(const char *label, int status) {
-  s_loc_enable_in_flight = false;
-  s_last_loc_enable_attempt_us = esp_timer_get_time();
-  s_location_state.refused = location_refused(status);
+static void location_enable_failed(camera_t *cam, const char *label,
+                                   int status) {
+  cam->loc_enable_in_flight = false;
+  cam->last_loc_enable_attempt_us = esp_timer_get_time();
+  cam->location_state.refused = location_refused(status);
   ESP_LOGW(TAG, "%s write failed: status=%d encrypted=%d%s", label, status,
-           s_encrypted,
-           s_location_state.refused
+           cam->encrypted,
+           cam->location_state.refused
                ? "; location linking is off or used by another device"
                : "");
-  if (s_location_state.refused) {
+  if (cam->location_state.refused) {
     // The camera can stay connected indefinitely with linking off.
-    restore_conn_interval();
+    restore_conn_interval(cam);
   }
 }
 
-static void location_updates_enabled(void) {
-  s_loc_enable_in_flight = false;
-  s_location_state.refused = false;
+static void location_updates_enabled(camera_t *cam) {
+  cam->loc_enable_in_flight = false;
+  cam->location_state.refused = false;
   // Count anew: rejections before enabling say nothing about the next write.
-  s_location_state.write_failures = 0;
-  s_location_state.write_started = false;
-  s_location_enabled = true;
-  publish_camera_status(false);
+  cam->location_state.write_failures = 0;
+  cam->location_state.write_started = false;
+  cam->location_enabled = true;
+  publish_camera_status(cam, false);
   ESP_LOGI(TAG, "Location updates enabled");
   // Don't wait for the next publisher tick: photos taken right after power-on
   // should already be tagged.
   run_focus_callback();
-  restore_conn_interval();
+  restore_conn_interval(cam);
 }
 
 static int dd31_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
-  if (!client_active() || conn_handle != s_handles.conn_handle ||
-      !s_loc_enable_in_flight ||
-      (uintptr_t)arg != s_loc_enable_generation) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!client_active() || cam == NULL || !cam->loc_enable_in_flight ||
+      (uintptr_t)arg != cam->loc_enable_generation) {
     return 0;
   }
-  if (error->status != 0 || !s_encrypted) {
-    location_enable_failed("DD31", error->status);
+  if (error->status != 0 || !cam->encrypted) {
+    location_enable_failed(cam, "DD31", error->status);
     return 0;
   }
-  location_updates_enabled();
+  location_updates_enabled(cam);
   return 0;
 }
 
@@ -1272,22 +1380,22 @@ static int dd30_write_cb(uint16_t conn_handle,
                          const struct ble_gatt_error *error,
                          struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
-  if (!client_active() || conn_handle != s_handles.conn_handle ||
-      !s_loc_enable_in_flight ||
-      (uintptr_t)arg != s_loc_enable_generation) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!client_active() || cam == NULL || !cam->loc_enable_in_flight ||
+      (uintptr_t)arg != cam->loc_enable_generation) {
     return 0;
   }
-  if (error->status != 0 || !s_encrypted) {
-    location_enable_failed("DD30", error->status);
+  if (error->status != 0 || !cam->encrypted) {
+    location_enable_failed(cam, "DD30", error->status);
     return 0;
   }
   uint8_t on = 0x01;
   ESP_LOGI(TAG, "Enabling location updates");
-  int rc = ble_gattc_write_flat(conn_handle, s_handles.chr_dd31, &on,
+  int rc = ble_gattc_write_flat(conn_handle, cam->handles.chr_dd31, &on,
                                 sizeof(on), dd31_write_cb, arg);
   if (rc != 0) {
-    s_loc_enable_in_flight = false;
-    s_last_loc_enable_attempt_us = esp_timer_get_time();
+    cam->loc_enable_in_flight = false;
+    cam->last_loc_enable_attempt_us = esp_timer_get_time();
     ESP_LOGW(TAG, "DD31 write start failed: %d", rc);
   }
   return 0;
@@ -1295,138 +1403,140 @@ static int dd30_write_cb(uint16_t conn_handle,
 
 // Older camera firmware has neither DD30 nor DD31 and takes locations without
 // them. Trust that only after a complete listing without errors.
-static bool location_lock_absent(void) {
-  return s_handles.loc_chrs_complete && s_handles.chr_dd30 == 0 &&
-         s_handles.chr_dd31 == 0;
+static bool location_lock_absent(camera_t *cam) {
+  return cam->handles.loc_chrs_complete && cam->handles.chr_dd30 == 0 &&
+         cam->handles.chr_dd31 == 0;
 }
 
 // Without DD21, the camera cannot say whether it wants the time offsets.
-static bool location_flags_absent(void) {
-  return s_handles.loc_chrs_complete && s_handles.chr_dd21 == 0;
+static bool location_flags_absent(camera_t *cam) {
+  return cam->handles.loc_chrs_complete && cam->handles.chr_dd21 == 0;
 }
 
-static void enable_location_updates(uint16_t conn_handle) {
-  if (conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-      conn_handle != s_handles.conn_handle || s_loc_enable_in_flight ||
-      s_discovery_reconnect_pending ||
-      s_location_enabled || s_discovery_in_progress || s_dsc_in_progress ||
-      s_dsc_pending_ff02) {
+static void enable_location_updates(camera_t *cam) {
+  if (!camera_linked(cam) || cam->loc_enable_in_flight ||
+      cam->discovery_reconnect_pending || cam->location_enabled ||
+      cam->discovery_in_progress || cam->dsc_in_progress ||
+      cam->dsc_pending_ff02) {
     return;
   }
-  if (s_handles.chr_dd21 != 0) {
-    if (!s_encrypted) {
-      s_dd21_pending = true;
+  if (cam->handles.chr_dd21 != 0) {
+    if (!cam->encrypted) {
+      cam->dd21_pending = true;
       VLOGI("Deferring DD21 read until encryption");
-    } else if (!s_dd21_ready) {
-      s_dd21_pending = false;
-      start_dd21_read(conn_handle);
+    } else if (!cam->dd21_ready) {
+      cam->dd21_pending = false;
+      start_dd21_read(cam);
     }
-  } else if (location_flags_absent() && !s_dd21_ready) {
+  } else if (location_flags_absent(cam) && !cam->dd21_ready) {
     ESP_LOGI(TAG, "Camera has no DD21; sending the time offsets");
-    s_require_tz_dst = true;
-    s_dd21_ready = true;
+    cam->require_tz_dst = true;
+    cam->dd21_ready = true;
   }
-  if (!s_encrypted || !s_dd21_ready) {
+  if (!cam->encrypted || !cam->dd21_ready) {
     VLOGI("Deferring DD30/DD31 writes until encrypted and DD21 read");
     return;
   }
-  if (location_lock_absent()) {
+  if (location_lock_absent(cam)) {
     ESP_LOGI(TAG, "Camera has no DD30/DD31; skipping unlock");
-    s_loc_enable_generation++;
-    location_updates_enabled();
+    cam->loc_enable_generation = next_generation();
+    location_updates_enabled(cam);
     return;
   }
-  if (s_handles.chr_dd30 == 0 || s_handles.chr_dd31 == 0) {
+  if (cam->handles.chr_dd30 == 0 || cam->handles.chr_dd31 == 0) {
     return;
   }
-  s_last_loc_enable_attempt_us = esp_timer_get_time();
-  s_loc_enable_in_flight = true;
-  s_loc_enable_generation++;
+  cam->last_loc_enable_attempt_us = esp_timer_get_time();
+  cam->loc_enable_in_flight = true;
+  cam->loc_enable_generation = next_generation();
   uint8_t on = 0x01;
   ESP_LOGI(TAG, "Unlocking location");
   int rc = ble_gattc_write_flat(
-      conn_handle, s_handles.chr_dd30, &on, sizeof(on), dd30_write_cb,
-      (void *)(uintptr_t)s_loc_enable_generation);
+      cam->handles.conn_handle, cam->handles.chr_dd30, &on, sizeof(on),
+      dd30_write_cb,
+      (void *)(uintptr_t)cam->loc_enable_generation);
   if (rc != 0) {
-    s_loc_enable_in_flight = false;
+    cam->loc_enable_in_flight = false;
     ESP_LOGW(TAG, "DD30 write start failed: %d", rc);
   }
 }
 
-static bool location_characteristics_discovered(void) {
-  return s_handles.chr_dd11 != 0 &&
-         (s_handles.chr_dd21 != 0 || location_flags_absent()) &&
-         ((s_handles.chr_dd30 != 0 && s_handles.chr_dd31 != 0) ||
-          location_lock_absent());
+static bool location_characteristics_discovered(camera_t *cam) {
+  return cam->handles.chr_dd11 != 0 &&
+         (cam->handles.chr_dd21 != 0 || location_flags_absent(cam)) &&
+         ((cam->handles.chr_dd30 != 0 && cam->handles.chr_dd31 != 0) ||
+          location_lock_absent(cam));
 }
 
-static void retry_camera_setup(void) {
-  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+static void retry_camera_setup(camera_t *cam) {
+  if (!camera_linked(cam)) {
     return;
   }
 
   int64_t now = esp_timer_get_time();
-  if (s_discovery_reconnect_pending) {
-    if (now - s_last_disc_attempt_us > 3000000) {
-      reconnect_camera_discovery();
+  if (cam->discovery_reconnect_pending) {
+    if (now - cam->last_disc_attempt_us > 3000000) {
+      reconnect_camera_discovery(cam);
     }
     return;
   }
-  if (!s_encrypted) {
-    if (now - s_last_security_attempt_us <= 3000000) {
+  if (!cam->encrypted) {
+    if (now - cam->last_security_attempt_us <= 3000000) {
       return;
     }
     ESP_LOGI(TAG, "Retrying BLE security");
-    start_security();
+    start_security(cam);
     return;
   }
 
-  if (s_discovery_in_progress && s_disc_state == DISC_MTU &&
-      now - s_last_disc_attempt_us > MTU_ANSWER_TIMEOUT_US) {
-    mtu_exchange_timed_out();
+  if (cam->discovery_in_progress && cam->disc_state == DISC_MTU &&
+      now - cam->last_disc_attempt_us > MTU_ANSWER_TIMEOUT_US) {
+    mtu_exchange_timed_out(cam);
     return;
   }
 
-  if (s_discovery_in_progress || s_dsc_in_progress || s_dsc_pending_ff02 ||
-      s_dd21_in_progress || s_loc_enable_in_flight) {
+  if (cam->discovery_in_progress || cam->dsc_in_progress ||
+      cam->dsc_pending_ff02 || cam->dd21_in_progress ||
+      cam->loc_enable_in_flight) {
     return;
   }
 
-  if (!location_characteristics_discovered()) {
-    if (now - s_last_disc_attempt_us <= 3000000) {
+  if (!location_characteristics_discovered(cam)) {
+    if (now - cam->last_disc_attempt_us <= 3000000) {
       return;
     }
-    reset_camera_setup_state();
-    s_last_disc_attempt_us = now;
+    reset_camera_setup_state(cam);
+    cam->last_disc_attempt_us = now;
     ESP_LOGI(TAG, "Retrying camera service discovery");
-    start_location_service_discovery(s_handles.conn_handle);
+    start_location_service_discovery(cam);
     return;
   }
 
-  if (!s_dd21_ready) {
-    if (now - s_last_dd21_attempt_us <= 3000000) {
+  if (!cam->dd21_ready) {
+    if (now - cam->last_dd21_attempt_us <= 3000000) {
       return;
     }
     ESP_LOGI(TAG, "Retrying DD21 read");
-    start_dd21_read(s_handles.conn_handle);
+    start_dd21_read(cam);
     return;
   }
 
-  int64_t retry_us = s_location_state.refused ? LOCATION_REFUSED_RETRY_US
-                                              : LOCATION_RETRY_US;
-  if (!s_location_enabled && now - s_last_loc_enable_attempt_us > retry_us) {
-    s_last_loc_enable_attempt_us = now;
+  int64_t retry_us = cam->location_state.refused ? LOCATION_REFUSED_RETRY_US
+                                                 : LOCATION_RETRY_US;
+  if (!cam->location_enabled &&
+      now - cam->last_loc_enable_attempt_us > retry_us) {
+    cam->last_loc_enable_attempt_us = now;
     ESP_LOGI(TAG, "Retrying location enable");
-    enable_location_updates(s_handles.conn_handle);
+    enable_location_updates(cam);
   }
 }
 
-static void schedule_camera_setup_retry(void) {
-  if (!s_setup_retry_initialized || !client_active() ||
-      s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+static void schedule_camera_setup_retry(camera_t *cam) {
+  if (!cam->setup_retry_initialized || !client_active() ||
+      !camera_linked(cam)) {
     return;
   }
-  int rc = ble_npl_callout_reset(&s_setup_retry_callout,
+  int rc = ble_npl_callout_reset(&cam->setup_retry_callout,
                                 ble_npl_time_ms_to_ticks32(1000));
   if (rc != 0) {
     ESP_LOGW(TAG, "Camera setup retry scheduling failed: %d", rc);
@@ -1434,70 +1544,72 @@ static void schedule_camera_setup_retry(void) {
 }
 
 static void camera_setup_retry_cb(struct ble_npl_event *event) {
-  (void)event;
+  camera_t *cam = ble_npl_event_get_arg(event);
   if (!client_active()) {
     return;
   }
   // Without a usable fix after re-enabling, the camera has nothing to accept.
   // Sample before retrying: cameras without DD30/DD31 enable synchronously
   // and their first write is queued for the next host event.
-  bool idle = s_location_enabled && !s_location_state.write_started;
-  retry_camera_setup();
-  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+  bool idle = cam->location_enabled && !cam->location_state.write_started;
+  retry_camera_setup(cam);
+  if (!camera_linked(cam)) {
     return; // The retry found the link gone. Do not start a new deadline.
   }
-  if (s_encrypted && s_location_enabled && s_dd21_ready &&
-      location_characteristics_discovered() && !s_discovery_in_progress &&
-      !s_dsc_in_progress && !s_dsc_pending_ff02 &&
-      (!s_location_state.writes_rejected || idle)) {
-    s_setup_deadline_us = 0;
+  if (cam->encrypted && cam->location_enabled && cam->dd21_ready &&
+      location_characteristics_discovered(cam) && !cam->discovery_in_progress &&
+      !cam->dsc_in_progress && !cam->dsc_pending_ff02 &&
+      (!cam->location_state.writes_rejected || idle)) {
+    cam->setup_deadline_us = 0;
     return;
   }
   // The camera works but does not want locations now. Reconnecting would not
   // help, so keep the link and wait.
-  if (s_location_state.refused) {
-    s_setup_deadline_us = 0;
-    schedule_camera_setup_retry();
+  if (cam->location_state.refused) {
+    cam->setup_deadline_us = 0;
+    schedule_camera_setup_retry(cam);
     return;
   }
   // Without a deadline a camera that never pairs or lacks the location
   // service would hold the link forever and block scanning for others.
   int64_t now = esp_timer_get_time();
-  if (s_setup_deadline_us == 0) {
-    s_setup_deadline_us = now + CAMERA_SETUP_TIMEOUT_US;
-  } else if (now > s_setup_deadline_us && !s_discovery_reconnect_pending) {
+  if (cam->setup_deadline_us == 0) {
+    cam->setup_deadline_us = now + CAMERA_SETUP_TIMEOUT_US;
+  } else if (now > cam->setup_deadline_us &&
+             !cam->discovery_reconnect_pending) {
     ESP_LOGW(TAG, "Camera setup timed out; disconnecting");
-    reconnect_camera_discovery();
+    reconnect_camera_discovery(cam);
   }
-  schedule_camera_setup_retry();
+  schedule_camera_setup_retry(cam);
 }
 
 static int gatt_disc_svc_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             const struct ble_gatt_svc *svc, void *arg) {
-  if (!discovery_callback_current(conn_handle, error, arg)) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!discovery_callback_current(cam, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
     ESP_LOGW(TAG, "Service discovery timed out; reconnecting");
-    reconnect_camera_discovery();
+    reconnect_camera_discovery(cam);
     return 0;
   }
   if (error->status != 0) {
-    finish_discovery();
+    finish_discovery(cam);
   }
   if (error->status == 0 && svc != NULL) {
-    if (s_disc_state == DISC_LOC_SVC) {
-      if (s_handles.loc_svc_start == 0) {
-        s_handles.loc_svc_start = svc->start_handle;
-        s_handles.loc_svc_end = svc->end_handle;
+    if (cam->disc_state == DISC_LOC_SVC) {
+      if (cam->handles.loc_svc_start == 0) {
+        cam->handles.loc_svc_start = svc->start_handle;
+        cam->handles.loc_svc_end = svc->end_handle;
         VLOGI("Location service found: start=%u end=%u", svc->start_handle,
               svc->end_handle);
       }
-    } else if (s_disc_state == DISC_REM_SVC) {
-      if (s_handles.rem_svc_start == 0) {
-        s_handles.rem_svc_start = svc->start_handle;
-        s_handles.rem_svc_end = svc->end_handle;
+    } else if (cam->disc_state == DISC_REM_SVC) {
+      if (cam->handles.rem_svc_start == 0) {
+        cam->handles.rem_svc_start = svc->start_handle;
+        cam->handles.rem_svc_end = svc->end_handle;
         VLOGI("Remote service found: start=%u end=%u", svc->start_handle,
               svc->end_handle);
       }
@@ -1506,53 +1618,50 @@ static int gatt_disc_svc_cb(uint16_t conn_handle,
   }
 
   if (error->status == BLE_HS_EDONE) {
-    if (s_disc_state == DISC_LOC_SVC && s_handles.loc_svc_start != 0) {
-      return start_char_discovery(
-          conn_handle, s_handles.loc_svc_start, s_handles.loc_svc_end,
-          DISC_LOC_CHR);
+    if (cam->disc_state == DISC_LOC_SVC && cam->handles.loc_svc_start != 0) {
+      return start_char_discovery(cam, cam->handles.loc_svc_start,
+                                  cam->handles.loc_svc_end, DISC_LOC_CHR);
     }
-    if (s_disc_state == DISC_LOC_SVC && s_handles.loc_svc_start == 0) {
+    if (cam->disc_state == DISC_LOC_SVC && cam->handles.loc_svc_start == 0) {
       VLOGI("Location service not found by UUID, falling back to all services");
-      return start_all_service_discovery(conn_handle);
+      return start_all_service_discovery(cam);
     }
-    if (s_disc_state == DISC_REM_SVC && s_handles.rem_svc_start != 0) {
-      return start_char_discovery(
-          conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-          DISC_REM_CHR);
+    if (cam->disc_state == DISC_REM_SVC && cam->handles.rem_svc_start != 0) {
+      return start_char_discovery(cam, cam->handles.rem_svc_start,
+                                  cam->handles.rem_svc_end, DISC_REM_CHR);
     }
-    if (s_disc_state == DISC_REM_SVC && s_handles.rem_svc_start == 0) {
+    if (cam->disc_state == DISC_REM_SVC && cam->handles.rem_svc_start == 0) {
       VLOGI("Remote service not found by UUID, falling back to all services");
-      return start_all_service_discovery(conn_handle);
+      return start_all_service_discovery(cam);
     }
   }
   if (error->status != BLE_HS_EDONE) {
-    if (s_disc_state == DISC_LOC_SVC && s_handles.loc_svc_start != 0) {
+    if (cam->disc_state == DISC_LOC_SVC && cam->handles.loc_svc_start != 0) {
       ESP_LOGW(TAG, "Location service discovery ended with %d; continuing",
                error->status);
-      return start_char_discovery(
-          conn_handle, s_handles.loc_svc_start, s_handles.loc_svc_end,
-          DISC_LOC_CHR);
+      return start_char_discovery(cam, cam->handles.loc_svc_start,
+                                  cam->handles.loc_svc_end, DISC_LOC_CHR);
     }
-    if (s_disc_state == DISC_REM_SVC && s_handles.rem_svc_start != 0) {
+    if (cam->disc_state == DISC_REM_SVC && cam->handles.rem_svc_start != 0) {
       ESP_LOGW(TAG, "Remote service discovery ended with %d; continuing",
                error->status);
-      return start_char_discovery(
-          conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-          DISC_REM_CHR);
+      return start_char_discovery(cam, cam->handles.rem_svc_start,
+                                  cam->handles.rem_svc_end, DISC_REM_CHR);
     }
-    if (s_disc_state == DISC_LOC_SVC) {
+    if (cam->disc_state == DISC_LOC_SVC) {
       ESP_LOGW(TAG,
                "Location service discovery failed with %d; scanning all services",
                error->status);
-      return start_all_service_discovery(conn_handle);
+      return start_all_service_discovery(cam);
     }
-    if (s_disc_state == DISC_REM_SVC) {
+    if (cam->disc_state == DISC_REM_SVC) {
       ESP_LOGW(TAG,
                "Remote service discovery failed with %d; scanning all services",
                error->status);
-      return start_all_service_discovery(conn_handle);
+      return start_all_service_discovery(cam);
     }
-    VLOGW("Service discovery error=%d state=%d", error->status, s_disc_state);
+    VLOGW("Service discovery error=%d state=%d", error->status,
+          cam->disc_state);
   }
   return error->status;
 }
@@ -1560,30 +1669,31 @@ static int gatt_disc_svc_cb(uint16_t conn_handle,
 static int gatt_disc_all_svc_cb(uint16_t conn_handle,
                                 const struct ble_gatt_error *error,
                                 const struct ble_gatt_svc *svc, void *arg) {
-  if (!discovery_callback_current(conn_handle, error, arg)) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!discovery_callback_current(cam, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
     ESP_LOGW(TAG, "Full service discovery timed out; reconnecting");
-    reconnect_camera_discovery();
+    reconnect_camera_discovery(cam);
     return 0;
   }
   if (error->status != 0) {
-    finish_discovery();
+    finish_discovery(cam);
   }
   if (error->status == 0 && svc != NULL) {
     if ((uuid_matches(&svc->uuid, 0xDD00, 0xDD00) ||
          uuid16_matches(&svc->uuid, 0xDD00)) &&
-        s_handles.loc_svc_start == 0) {
-      s_handles.loc_svc_start = svc->start_handle;
-      s_handles.loc_svc_end = svc->end_handle;
+        cam->handles.loc_svc_start == 0) {
+      cam->handles.loc_svc_start = svc->start_handle;
+      cam->handles.loc_svc_end = svc->end_handle;
       VLOGI("Location service found in all-svc: start=%u end=%u",
             svc->start_handle, svc->end_handle);
     } else if ((uuid_matches(&svc->uuid, 0xFF00, 0xFF00) ||
                 uuid16_matches(&svc->uuid, 0xFF00)) &&
-               s_handles.rem_svc_start == 0) {
-      s_handles.rem_svc_start = svc->start_handle;
-      s_handles.rem_svc_end = svc->end_handle;
+               cam->handles.rem_svc_start == 0) {
+      cam->handles.rem_svc_start = svc->start_handle;
+      cam->handles.rem_svc_end = svc->end_handle;
       VLOGI("Remote service found in all-svc: start=%u end=%u",
             svc->start_handle, svc->end_handle);
     }
@@ -1591,24 +1701,22 @@ static int gatt_disc_all_svc_cb(uint16_t conn_handle,
   }
 
   if (error->status == BLE_HS_EDONE) {
-    if (s_handles.loc_svc_start != 0 && s_handles.chr_dd11 == 0) {
-      return start_char_discovery(
-          conn_handle, s_handles.loc_svc_start, s_handles.loc_svc_end,
-          DISC_LOC_CHR);
+    if (cam->handles.loc_svc_start != 0 && cam->handles.chr_dd11 == 0) {
+      return start_char_discovery(cam, cam->handles.loc_svc_start,
+                                  cam->handles.loc_svc_end, DISC_LOC_CHR);
     }
-    if (s_handles.rem_svc_start != 0) {
-      return start_char_discovery(
-          conn_handle, s_handles.rem_svc_start, s_handles.rem_svc_end,
-          DISC_REM_CHR);
+    if (cam->handles.rem_svc_start != 0) {
+      return start_char_discovery(cam, cam->handles.rem_svc_start,
+                                  cam->handles.rem_svc_end, DISC_REM_CHR);
     }
-    if (s_handles.chr_dd11 != 0) {
+    if (cam->handles.chr_dd11 != 0) {
       // The full characteristic scan only looks for location characteristics.
       ESP_LOGI(TAG, "Remote service not found; no focus notifications");
       return 0;
     }
     ESP_LOGW(TAG,
              "Sony services not found in all-svc scan; scanning all characteristics");
-    start_all_char_discovery(conn_handle);
+    start_all_char_discovery(cam);
     return 0;
   }
   return error->status;
@@ -1628,86 +1736,87 @@ static bool uuid16_matches(const ble_uuid_any_t *uuid, uint16_t short_uuid) {
 static int gatt_disc_chrs_cb(uint16_t conn_handle,
                              const struct ble_gatt_error *error,
                              const struct ble_gatt_chr *chr, void *arg) {
-  if (!discovery_callback_current(conn_handle, error, arg)) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!discovery_callback_current(cam, error, arg)) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
     ESP_LOGW(TAG, "Characteristic discovery timed out; reconnecting");
-    reconnect_camera_discovery();
+    reconnect_camera_discovery(cam);
     return 0;
   }
   if (error->status != 0) {
-    finish_discovery();
+    finish_discovery(cam);
   }
   if (error->status == 0 && chr != NULL) {
-    if (s_last_chr_interest == 1 && s_handles.end_ff02 == 0 &&
+    if (cam->last_chr_interest == 1 && cam->handles.end_ff02 == 0 &&
         chr->def_handle > 0) {
-      s_handles.end_ff02 = (uint16_t)(chr->def_handle - 1);
-      s_last_chr_interest = 0;
+      cam->handles.end_ff02 = (uint16_t)(chr->def_handle - 1);
+      cam->last_chr_interest = 0;
     }
-    if (s_handles.chr_dd01 != 0 && s_handles.end_dd01 == 0 &&
-        chr->def_handle > s_handles.chr_dd01) {
-      s_handles.end_dd01 = (uint16_t)(chr->def_handle - 1);
+    if (cam->handles.chr_dd01 != 0 && cam->handles.end_dd01 == 0 &&
+        chr->def_handle > cam->handles.chr_dd01) {
+      cam->handles.end_dd01 = (uint16_t)(chr->def_handle - 1);
     }
-    if (s_disc_state == DISC_LOC_CHR || s_disc_state == DISC_ALL_CHR) {
+    if (cam->disc_state == DISC_LOC_CHR || cam->disc_state == DISC_ALL_CHR) {
       if (uuid_matches(&chr->uuid, 0xDD01, 0xDD00) ||
           uuid16_matches(&chr->uuid, 0xDD01)) {
-        s_handles.chr_dd01 = chr->val_handle;
+        cam->handles.chr_dd01 = chr->val_handle;
         VLOGI("Found DD01 handle=%u", chr->val_handle);
       } else if (uuid_matches(&chr->uuid, 0xDD11, 0xDD00) ||
           uuid16_matches(&chr->uuid, 0xDD11)) {
-        s_handles.chr_dd11 = chr->val_handle;
+        cam->handles.chr_dd11 = chr->val_handle;
         VLOGI("Found DD11 handle=%u", chr->val_handle);
       } else if (uuid_matches(&chr->uuid, 0xDD21, 0xDD00) ||
                  uuid16_matches(&chr->uuid, 0xDD21)) {
-        s_handles.chr_dd21 = chr->val_handle;
+        cam->handles.chr_dd21 = chr->val_handle;
         VLOGI("Found DD21 handle=%u", chr->val_handle);
       } else if (uuid_matches(&chr->uuid, 0xDD30, 0xDD00) ||
                  uuid16_matches(&chr->uuid, 0xDD30)) {
-        s_handles.chr_dd30 = chr->val_handle;
+        cam->handles.chr_dd30 = chr->val_handle;
         VLOGI("Found DD30 handle=%u", chr->val_handle);
       } else if (uuid_matches(&chr->uuid, 0xDD31, 0xDD00) ||
                  uuid16_matches(&chr->uuid, 0xDD31)) {
-        s_handles.chr_dd31 = chr->val_handle;
+        cam->handles.chr_dd31 = chr->val_handle;
         VLOGI("Found DD31 handle=%u", chr->val_handle);
       }
-    } else if (s_disc_state == DISC_REM_CHR) {
+    } else if (cam->disc_state == DISC_REM_CHR) {
       if (uuid_matches(&chr->uuid, 0xFF02, 0xFF00) ||
           uuid16_matches(&chr->uuid, 0xFF02)) {
-        s_handles.chr_ff02 = chr->val_handle;
+        cam->handles.chr_ff02 = chr->val_handle;
         VLOGI("Found FF02 handle=%u props=0x%02X (remote svc)", chr->val_handle,
               chr->properties);
-        s_last_chr_interest = 1;
+        cam->last_chr_interest = 1;
       }
     }
     return 0;
   }
 
   if (error->status == BLE_HS_EDONE) {
-    if (s_last_chr_interest == 1 && s_handles.end_ff02 == 0) {
-      s_handles.end_ff02 =
-          s_handles.rem_svc_end ? s_handles.rem_svc_end : 0xFFFF;
+    if (cam->last_chr_interest == 1 && cam->handles.end_ff02 == 0) {
+      cam->handles.end_ff02 =
+          cam->handles.rem_svc_end ? cam->handles.rem_svc_end : 0xFFFF;
     }
-    s_last_chr_interest = 0;
-    if (s_disc_state == DISC_LOC_CHR || s_disc_state == DISC_ALL_CHR) {
-      s_handles.loc_chrs_complete = true;
+    cam->last_chr_interest = 0;
+    if (cam->disc_state == DISC_LOC_CHR || cam->disc_state == DISC_ALL_CHR) {
+      cam->handles.loc_chrs_complete = true;
     }
-    if (s_disc_state == DISC_LOC_CHR && s_handles.chr_dd11 == 0) {
+    if (cam->disc_state == DISC_LOC_CHR && cam->handles.chr_dd11 == 0) {
       VLOGI("DD11 not found in service range, scanning all characteristics");
-      start_all_char_discovery(conn_handle);
+      start_all_char_discovery(cam);
       return 0;
     }
-    if (s_disc_state == DISC_LOC_CHR || s_disc_state == DISC_ALL_CHR) {
-      if (s_handles.chr_dd11 == 0) {
+    if (cam->disc_state == DISC_LOC_CHR || cam->disc_state == DISC_ALL_CHR) {
+      if (cam->handles.chr_dd11 == 0) {
         ESP_LOGW(TAG, "DD11 not found in full characteristic scan");
       }
       // Remote discovery follows the first accepted location.
-      enable_location_updates(conn_handle);
+      enable_location_updates(cam);
       return 0;
     }
-    if (s_disc_state == DISC_REM_CHR) {
-      if (s_handles.chr_ff02 != 0) {
-        try_start_ff02_dsc(conn_handle);
+    if (cam->disc_state == DISC_REM_CHR) {
+      if (cam->handles.chr_ff02 != 0) {
+        try_start_ff02_dsc(cam);
         return 0;
       }
       ESP_LOGW(TAG, "FF02 not found in remote service");
@@ -1715,7 +1824,7 @@ static int gatt_disc_chrs_cb(uint16_t conn_handle,
   }
   if (error->status != BLE_HS_EDONE) {
     VLOGW("Characteristic discovery error=%d state=%d", error->status,
-          s_disc_state);
+          cam->disc_state);
   }
   return error->status;
 }
@@ -1724,21 +1833,22 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
                             const struct ble_gatt_error *error,
                             uint16_t chr_val_handle,
                             const struct ble_gatt_dsc *dsc, void *arg) {
-  if (!discovery_callback_current(conn_handle, error, arg) ||
-      chr_val_handle != s_handles.chr_ff02 ||
-      s_dsc_target != DSC_FF02 || !s_dsc_in_progress) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!discovery_callback_current(cam, error, arg) ||
+      chr_val_handle != cam->handles.chr_ff02 ||
+      cam->dsc_target != DSC_FF02 || !cam->dsc_in_progress) {
     return 0;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
     ESP_LOGW(TAG, "FF02 descriptor discovery timed out; reconnecting");
-    reconnect_camera_discovery();
+    reconnect_camera_discovery(cam);
     return 0;
   }
   if (error->status == 0 && dsc != NULL) {
     if (dsc->uuid.u.type == BLE_UUID_TYPE_16 &&
         dsc->uuid.u16.value == BLE_GATT_DSC_CLT_CFG_UUID16) {
-      if (chr_val_handle == s_handles.chr_ff02) {
-        s_handles.cccd_ff02 = dsc->handle;
+      if (chr_val_handle == cam->handles.chr_ff02) {
+        cam->handles.cccd_ff02 = dsc->handle;
         VLOGI("Found FF02 CCCD handle=%u", dsc->handle);
       }
     }
@@ -1746,21 +1856,21 @@ static int gatt_disc_dsc_cb(uint16_t conn_handle,
   }
 
   if (error->status == BLE_HS_EDONE) {
-    finish_discovery();
-    s_dsc_target = DSC_NONE;
-    s_dsc_pending_ff02 = false;
-    s_ff02_cccd_deferred = s_handles.cccd_ff02 != 0;
-    if (!s_ff02_cccd_deferred) {
+    finish_discovery(cam);
+    cam->dsc_target = DSC_NONE;
+    cam->dsc_pending_ff02 = false;
+    cam->ff02_cccd_deferred = cam->handles.cccd_ff02 != 0;
+    if (!cam->ff02_cccd_deferred) {
       ESP_LOGW(TAG, "FF02 CCCD not found; notifications unavailable");
     }
-    subscribe_ff02();
+    subscribe_ff02(cam);
   } else if (error->status != 0) {
     ESP_LOGW(TAG, "FF02 descriptor discovery failed: %d", error->status);
-    finish_discovery();
-    s_dsc_target = DSC_NONE;
-    s_handles.cccd_ff02 = 0;
-    s_dsc_pending_ff02 = true;
-    schedule_dsc_retry();
+    finish_discovery(cam);
+    cam->dsc_target = DSC_NONE;
+    cam->handles.cccd_ff02 = 0;
+    cam->dsc_pending_ff02 = true;
+    schedule_dsc_retry(cam);
   }
   return error->status;
 }
@@ -1784,23 +1894,24 @@ static int dd01_dsc_cb(uint16_t conn_handle,
                        uint16_t chr_val_handle,
                        const struct ble_gatt_dsc *dsc, void *arg) {
   (void)arg;
-  if (!client_active() || conn_handle != s_handles.conn_handle ||
-      chr_val_handle != s_handles.chr_dd01) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (!client_active() || cam == NULL ||
+      chr_val_handle != cam->handles.chr_dd01) {
     return 0;
   }
   if (error->status == 0 && dsc != NULL) {
     if (dsc->uuid.u.type == BLE_UUID_TYPE_16 &&
         dsc->uuid.u16.value == BLE_GATT_DSC_CLT_CFG_UUID16) {
-      s_handles.cccd_dd01 = dsc->handle;
+      cam->handles.cccd_dd01 = dsc->handle;
     }
     return 0;
   }
-  if (error->status != BLE_HS_EDONE || s_handles.cccd_dd01 == 0) {
+  if (error->status != BLE_HS_EDONE || cam->handles.cccd_dd01 == 0) {
     ESP_LOGW(TAG, "DD01 CCCD not found: %d", error->status);
     return 0;
   }
   uint8_t val_le[2] = {0x01, 0x00};
-  int rc = ble_gattc_write_flat(conn_handle, s_handles.cccd_dd01, val_le,
+  int rc = ble_gattc_write_flat(conn_handle, cam->handles.cccd_dd01, val_le,
                                 sizeof(val_le), dd01_cccd_write_cb, NULL);
   if (rc != 0) {
     ESP_LOGW(TAG, "DD01 CCCD write start failed: %d", rc);
@@ -1809,41 +1920,42 @@ static int dd01_dsc_cb(uint16_t conn_handle,
 }
 
 // DD01 reports location linking being switched on or off on the camera.
-static void subscribe_dd01(void) {
-  if (s_location_state.dd01_started || s_handles.chr_dd01 == 0 ||
-      s_location_state.dd01_attempts >= SUBSCRIBE_ATTEMPTS_MAX ||
-      s_discovery_in_progress || s_dsc_in_progress) {
+static void subscribe_dd01(camera_t *cam) {
+  if (cam->location_state.dd01_started || cam->handles.chr_dd01 == 0 ||
+      cam->location_state.dd01_attempts >= SUBSCRIBE_ATTEMPTS_MAX ||
+      cam->discovery_in_progress || cam->dsc_in_progress) {
     return;
   }
-  uint16_t end = s_handles.end_dd01 ? s_handles.end_dd01
-                                    : s_handles.loc_svc_end;
-  if (end <= s_handles.chr_dd01) {
-    s_location_state.dd01_started = true;
+  uint16_t end = cam->handles.end_dd01 ? cam->handles.end_dd01
+                                    : cam->handles.loc_svc_end;
+  if (end <= cam->handles.chr_dd01) {
+    cam->location_state.dd01_started = true;
     ESP_LOGW(TAG, "DD01 has no descriptor range");
     return;
   }
-  s_location_state.dd01_attempts++;
-  int rc = ble_gattc_disc_all_dscs(s_handles.conn_handle, s_handles.chr_dd01,
-                                   end, dd01_dsc_cb, NULL);
-  s_location_state.dd01_started = rc == 0;
+  cam->location_state.dd01_attempts++;
+  int rc = ble_gattc_disc_all_dscs(cam->handles.conn_handle,
+                                   cam->handles.chr_dd01, end, dd01_dsc_cb,
+                                   NULL);
+  cam->location_state.dd01_started = rc == 0;
   if (rc != 0) {
     ESP_LOGW(TAG, "DD01 descriptor discovery start failed: %d", rc);
   }
 }
 
 // Called after FF02 discovery and on subsequent accepted locations.
-static void subscribe_ff02(void) {
+static void subscribe_ff02(camera_t *cam) {
   // Written only by this task.
-  if (s_client.last_accept_us == 0) {
+  if (cam->status.last_accept_us == 0) {
     return;
   }
-  if (s_ff02_cccd_deferred && !s_ff02_cccd_sent && s_encrypted &&
-      s_handles.cccd_ff02 != 0) {
-    enable_notifications(s_handles.conn_handle);
+  if (cam->ff02_cccd_deferred && !cam->ff02_cccd_sent && cam->encrypted &&
+      cam->handles.cccd_ff02 != 0) {
+    enable_notifications(cam);
   }
 }
 
-static void handle_dd01_notification(const struct os_mbuf *om) {
+static void handle_dd01_notification(camera_t *cam, const struct os_mbuf *om) {
   static const uint8_t prefix[] = {0x03, 0x01, 0x02};
   if (om->om_len != sizeof(prefix) + 1 ||
       memcmp(om->om_data, prefix, sizeof(prefix)) != 0) {
@@ -1851,10 +1963,10 @@ static void handle_dd01_notification(const struct os_mbuf *om) {
   }
   if (om->om_data[3] == 0x00) {
     ESP_LOGW(TAG, "Location linking switched off on the camera");
-    suspend_location(true);
+    suspend_location(cam, true);
   } else if (om->om_data[3] == 0x01) {
     ESP_LOGI(TAG, "Location linking switched on on the camera");
-    enable_location_updates(s_handles.conn_handle);
+    enable_location_updates(cam);
   }
 }
 
@@ -1865,7 +1977,9 @@ static bool schedule_location_send(void) {
                                 ble_npl_time_ms_to_ticks32(1));
   if (rc != 0) {
     portENTER_CRITICAL(&s_client_lock);
-    s_client.pending = false;
+    for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+      s_cameras[i].status.pending = false;
+    }
     s_client.wakeup_pending = false;
     portEXIT_CRITICAL(&s_client_lock);
     ESP_LOGW(TAG, "Location send scheduling failed: %d", rc);
@@ -1874,39 +1988,40 @@ static bool schedule_location_send(void) {
   return true;
 }
 
-static void location_write_result(const struct ble_gatt_error *error) {
+static void location_write_result(camera_t *cam,
+                                  const struct ble_gatt_error *error) {
   if (error->status == 0) {
     VLOGI("Location accepted");
-    current_camera()->service_changes = 0;
+    seen_camera(cam)->service_changes = 0;
     portENTER_CRITICAL(&s_client_lock);
-    s_client.last_accept_us = esp_timer_get_time();
+    cam->status.last_accept_us = esp_timer_get_time();
     portEXIT_CRITICAL(&s_client_lock);
-    s_location_state.writes_rejected = false;
-    if (s_location_state.write_failures != 0) {
+    cam->location_state.writes_rejected = false;
+    if (cam->location_state.write_failures != 0) {
       ESP_LOGI(TAG, "Camera accepts locations again");
-      s_location_state.write_failures = 0;
-      publish_camera_status(false);
+      cam->location_state.write_failures = 0;
+      publish_camera_status(cam, false);
     }
-    subscribe_dd01();
-    discover_remote_service(s_handles.conn_handle);
-    subscribe_ff02();
+    subscribe_dd01(cam);
+    discover_remote_service(cam);
+    subscribe_ff02(cam);
     return;
   }
   bool refused = location_refused(error->status);
   if (refused) {
-    s_location_state.write_failures = LOCATION_WRITE_FAILURES_MAX;
-  } else if (s_location_state.write_failures < LOCATION_WRITE_FAILURES_MAX) {
-    s_location_state.write_failures++;
+    cam->location_state.write_failures = LOCATION_WRITE_FAILURES_MAX;
+  } else if (cam->location_state.write_failures < LOCATION_WRITE_FAILURES_MAX) {
+    cam->location_state.write_failures++;
   }
   if (error->status == BLE_HS_ETIMEOUT) {
     ESP_LOGW(TAG, "Camera did not answer the location write: failures=%u",
-             s_location_state.write_failures);
+             cam->location_state.write_failures);
   } else {
     ESP_LOGW(TAG, "Camera rejected location: status=%d failures=%u",
-             error->status, s_location_state.write_failures);
+             error->status, cam->location_state.write_failures);
   }
-  if (s_location_state.write_failures >= LOCATION_WRITE_FAILURES_MAX) {
-    suspend_location(refused);
+  if (cam->location_state.write_failures >= LOCATION_WRITE_FAILURES_MAX) {
+    suspend_location(cam, refused);
   }
 }
 
@@ -1914,23 +2029,24 @@ static int location_write_cb(uint16_t conn_handle,
                              const struct ble_gatt_error *error,
                              struct ble_gatt_attr *attr, void *arg) {
   (void)attr;
-  if (!s_loc_write_in_flight || conn_handle != s_handles.conn_handle ||
-      (uintptr_t)arg != s_loc_write_generation) {
+  camera_t *cam = camera_by_conn(conn_handle);
+  if (cam == NULL || !cam->loc_write_in_flight ||
+      (uintptr_t)arg != cam->loc_write_generation) {
     return 0;
   }
   // An old enable's answer still releases its write, but cannot change the
   // current link status. A refusal clears the mailbox before we check it.
-  if (client_active() && s_location_enabled &&
-      s_loc_write_generation == s_loc_enable_generation &&
+  if (client_active() && cam->location_enabled &&
+      cam->loc_write_generation == cam->loc_enable_generation &&
       error->status != BLE_HS_ENOTCONN) {
-    location_write_result(error);
+    location_write_result(cam, error);
   }
-  s_loc_write_in_flight = false;
+  cam->loc_write_in_flight = false;
   if (error->status == BLE_HS_ENOTCONN) {
     return 0;
   }
   portENTER_CRITICAL(&s_client_lock);
-  bool wakeup = s_client.pending && !s_client.wakeup_pending;
+  bool wakeup = cam->status.pending && !s_client.wakeup_pending;
   if (wakeup) {
     s_client.wakeup_pending = true;
   }
@@ -1941,34 +2057,34 @@ static int location_write_cb(uint16_t conn_handle,
   return 0;
 }
 
-static void location_start_failed(int rc) {
+static void location_start_failed(camera_t *cam, int rc) {
   ESP_LOGW(TAG, "Location write start failed: %d", rc);
   if (rc == BLE_HS_ENOTCONN) {
     return; // The disconnect event will clear the link.
   }
-  if (++s_location_state.start_failures >= LOCATION_START_FAILURES_MAX) {
+  if (++cam->location_state.start_failures >= LOCATION_START_FAILURES_MAX) {
     ESP_LOGW(TAG, "Location writes cannot be started, reconnecting");
-    reconnect_camera_discovery();
+    reconnect_camera_discovery(cam);
   }
 }
 
-static bool send_location_on_host(const gps_fix_t *fix) {
-  if (!client_active() || !s_encrypted || s_discovery_reconnect_pending) {
+static bool send_location_on_host(camera_t *cam, const gps_fix_t *fix) {
+  if (!client_active() || !cam->encrypted || cam->discovery_reconnect_pending) {
     return false;
   }
-  if (s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+  if (!camera_linked(cam)) {
     VLOGW("Skip location send: no connection");
     return false;
   }
-  if (!s_location_enabled) {
+  if (!cam->location_enabled) {
     VLOGW("Skip location send: location updates not enabled");
     return false;
   }
-  if (s_handles.chr_dd21 != 0 && !s_dd21_ready) {
+  if (cam->handles.chr_dd21 != 0 && !cam->dd21_ready) {
     VLOGW("Skip location send: DD21 not ready");
     return false;
   }
-  if (s_handles.chr_dd11 == 0) {
+  if (cam->handles.chr_dd11 == 0) {
     VLOGW("Skip location send: DD11 not discovered");
     return false;
   }
@@ -2010,12 +2126,12 @@ static bool send_location_on_host(const gps_fix_t *fix) {
   }
   uint8_t payload[LOCATION_PAYLOAD_MAX];
   size_t payload_len = 0;
-  if (!location_payload_build(&current, s_require_tz_dst, tz_off_min,
+  if (!location_payload_build(&current, cam->require_tz_dst, tz_off_min,
                               dst_off_min, payload, &payload_len)) {
     ESP_LOGW(TAG, "Location payload unavailable");
     return false;
   }
-  uint16_t mtu = ble_att_mtu(s_handles.conn_handle);
+  uint16_t mtu = ble_att_mtu(cam->handles.conn_handle);
   uint16_t max_payload = mtu > 3 ? (uint16_t)(mtu - 3) : 0;
   int rc = 0;
   if (!client_active()) {
@@ -2024,16 +2140,16 @@ static bool send_location_on_host(const gps_fix_t *fix) {
   if (payload_len > max_payload) {
     struct os_mbuf *om = ble_hs_mbuf_from_flat(payload, (uint16_t)payload_len);
     if (om == NULL) {
-      location_start_failed(BLE_HS_ENOMEM);
+      location_start_failed(cam, BLE_HS_ENOMEM);
       return false;
     }
-    rc = ble_gattc_write_long(s_handles.conn_handle, s_handles.chr_dd11, 0, om,
-                              location_write_cb,
-                              (void *)(uintptr_t)s_loc_enable_generation);
+    rc = ble_gattc_write_long(cam->handles.conn_handle, cam->handles.chr_dd11,
+                              0, om, location_write_cb,
+                              (void *)(uintptr_t)cam->loc_enable_generation);
   } else {
-    rc = ble_gattc_write_flat(s_handles.conn_handle, s_handles.chr_dd11,
+    rc = ble_gattc_write_flat(cam->handles.conn_handle, cam->handles.chr_dd11,
                               payload, payload_len, location_write_cb,
-                              (void *)(uintptr_t)s_loc_enable_generation);
+                              (void *)(uintptr_t)cam->loc_enable_generation);
   }
 #if ALPHALOC_VERBOSE
   if (!s_payload_logged) {
@@ -2045,31 +2161,35 @@ static bool send_location_on_host(const gps_fix_t *fix) {
   VLOGI("Location write %s (%u bytes)", rc == 0 ? "started" : "failed",
         (unsigned)payload_len);
   if (rc != 0) {
-    location_start_failed(rc);
+    location_start_failed(cam, rc);
     return false;
   }
-  s_location_state.start_failures = 0;
-  s_location_state.write_started = true;
-  s_loc_write_generation = s_loc_enable_generation;
-  s_loc_write_in_flight = true;
+  cam->location_state.start_failures = 0;
+  cam->location_state.write_started = true;
+  cam->loc_write_generation = cam->loc_enable_generation;
+  cam->loc_write_in_flight = true;
   return true;
 }
 
 static void location_send_cb(struct ble_npl_event *event) {
   (void)event;
-  gps_fix_t fix;
+  bool send[CAMERAS_MAX];
   portENTER_CRITICAL(&s_client_lock);
-  bool pending = s_client.active && s_client.ready && s_client.pending;
-  bool send = pending && !s_loc_write_in_flight;
-  if (send) {
-    fix = s_client.fix;
+  gps_fix_t fix = s_client.fix;
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    camera_t *cam = &s_cameras[i];
+    bool pending =
+        s_client.active && cam->status.ready && cam->status.pending;
+    send[i] = pending && !cam->loc_write_in_flight;
+    // Keep only the newest fix while the previous write awaits its answer.
+    cam->status.pending = pending && cam->loc_write_in_flight;
   }
-  // Keep only the newest fix while the previous write awaits its answer.
-  s_client.pending = pending && s_loc_write_in_flight;
   s_client.wakeup_pending = false;
   portEXIT_CRITICAL(&s_client_lock);
-  if (send) {
-    send_location_on_host(&fix);
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    if (send[i]) {
+      send_location_on_host(&s_cameras[i], &fix);
+    }
   }
 }
 
@@ -2077,48 +2197,48 @@ bool ble_client_send_location(const gps_fix_t *fix) {
   if (!fix || !fix->valid) {
     return false;
   }
+  bool ready = false;
   portENTER_CRITICAL(&s_client_lock);
-  if (!s_client.ready) {
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    if (s_cameras[i].status.ready) {
+      s_cameras[i].status.pending = true;
+      ready = true;
+    }
+  }
+  if (!ready) {
     portEXIT_CRITICAL(&s_client_lock);
     return false;
   }
   // One owned copy: newer updates replace a fix still waiting for dispatch.
   s_client.fix = *fix;
-  s_client.pending = true;
   bool wakeup = !s_client.wakeup_pending;
   s_client.wakeup_pending = true;
   portEXIT_CRITICAL(&s_client_lock);
   return !wakeup || schedule_location_send();
 }
 
-bool ble_client_is_connected(void) {
-  portENTER_CRITICAL(&s_client_lock);
-  bool connected = s_client.connected;
-  portEXIT_CRITICAL(&s_client_lock);
-  return connected;
-}
-
-bool ble_client_is_bonded(void) {
-  portENTER_CRITICAL(&s_client_lock);
-  bool bonded = s_client.bonded;
-  portEXIT_CRITICAL(&s_client_lock);
-  return bonded;
-}
-
-bool ble_client_is_accepting_location(void) {
-  portENTER_CRITICAL(&s_client_lock);
-  bool accepting = s_client.accepting;
-  portEXIT_CRITICAL(&s_client_lock);
-  return accepting;
-}
-
-bool ble_client_location_delivered(void) {
+ble_camera_status_t ble_client_camera_status(unsigned camera) {
+  if (camera >= CAMERAS_MAX) {
+    return BLE_CAMERA_OFF;
+  }
   int64_t now = esp_timer_get_time();
   portENTER_CRITICAL(&s_client_lock);
-  bool delivered = s_client.accepting && s_client.last_accept_us != 0 &&
-                   now - s_client.last_accept_us <= s_client.accept_window_us;
+  const camera_t *cam = &s_cameras[camera];
+  ble_camera_status_t status;
+  if (!cam->status.connected) {
+    status = BLE_CAMERA_OFF;
+  } else if (!cam->status.bonded) {
+    status = BLE_CAMERA_PAIR;
+  } else if (!cam->status.accepting) {
+    status = BLE_CAMERA_WAIT;
+  } else if (cam->status.last_accept_us == 0 ||
+             now - cam->status.last_accept_us > s_client.accept_window_us) {
+    status = BLE_CAMERA_IDLE;
+  } else {
+    status = BLE_CAMERA_OK;
+  }
   portEXIT_CRITICAL(&s_client_lock);
-  return delivered;
+  return status;
 }
 
 void ble_client_get_bond_count(int *count, int *max) {
@@ -2149,7 +2269,9 @@ static void forget_cameras_cb(struct ble_npl_event *event) {
              load_bonded_peers(peers));
   }
   // Stop sending locations while waiting for the disconnect.
-  reconnect_camera_discovery();
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    reconnect_camera_discovery(&s_cameras[i]);
+  }
 }
 
 bool ble_client_forget_cameras(void) {
@@ -2170,16 +2292,32 @@ bool ble_client_forget_cameras(void) {
 }
 
 // The camera link is gone, with or without a disconnect event.
-static void camera_link_closed(void) {
-  if (s_using_setup_interval) {
+static void camera_link_closed(camera_t *cam) {
+  if (cam->using_setup_interval) {
     // Lost during setup, possibly because of the short interval.
-    current_camera()->default_conn_params = true;
+    seen_camera(cam)->default_conn_params = true;
   }
-  clear_link_state();
-  if (s_setup_retry_initialized) {
-    ble_npl_callout_stop(&s_setup_retry_callout);
+  if (cam->bonded) {
+    s_link_changed_us = esp_timer_get_time();
   }
-  publish_camera_status(true);
+  clear_link_state(cam);
+  if (cam->setup_retry_initialized) {
+    ble_npl_callout_stop(&cam->setup_retry_callout);
+  }
+  publish_camera_status(cam, true);
+  ble_start_scan();
+}
+
+// Starts searching again after an attempt that did not lead to a link.
+static void connect_attempt_failed(camera_t *cam,
+                                   const ble_addr_t *peer_id_addr) {
+  s_connecting = NULL;
+  if (linked_cameras() > 0) {
+    // Attempts listen all the time, at the expense of the connected camera.
+    ignore_camera(cam);
+  } else {
+    ignore_unpaired_camera(cam, peer_id_addr);
+  }
   ble_start_scan();
 }
 
@@ -2197,23 +2335,23 @@ static void close_untracked_link(const struct ble_gap_conn_desc *desc) {
 
 // The Service Changed handle varies by camera. On handles other than DD01
 // and FF02, recognize the full attribute range in notifications or indications.
-static void handle_service_change(const struct os_mbuf *om) {
+static void handle_service_change(camera_t *cam, const struct os_mbuf *om) {
   static const uint8_t all_handles[] = {0x01, 0x00, 0xFF, 0xFF};
   uint8_t value[sizeof(all_handles)];
   uint16_t len;
-  if (s_discovery_reconnect_pending ||
+  if (cam->discovery_reconnect_pending ||
       ble_hs_mbuf_to_flat(om, value, sizeof(value), &len) != 0 ||
       len != sizeof(value) || memcmp(value, all_handles, sizeof(value)) != 0) {
     return;
   }
-  seen_device_t *dev = current_camera();
+  seen_device_t *dev = seen_camera(cam);
   if (dev->service_changes >= SERVICE_CHANGE_RECONNECTS_MAX) {
     VLOGW("Ignoring repeated GATT service change");
     return;
   }
   dev->service_changes++;
   ESP_LOGW(TAG, "Camera reported GATT service change");
-  reconnect_camera_discovery();
+  reconnect_camera_discovery(cam);
 }
 
 int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
@@ -2234,18 +2372,20 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
                                 event->disc.length_data) != 0) {
       return 0;
     }
-    if (!should_connect_camera(&event->disc, &fields)) {
+    camera_t *cam = free_camera();
+    if (cam == NULL || s_connecting != NULL ||
+        !should_connect_camera(&event->disc, &fields)) {
       return 0;
     }
     int rc = ble_gap_disc_cancel();
     if (rc != 0) {
       VLOGW("Scan cancel failed: %d", rc);
     }
-    s_connecting_camera = true;
+    s_connecting = cam;
     s_connect_idle_checks = 0;
-    s_camera_addr = event->disc.addr;
+    cam->addr = event->disc.addr;
     const struct ble_gap_conn_params *params =
-        current_camera()->default_conn_params ? NULL : &s_setup_conn_params;
+        seen_camera(cam)->default_conn_params ? NULL : &s_setup_conn_params;
     rc = ble_gap_connect(s_own_addr_type, &event->disc.addr,
                          CAMERA_CONNECT_TIMEOUT_MS, params,
                          ble_client_gap_event_cb, NULL);
@@ -2253,9 +2393,12 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
       ESP_LOGW(TAG, "Connect start failed: %d", rc);
       // The controller can reject parameters before any connect event.
       if (rc == BLE_HS_EINVAL || rc == BLE_HS_ENOTSUP) {
-        current_camera()->default_conn_params = true;
+        seen_camera(cam)->default_conn_params = true;
       }
-      s_connecting_camera = false;
+      s_connecting = NULL;
+      if (linked_cameras() > 0) {
+        ignore_camera(cam);
+      }
       ble_start_scan();
       return 0;
     }
@@ -2265,69 +2408,72 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     return 0;
   }
   case BLE_GAP_EVENT_DISC_COMPLETE:
-    if (!s_connecting_camera &&
-        s_handles.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+    if (scan_wanted()) {
       start_scan_round();
     }
     return 0;
   case BLE_GAP_EVENT_CONNECT: {
+    camera_t *cam = s_connecting;
     if (event->connect.status == 0) {
-      if (s_connecting_camera) {
-        s_handles.conn_handle = event->connect.conn_handle;
-        s_using_setup_interval = !current_camera()->default_conn_params;
-        publish_camera_status(true);
-        ESP_LOGI(TAG, "Connected to camera");
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(s_handles.conn_handle, &desc) == 0) {
-          VLOGI("Connection interval %u x 1.25 ms", desc.conn_itvl);
-          if (peer_is_bonded(&desc.peer_ota_addr)) {
-            ESP_LOGI(TAG, "Existing bond found; skipping pairing");
-          }
-        }
-        VLOGI("Start security");
-        start_security();
-        s_connecting_camera = false;
-        schedule_camera_setup_retry();
-      } else {
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
+      struct ble_gap_conn_desc desc;
+      bool found = ble_gap_conn_find(event->connect.conn_handle, &desc) == 0;
+      if (cam == NULL) {
+        if (found) {
           close_untracked_link(&desc);
         }
+        return 0;
       }
+      s_connecting = NULL;
+      cam->handles.conn_handle = event->connect.conn_handle;
+      cam->using_setup_interval = !seen_camera(cam)->default_conn_params;
+      publish_camera_status(cam, true);
+      ESP_LOGI(TAG, "Connected to camera");
+      if (found) {
+        VLOGI("Connection interval %u x 1.25 ms", desc.conn_itvl);
+        if (peer_is_bonded(&desc.peer_ota_addr)) {
+          ESP_LOGI(TAG, "Existing bond found; skipping pairing");
+        }
+      }
+      VLOGI("Start security");
+      start_security(cam);
+      schedule_camera_setup_retry(cam);
+      ble_start_scan(); // For another camera, if the settings allow one.
     } else {
       ESP_LOGW(TAG, "Connect failed: %d", event->connect.status);
-      // A timeout can simply mean that the camera went away.
-      if (s_connecting_camera && event->connect.status != BLE_HS_ETIMEOUT) {
-        current_camera()->default_conn_params = true;
+      if (cam == NULL) {
+        ble_start_scan();
+        return 0;
       }
-      ignore_unpaired_camera(NULL);
-      s_connecting_camera = false;
-      ble_start_scan();
+      // A timeout can simply mean that the camera went away.
+      if (event->connect.status != BLE_HS_ETIMEOUT) {
+        seen_camera(cam)->default_conn_params = true;
+      }
+      connect_attempt_failed(cam, NULL);
     }
     return 0;
   }
   case BLE_GAP_EVENT_DISCONNECT: {
-    if (event->disconnect.conn.conn_handle == s_handles.conn_handle) {
+    camera_t *cam = camera_by_conn(event->disconnect.conn.conn_handle);
+    if (cam != NULL) {
       ESP_LOGI(TAG, "Camera disconnected");
-      ignore_unpaired_camera(&event->disconnect.conn.peer_id_addr);
-      camera_link_closed();
-    } else if (s_connecting_camera) {
+      ignore_unpaired_camera(cam, &event->disconnect.conn.peer_id_addr);
+      camera_link_closed(cam);
+    } else if (s_connecting != NULL) {
       // NimBLE reports CONNECT only after its initial exchange. A link lost
       // before that ends here with a handle that was never stored.
       ESP_LOGW(TAG, "Camera link lost while connecting: %d",
                event->disconnect.reason);
-      current_camera()->default_conn_params = true;
-      ignore_unpaired_camera(&event->disconnect.conn.peer_id_addr);
-      s_connecting_camera = false;
-      ble_start_scan();
+      seen_camera(s_connecting)->default_conn_params = true;
+      connect_attempt_failed(s_connecting,
+                             &event->disconnect.conn.peer_id_addr);
     } else {
       ESP_LOGI(TAG, "Untracked link closed");
     }
     return 0;
   }
   case BLE_GAP_EVENT_NOTIFY_RX: {
-    if (event->notify_rx.conn_handle != s_handles.conn_handle ||
-        !event->notify_rx.attr_handle || !event->notify_rx.om) {
+    camera_t *cam = camera_by_conn(event->notify_rx.conn_handle);
+    if (cam == NULL || !event->notify_rx.attr_handle || !event->notify_rx.om) {
       return 0;
     }
 #if ALPHALOC_VERBOSE
@@ -2337,9 +2483,9 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     ESP_LOG_BUFFER_HEX(TAG, event->notify_rx.om->om_data,
                        event->notify_rx.om->om_len);
 #endif
-    if (event->notify_rx.attr_handle == s_handles.chr_dd01) {
-      handle_dd01_notification(event->notify_rx.om);
-    } else if (event->notify_rx.attr_handle == s_handles.chr_ff02) {
+    if (event->notify_rx.attr_handle == cam->handles.chr_dd01) {
+      handle_dd01_notification(cam, event->notify_rx.om);
+    } else if (event->notify_rx.attr_handle == cam->handles.chr_ff02) {
       uint8_t focus_msg[] = {0x02, 0x3F, 0x20};
       if (event->notify_rx.om->om_len == sizeof(focus_msg) &&
           memcmp(event->notify_rx.om->om_data, focus_msg, sizeof(focus_msg)) ==
@@ -2348,7 +2494,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
         run_focus_callback();
       }
     } else {
-      handle_service_change(event->notify_rx.om);
+      handle_service_change(cam, event->notify_rx.om);
     }
     return 0;
   }
@@ -2366,66 +2512,68 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     return BLE_GAP_REPEAT_PAIRING_RETRY;
   }
   case BLE_GAP_EVENT_ENC_CHANGE: {
-    if (event->enc_change.conn_handle != s_handles.conn_handle ||
-        s_discovery_reconnect_pending) {
+    camera_t *cam = camera_by_conn(event->enc_change.conn_handle);
+    if (cam == NULL || cam->discovery_reconnect_pending) {
       return 0;
     }
     struct ble_gap_conn_desc desc;
     int rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
-    s_encrypted = event->enc_change.status == 0 && rc == 0 &&
+    cam->encrypted = event->enc_change.status == 0 && rc == 0 &&
                   desc.sec_state.encrypted;
-    if (!s_encrypted) {
+    if (!cam->encrypted) {
       ESP_LOGW(TAG, "Link not encrypted: status=%d lookup=%d",
                event->enc_change.status, rc);
-      schedule_camera_setup_retry();
+      schedule_camera_setup_retry(cam);
     }
-    if (!s_encrypted && !s_rebond_attempted &&
+    if (!cam->encrypted && !cam->rebond_attempted &&
         enc_failure_needs_rebond(event->enc_change.status) &&
-        pairing_allowed() && !current_camera()->pairing_closed) {
+        pairing_allowed() && !seen_camera(cam)->pairing_closed) {
       if (rc == 0) {
         // Avoid repeated bond deletion and immediate pairing loops.
-        s_rebond_attempted = true;
+        cam->rebond_attempted = true;
         if (delete_camera_bond(&desc)) {
           ESP_LOGW(TAG, "Retrying pairing after missing or invalid camera key");
-          start_security();
+          start_security(cam);
         } else {
-          drop_unencrypted_camera(false);
+          drop_unencrypted_camera(cam, false);
         }
       } else {
         ESP_LOGW(TAG, "Camera connection lookup failed: %d", rc);
       }
-    } else if (!s_encrypted && has_bonded_peer()) {
+    } else if (!cam->encrypted && has_bonded_peer()) {
       // Keep the bond when pairing is unavailable. A key error alone does
       // not prove that the camera at this address has lost its key.
-      drop_unencrypted_camera(enc_failure_is_link_loss(event->enc_change.status));
+      drop_unencrypted_camera(
+          cam, enc_failure_is_link_loss(event->enc_change.status));
     }
-    if (s_encrypted) {
-      current_camera()->retried_link_loss = false;
-      s_bonded_camera = desc.sec_state.bonded;
-      if (ALPHALOC_VERBOSE && s_bonded_camera) {
+    if (cam->encrypted) {
+      seen_camera(cam)->retried_link_loss = false;
+      cam->bonded = desc.sec_state.bonded;
+      s_link_changed_us = esp_timer_get_time();
+      if (ALPHALOC_VERBOSE && cam->bonded) {
         log_bond_kind(&desc.peer_id_addr);
       }
       refresh_bond_count(); // Pairing may have added a bond.
-      if (!s_retried_disc_after_enc && s_disc_state == DISC_NONE &&
-          s_handles.loc_svc_start == 0 && s_handles.rem_svc_start == 0) {
-        s_retried_disc_after_enc = true;
-        s_disc_state = DISC_NONE;
-        s_remote_disc_started = false;
-        s_last_disc_attempt_us = esp_timer_get_time();
-        start_camera_discovery(s_handles.conn_handle);
+      if (!cam->retried_disc_after_enc && cam->disc_state == DISC_NONE &&
+          cam->handles.loc_svc_start == 0 && cam->handles.rem_svc_start == 0) {
+        cam->retried_disc_after_enc = true;
+        cam->disc_state = DISC_NONE;
+        cam->remote_disc_started = false;
+        cam->last_disc_attempt_us = esp_timer_get_time();
+        start_camera_discovery(cam);
       }
     } else {
-      s_bonded_camera = false;
+      cam->bonded = false;
     }
-    publish_camera_status(!s_encrypted);
-    ESP_LOGI(TAG, "Encryption %s", s_encrypted ? "enabled" : "failed");
-    if (s_encrypted && s_dd21_pending && s_handles.chr_dd21 != 0 &&
-        !s_dd21_ready) {
-      s_dd21_pending = false;
-      start_dd21_read(s_handles.conn_handle);
+    publish_camera_status(cam, !cam->encrypted);
+    ESP_LOGI(TAG, "Encryption %s", cam->encrypted ? "enabled" : "failed");
+    if (cam->encrypted && cam->dd21_pending && cam->handles.chr_dd21 != 0 &&
+        !cam->dd21_ready) {
+      cam->dd21_pending = false;
+      start_dd21_read(cam);
     }
-    if (s_encrypted && s_notify_pending && s_handles.cccd_ff02 != 0) {
-      enable_notifications(s_handles.conn_handle);
+    if (cam->encrypted && cam->notify_pending && cam->handles.cccd_ff02 != 0) {
+      enable_notifications(cam);
     }
     return 0;
   }
@@ -2434,14 +2582,16 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     ESP_LOGW(TAG, "Disconnect failed: %d", event->term_failure.status);
     return 0;
   case BLE_GAP_EVENT_CONN_UPDATE_REQ:
-  case BLE_GAP_EVENT_L2CAP_UPDATE_REQ:
+  case BLE_GAP_EVENT_L2CAP_UPDATE_REQ: {
     // Accept the camera's choice and leave it in place after setup.
-    if (event->conn_update_req.conn_handle == s_handles.conn_handle) {
-      s_using_setup_interval = false;
+    camera_t *cam = camera_by_conn(event->conn_update_req.conn_handle);
+    if (cam != NULL) {
+      cam->using_setup_interval = false;
     }
     return 0;
+  }
   case BLE_GAP_EVENT_CONN_UPDATE: {
-    if (event->conn_update.conn_handle != s_handles.conn_handle) {
+    if (camera_by_conn(event->conn_update.conn_handle) == NULL) {
       return 0;
     }
     if (event->conn_update.status != 0) {
@@ -2450,7 +2600,7 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
     }
 #if ALPHALOC_VERBOSE
     struct ble_gap_conn_desc desc;
-    if (ble_gap_conn_find(s_handles.conn_handle, &desc) == 0) {
+    if (ble_gap_conn_find(event->conn_update.conn_handle, &desc) == 0) {
       VLOGI("Connection interval updated to %u x 1.25 ms", desc.conn_itvl);
     }
 #endif
@@ -2461,13 +2611,27 @@ int ble_client_gap_event_cb(struct ble_gap_event *event, void *arg) {
   }
 }
 
-static void start_scan_round(void) {
+static const ble_scan_mode_t *current_scan_mode(void) {
+  if (linked_cameras() > 0) {
+    bool setup = false;
+    for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+      const camera_t *cam = &s_cameras[i];
+      setup = setup || (camera_linked(cam) && !cam->location_enabled &&
+                        !cam->location_state.refused);
+    }
+    // Leave the radio to a camera that is being set up.
+    if (setup || esp_timer_get_time() - s_link_changed_us > FAST_SEARCH_US) {
+      return &k_background_scan_mode;
+    }
+  }
   app_config_t cfg;
   const ble_scan_mode_t *mode =
       config_get_snapshot(s_cfg, &cfg) ? ble_scan_mode(cfg.scan_pct) : NULL;
-  if (!mode) {
-    mode = ble_scan_mode(BLE_SCAN_DEFAULT_PCT);
-  }
+  return mode ? mode : ble_scan_mode(BLE_SCAN_DEFAULT_PCT);
+}
+
+static void start_scan_round(void) {
+  const ble_scan_mode_t *mode = current_scan_mode();
   struct ble_gap_disc_params params = {0};
   params.passive = 0;
   params.itvl = mode->interval;
@@ -2484,7 +2648,13 @@ static void start_scan_round(void) {
 }
 
 static void ble_start_scan(void) {
+  if (!scan_wanted()) {
+    return;
+  }
   s_search_started_us = esp_timer_get_time();
+  if (ble_gap_disc_active()) {
+    return; // The next round uses the rate that applies then.
+  }
   ESP_LOGI(TAG, "BLE scanning");
   start_scan_round();
 }
@@ -2525,16 +2695,27 @@ static void scan_check_cb(struct ble_npl_event *event) {
     restart_stuck("Connecting");
     return;
   }
-  if (s_handles.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-    s_connect_idle_checks = 0;
-    if (ble_gap_conn_find(s_handles.conn_handle, NULL) == BLE_HS_ENOTCONN) {
-      ESP_LOGW(TAG, "Camera link gone without a disconnect");
-      camera_link_closed();
-    } else if (s_discovery_reconnect_pending &&
-               now > s_disconnect_deadline_us) {
-      restart_stuck("Disconnecting");
+  unsigned max = max_cameras();
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    camera_t *cam = &s_cameras[i];
+    if (!camera_linked(cam)) {
+      continue;
     }
-    return;
+    if (ble_gap_conn_find(cam->handles.conn_handle, NULL) ==
+        BLE_HS_ENOTCONN) {
+      ESP_LOGW(TAG, "Camera link gone without a disconnect");
+      camera_link_closed(cam);
+      return;
+    }
+    if (cam->discovery_reconnect_pending) {
+      if (now > cam->disconnect_deadline_us) {
+        restart_stuck("Disconnecting");
+        return;
+      }
+    } else if (i >= max) {
+      ESP_LOGI(TAG, "Fewer cameras allowed now; disconnecting one");
+      reconnect_camera_discovery(cam);
+    }
   }
   if (connecting) {
     s_connect_idle_checks = 0;
@@ -2550,21 +2731,27 @@ static void scan_check_cb(struct ble_npl_event *event) {
     }
     return;
   }
-  if (s_connecting_camera &&
-      ++s_connect_idle_checks < CONNECT_IDLE_CHECKS_MAX) {
-    return;
-  }
-  ESP_LOGW(TAG, "No scan or camera connection active; restarting scan");
-  if (s_connecting_camera) {
+  if (s_connecting != NULL) {
+    if (++s_connect_idle_checks < CONNECT_IDLE_CHECKS_MAX) {
+      return;
+    }
     struct ble_gap_conn_desc desc;
-    if (ble_gap_conn_find_by_addr(&s_camera_addr, &desc) == 0) {
+    if (ble_gap_conn_find_by_addr(&s_connecting->addr, &desc) == 0) {
       close_untracked_link(&desc);
     }
   }
   s_connect_idle_checks = 0;
-  s_connecting_camera = false;
+  s_connecting = NULL;
+  if (!scan_wanted()) {
+    return;
+  }
+  bool searching_only = linked_cameras() == 0;
+  if (searching_only) {
+    ESP_LOGW(TAG, "No scan or camera connection active; restarting scan");
+  }
   ble_start_scan();
-  if (!ble_gap_disc_active() &&
+  // A restart would also end the link to a camera that works.
+  if (searching_only && !ble_gap_disc_active() &&
       ++s_scan_failed_checks >= SCAN_FAILED_CHECKS_MAX) {
     restart_stuck("Scanning");
   }
@@ -2650,13 +2837,17 @@ static void ble_host_task(void *param) {
 
 bool ble_client_init(const app_config_t *cfg) {
   s_cfg = cfg;
-  clear_link_state();
-  s_require_tz_dst = false;
+  s_connecting = NULL;
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    clear_link_state(&s_cameras[i]);
+    s_cameras[i].require_tz_dst = false;
+    s_cameras[i].disconnect_deadline_us = 0;
+  }
   s_tz_off_min = cfg ? cfg->tz_offset_min : 0;
   s_dst_off_min = cfg ? cfg->dst_offset_min : 0;
   s_connect_idle_checks = 0;
   s_connect_active_since_us = 0;
-  s_disconnect_deadline_us = 0;
+  s_link_changed_us = 0;
   s_scan_failed_checks = 0;
   s_scan_round_started_us = 0;
   s_restart_wanted = false;
@@ -2682,14 +2873,29 @@ bool ble_client_init(const app_config_t *cfg) {
       ESP_LOGE(TAG, "Location send initialization failed: %d", rc);
     }
   }
-  if (!s_setup_retry_initialized) {
-    int rc = ble_npl_callout_init(&s_setup_retry_callout,
-                                 nimble_port_get_dflt_eventq(),
-                                 camera_setup_retry_cb, NULL);
-    if (rc == 0) {
-      s_setup_retry_initialized = true;
-    } else {
-      ESP_LOGE(TAG, "Camera setup retry initialization failed: %d", rc);
+  bool setup_retry_initialized = true;
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    camera_t *cam = &s_cameras[i];
+    if (!cam->setup_retry_initialized) {
+      int rc = ble_npl_callout_init(&cam->setup_retry_callout,
+                                   nimble_port_get_dflt_eventq(),
+                                   camera_setup_retry_cb, cam);
+      if (rc == 0) {
+        cam->setup_retry_initialized = true;
+      } else {
+        ESP_LOGE(TAG, "Camera setup retry initialization failed: %d", rc);
+        setup_retry_initialized = false;
+      }
+    }
+    if (!cam->dsc_retry_initialized) {
+      int rc = ble_npl_callout_init(&cam->dsc_retry_callout,
+                                   nimble_port_get_dflt_eventq(), dsc_retry_cb,
+                                   cam);
+      if (rc == 0) {
+        cam->dsc_retry_initialized = true;
+      } else {
+        ESP_LOGW(TAG, "Descriptor retry initialization failed: %d", rc);
+      }
     }
   }
   if (!s_forget_callout_initialized) {
@@ -2714,10 +2920,11 @@ bool ble_client_init(const app_config_t *cfg) {
   }
   portENTER_CRITICAL(&s_client_lock);
   s_client.active = true;
-  s_client.pending = false;
   s_client.wakeup_pending = false;
   portEXIT_CRITICAL(&s_client_lock);
-  publish_camera_status(true);
+  for (size_t i = 0; i < CAMERAS_MAX; ++i) {
+    publish_camera_status(&s_cameras[i], true);
+  }
   ble_svc_gap_init();
   ble_svc_gatt_init();
   ble_store_config_init();
@@ -2735,20 +2942,9 @@ bool ble_client_init(const app_config_t *cfg) {
   ble_hs_cfg.sm_their_key_dist =
       BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
-  if (!s_dsc_retry_initialized) {
-    int rc = ble_npl_callout_init(&s_dsc_retry_callout,
-                                 nimble_port_get_dflt_eventq(),
-                                 dsc_retry_cb, NULL);
-    if (rc == 0) {
-      s_dsc_retry_initialized = true;
-    } else {
-      ESP_LOGW(TAG, "Descriptor retry initialization failed: %d", rc);
-    }
-  }
-
   nimble_port_freertos_init(ble_host_task);
   // Keep the host running even with a missing timer if retries are exhausted.
-  return s_location_callout_initialized && s_setup_retry_initialized &&
+  return s_location_callout_initialized && setup_retry_initialized &&
          s_scan_check_initialized;
 }
 

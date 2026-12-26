@@ -62,6 +62,7 @@ void config_set_defaults(app_config_t *cfg) {
   memset(cfg, 0, sizeof(*cfg));
   cfg->gps_interval_ms = 5000;
   cfg->max_gps_age_s = 300;
+  cfg->max_cameras = 1;
 }
 
 void config_validate(app_config_t *cfg) { (void)cfg; }
@@ -71,9 +72,23 @@ bool config_get_snapshot(const app_config_t *cfg, app_config_t *out) {
   return true;
 }
 
+// ---- Status of the first camera ----
+
+static bool ble_client_is_connected(void) {
+  return ble_client_camera_status(0) != BLE_CAMERA_OFF;
+}
+static bool ble_client_is_bonded(void) {
+  return ble_client_camera_status(0) >= BLE_CAMERA_WAIT;
+}
+static bool ble_client_is_accepting_location(void) {
+  return ble_client_camera_status(0) >= BLE_CAMERA_IDLE;
+}
+static bool ble_client_location_delivered(void) {
+  return ble_client_camera_status(0) == BLE_CAMERA_OK;
+}
+
 // ---- Fake host ----
 
-#define CONN 1 // The handle of the only link.
 static const ble_addr_t CAMERA = {0, {1, 2, 3, 4, 5, 6}};
 static const ble_addr_t STRANGER = {0, {9, 9, 9, 9, 9, 9}};
 // Company ID, device type, protocol version and model code of a Sony camera,
@@ -83,6 +98,77 @@ static const uint8_t SONY_ADV[] = {0x2D, 0x01, 0x03, 0x00, 0x64, 0x00,
 // As SONY_ADV, but the tag says that the pairing menu is open.
 static const uint8_t SONY_ADV_OPEN[] = {0x2D, 0x01, 0x03, 0x00, 0x64, 0x00,
                                         0x45, 0x31, 0x22, 0xEF, 0x00};
+
+// The send tests opt into a camera by setting its MTU. Other tests drive the
+// MTU callback by hand and leave discovery unanswered.
+enum {
+  LOC = 10, DD01 = 12, DD11 = 15, DD21 = 17, DD30 = 19, DD31 = 21,
+  REMOTE = 30, FF02 = 32,
+};
+
+typedef struct {
+  enum { SERVICE, CHARS, DESCRIPTORS, READ, WRITE } kind;
+  uint16_t handle;
+  union {
+    ble_gatt_disc_svc_fn *service;
+    ble_gatt_chr_fn *chr;
+    ble_gatt_dsc_fn *dsc;
+    ble_gatt_attr_fn *attr;
+  };
+  void *arg;
+  unsigned rounds;
+} request_t;
+
+typedef struct {
+  uint16_t mtu;
+  bool silent;
+  bool no_lock; // Older cameras have neither DD30 nor DD31.
+  bool no_remote;
+  int fail_remote, fail_dd01, fail_ff02, reject_ff02;
+  int remote_starts, dd01_starts, dd01_writes, ff02_writes, ff02_reads;
+  int all_services, all_chars;
+  int start_rc;
+  bool fail_mbuf;
+  int write_status; // Camera response to DD11.
+  int writes, long_writes, outstanding, peak, full, disconnects;
+  uint8_t last_second;
+  request_t queue[4]; // CONFIG_BT_NIMBLE_GATT_MAX_PROCS
+  size_t count;
+  struct ble_npl_callout reply;
+} fake_camera_t;
+
+// A link and the camera at its other end. The test and the events it delivers
+// refer to the selected one.
+typedef struct {
+  bool linked; // The host has a link to the peer.
+  bool terminating;
+  bool encrypted;
+  bool securing; // An encryption or pairing procedure is running.
+  ble_addr_t peer;
+  ble_gatt_mtu_fn *mtu_cb;
+  void *mtu_arg;
+  fake_camera_t camera;
+} link_t;
+static link_t s_links[2];
+static link_t *s_link = s_links;
+#define CONN ((uint16_t)(s_link - s_links + 1)) // The connection handle.
+#define s_camera (s_link->camera)
+
+static void restore_link(link_t **previous) { s_link = *previous; }
+
+static link_t *select_link(uint16_t conn_handle) {
+  link_t *previous = s_link;
+  if (conn_handle == 1 || conn_handle == 2) {
+    s_link = &s_links[conn_handle - 1];
+  }
+  return previous;
+}
+
+// Selects a link until the end of the block.
+#define ON_LINK(conn_handle)                                                   \
+  link_t *previous_link __attribute__((cleanup(restore_link))) =               \
+      select_link(conn_handle);                                                \
+  (void)previous_link
 
 static struct {
   bool fail_init;
@@ -94,11 +180,8 @@ static struct {
   int scan_rc;     // What ble_gap_disc() returns.
   bool connecting; // ble_gap_conn_active().
   int connect_rc;
-  bool linked;     // The host has a link to the peer.
   bool peripheral;
-  bool terminating;
   bool reset_pending;
-  ble_addr_t peer;
   ble_addr_t bonded[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
   int bonded_count;
   // The records with the key of each peer. NimBLE keeps them apart from its
@@ -109,12 +192,10 @@ static struct {
   int peer_key_rc;
   int delete_rc;
   int security_rc; // What ble_gap_security_initiate() returns, if not 0.
-  bool encrypted;  // The link is encrypted.
-  ble_gatt_mtu_fn *mtu_cb;
-  void *mtu_arg;
   int svc_rc; // What ble_gattc_disc_svc_by_uuid() returns.
   // Calls made by ble_client.c.
   int scans;
+  unsigned scan_pct; // Of the last scan round.
   int connects;
   int32_t connect_timeout_ms;
   bool default_params;
@@ -139,10 +220,10 @@ static void fill_conn_desc(struct ble_gap_conn_desc *desc) {
   memset(desc, 0, sizeof(*desc));
   desc->conn_handle = CONN;
   desc->role = s_host.peripheral ? BLE_GAP_ROLE_SLAVE : BLE_GAP_ROLE_MASTER;
-  desc->peer_ota_addr = s_host.peer;
-  desc->peer_id_addr = s_host.peer;
+  desc->peer_ota_addr = s_link->peer;
+  desc->peer_id_addr = s_link->peer;
   desc->peer_id_addr.type &= 1;
-  desc->sec_state.encrypted = s_host.encrypted;
+  desc->sec_state.encrypted = s_link->encrypted;
   for (int i = 0; i < s_host.bonded_count; ++i) {
     if (ble_addr_cmp(&s_host.bonded[i], &desc->peer_id_addr) == 0) {
       desc->sec_state.bonded = 1;
@@ -154,10 +235,10 @@ int ble_gap_disc(uint8_t own_addr_type, int32_t duration_ms,
                  const struct ble_gap_disc_params *params, ble_gap_event_fn *cb,
                  void *cb_arg) {
   (void)own_addr_type;
-  (void)params;
   (void)cb;
   (void)cb_arg;
   s_host.scans++;
+  s_host.scan_pct = 100U * params->window / params->itvl;
   if (s_host.scan_rc != 0) {
     return s_host.scan_rc;
   }
@@ -195,7 +276,12 @@ int ble_gap_connect(uint8_t own_addr_type, const ble_addr_t *peer_addr,
   (void)cb;
   (void)cb_arg;
   s_host.connects++;
-  s_host.peer = *peer_addr;
+  check("scan stopped before connecting", !s_host.scanning);
+  if (s_link->linked) {
+    s_link = &s_links[s_links[0].linked];
+    assert(!s_link->linked);
+  }
+  s_link->peer = *peer_addr;
   s_host.connecting = s_host.connect_rc == 0;
   return s_host.connect_rc;
 }
@@ -204,7 +290,8 @@ int ble_gap_conn_active(void) { return s_host.connecting; }
 
 int ble_gap_update_params(uint16_t conn_handle,
                           const struct ble_gap_upd_params *params) {
-  check("update on camera link", conn_handle == CONN && s_host.linked);
+  ON_LINK(conn_handle);
+  check("update on camera link", s_link->linked);
   s_host.interval_updates++;
   s_host.update = *params;
   return 0;
@@ -213,19 +300,21 @@ int ble_gap_update_params(uint16_t conn_handle,
 // As NimBLE: a link that was told to end is not told again.
 int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason) {
   (void)hci_reason;
+  ON_LINK(conn_handle);
   s_host.terminates++;
-  if (!s_host.linked || conn_handle != CONN) {
+  if (!s_link->linked) {
     return BLE_HS_ENOTCONN;
   }
-  if (s_host.terminating) {
+  if (s_link->terminating) {
     return BLE_HS_EALREADY;
   }
-  s_host.terminating = true;
+  s_link->terminating = true;
   return 0;
 }
 
 int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *out_desc) {
-  if (!s_host.linked || handle != CONN) {
+  ON_LINK(handle);
+  if (!s_link->linked) {
     return BLE_HS_ENOTCONN;
   }
   if (out_desc != NULL) {
@@ -236,27 +325,31 @@ int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *out_desc) {
 
 int ble_gap_conn_find_by_addr(const ble_addr_t *addr,
                               struct ble_gap_conn_desc *out_desc) {
-  if (!s_host.linked || memcmp(addr, &s_host.peer, sizeof(*addr)) != 0) {
-    return BLE_HS_ENOTCONN;
+  for (uint16_t handle = 1; handle <= 2; ++handle) {
+    ON_LINK(handle);
+    if (s_link->linked && memcmp(addr, &s_link->peer, sizeof(*addr)) == 0) {
+      return ble_gap_conn_find(handle, out_desc);
+    }
   }
-  if (out_desc != NULL) {
-    fill_conn_desc(out_desc);
-  }
-  return 0;
+  return BLE_HS_ENOTCONN;
 }
 
 // As NimBLE: encrypts with the key of the peer and pairs without one. Pairing
-// is refused when no bond slot is free.
+// is refused when no bond slot is free. Only one link at a time can do either.
 int ble_gap_security_initiate(uint16_t conn_handle) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   s_host.security_starts++;
+  if (s_links[0].securing + s_links[1].securing > s_link->securing) {
+    return BLE_HS_ENOMEM;
+  }
   if (s_host.security_rc != 0) {
     return s_host.security_rc;
   }
-  struct ble_store_key_sec key = {.peer_addr = s_host.peer};
+  struct ble_store_key_sec key = {.peer_addr = s_link->peer};
   key.peer_addr.type &= 1;
   struct ble_store_value_sec value;
   if (ble_store_read_peer_sec(&key, &value) == 0 && value.ltk_present) {
+    s_link->securing = true;
     return 0;
   }
   if (s_host.bonded_count >= MYNEWT_VAL(BLE_STORE_MAX_BONDS) ||
@@ -264,6 +357,7 @@ int ble_gap_security_initiate(uint16_t conn_handle) {
     return BLE_HS_ENOTSUP;
   }
   s_host.pairings++;
+  s_link->securing = true;
   return 0;
 }
 
@@ -349,44 +443,6 @@ int ble_hs_adv_parse_fields(struct ble_hs_adv_fields *fields,
   memcpy(fields, src, sizeof(*fields));
   return 0;
 }
-
-// The send tests opt into a camera by setting its MTU. Other tests drive the
-// MTU callback by hand and leave discovery unanswered.
-enum {
-  LOC = 10, DD01 = 12, DD11 = 15, DD21 = 17, DD30 = 19, DD31 = 21,
-  REMOTE = 30, FF02 = 32,
-};
-
-typedef struct {
-  enum { SERVICE, CHARS, DESCRIPTORS, READ, WRITE } kind;
-  uint16_t handle;
-  union {
-    ble_gatt_disc_svc_fn *service;
-    ble_gatt_chr_fn *chr;
-    ble_gatt_dsc_fn *dsc;
-    ble_gatt_attr_fn *attr;
-  };
-  void *arg;
-  unsigned rounds;
-} request_t;
-
-static struct {
-  uint16_t mtu;
-  bool silent;
-  bool no_lock; // Older cameras have neither DD30 nor DD31.
-  bool no_remote;
-  int fail_remote, fail_dd01, fail_ff02, reject_ff02;
-  int remote_starts, dd01_starts, dd01_writes, ff02_writes, ff02_reads;
-  int all_services, all_chars;
-  int start_rc;
-  bool fail_mbuf;
-  int write_status; // Camera response to DD11.
-  int writes, long_writes, outstanding, peak, full, disconnects;
-  uint8_t last_second;
-  request_t queue[4]; // CONFIG_BT_NIMBLE_GATT_MAX_PROCS
-  size_t count;
-  struct ble_npl_callout reply;
-} s_camera;
 
 static void link_lost(void);
 
@@ -485,7 +541,7 @@ static void finish_request(int status) {
 }
 
 static void camera_reply(struct ble_npl_event *event) {
-  (void)event;
+  ON_LINK((uint16_t)((link_t *)event->arg - s_links + 1));
   if (s_camera.silent) {
     finish_request(BLE_HS_ETIMEOUT);
     link_lost();
@@ -497,22 +553,22 @@ static void camera_reply(struct ble_npl_event *event) {
 
 int ble_gattc_exchange_mtu(uint16_t conn_handle, ble_gatt_mtu_fn *cb,
                            void *cb_arg) {
-  (void)conn_handle;
-  s_host.mtu_cb = cb;
-  s_host.mtu_arg = cb_arg;
+  ON_LINK(conn_handle);
+  s_link->mtu_cb = cb;
+  s_link->mtu_arg = cb_arg;
   return 0;
 }
 
 int ble_gattc_disc_all_svcs(uint16_t conn_handle, ble_gatt_disc_svc_fn *cb,
                             void *cb_arg) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   s_camera.all_services++;
   return enqueue((request_t){.kind = SERVICE, .service = cb, .arg = cb_arg});
 }
 
 int ble_gattc_disc_svc_by_uuid(uint16_t conn_handle, const ble_uuid_t *uuid,
                                ble_gatt_disc_svc_fn *cb, void *cb_arg) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   s_host.svc_discoveries++;
   if (s_host.svc_rc) {
     return s_host.svc_rc;
@@ -530,7 +586,7 @@ int ble_gattc_disc_svc_by_uuid(uint16_t conn_handle, const ble_uuid_t *uuid,
 int ble_gattc_disc_all_chrs(uint16_t conn_handle, uint16_t start_handle,
                             uint16_t end_handle, ble_gatt_chr_fn *cb,
                             void *cb_arg) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   assert(end_handle > start_handle);
   if (start_handle == 1 && end_handle == 0xFFFF) {
     s_camera.all_chars++;
@@ -542,7 +598,7 @@ int ble_gattc_disc_all_chrs(uint16_t conn_handle, uint16_t start_handle,
 int ble_gattc_disc_all_dscs(uint16_t conn_handle, uint16_t start_handle,
                             uint16_t end_handle, ble_gatt_dsc_fn *cb,
                             void *cb_arg) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   assert(end_handle > start_handle);
   if (start_handle == DD01 && ++s_camera.dd01_starts <= s_camera.fail_dd01) {
     return BLE_HS_ENOMEM;
@@ -553,7 +609,7 @@ int ble_gattc_disc_all_dscs(uint16_t conn_handle, uint16_t start_handle,
 
 int ble_gattc_read(uint16_t conn_handle, uint16_t attr_handle,
                    ble_gatt_attr_fn *cb, void *cb_arg) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   if (attr_handle == FF02 + 1) {
     s_camera.ff02_reads++;
   }
@@ -593,20 +649,20 @@ static int camera_write(uint16_t handle, const uint8_t *data, uint16_t len,
 int ble_gattc_write_flat(uint16_t conn_handle, uint16_t attr_handle,
                          const void *data, uint16_t data_len,
                          ble_gatt_attr_fn *cb, void *cb_arg) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   return camera_write(attr_handle, data, data_len, cb, cb_arg, false);
 }
 
 int ble_gattc_write_long(uint16_t conn_handle, uint16_t attr_handle,
                          uint16_t offset, struct os_mbuf *om,
                          ble_gatt_attr_fn *cb, void *cb_arg) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   assert(offset == 0);
   return camera_write(attr_handle, om->om_data, om->om_len, cb, cb_arg, true);
 }
 
 uint16_t ble_att_mtu(uint16_t conn_handle) {
-  (void)conn_handle;
+  ON_LINK(conn_handle);
   return s_camera.mtu ? s_camera.mtu : 256;
 }
 
@@ -662,11 +718,11 @@ int ble_npl_callout_init(struct ble_npl_callout *callout,
                          struct ble_npl_eventq *queue, ble_npl_event_fn *fn,
                          void *arg) {
   (void)queue;
-  (void)arg;
   if (s_host.fail_callouts) {
     return BLE_HS_ENOMEM;
   }
   callout->fn = fn;
+  callout->arg = arg;
   callout->armed = false;
   for (size_t i = 0; i < s_callout_count; ++i) {
     if (s_callouts[i] == callout) {
@@ -717,9 +773,10 @@ static void link_lost(void) {
   fill_conn_desc(&event.disconnect.conn);
   event.disconnect.reason = BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO);
   // As NimBLE: the link is gone before the application hears of it.
-  s_host.linked = false;
-  s_host.encrypted = false;
-  s_host.terminating = false;
+  s_link->linked = false;
+  s_link->encrypted = false;
+  s_link->terminating = false;
+  s_link->securing = false;
   deliver(&event);
 }
 
@@ -729,8 +786,11 @@ static void host_reset(void) {
   bool was_scanning = s_host.scanning;
   s_host.scanning = false;
   s_host.connecting = false;
-  if (s_host.linked) {
-    link_lost();
+  for (uint16_t handle = 1; handle <= 2; ++handle) {
+    ON_LINK(handle);
+    if (s_link->linked) {
+      link_lost();
+    }
   }
   if (was_scanning) {
     struct ble_gap_event event = {.type = BLE_GAP_EVENT_DISC_COMPLETE};
@@ -787,7 +847,8 @@ static void run_until(int64_t t) {
       deliver(&event);
     } else {
       next->armed = false;
-      next->fn(NULL);
+      struct ble_npl_event event = {.arg = next->arg};
+      next->fn(&event);
     }
   }
   if (!watchdog_restarts_before(t)) {
@@ -809,7 +870,8 @@ static void add_bond(const ble_addr_t *addr) {
 // Starts AlphaLoc anew, with the camera paired and the pairing window closed.
 static void boot(bool synced) {
   memset(&s_host, 0, sizeof(s_host));
-  memset(&s_camera, 0, sizeof(s_camera));
+  memset(s_links, 0, sizeof(s_links));
+  s_link = s_links;
   ble_client_set_focus_callback(NULL, NULL);
   s_host.synced = synced;
   add_bond(&CAMERA);
@@ -854,7 +916,7 @@ static bool camera_advert(void) {
 // The connection attempt succeeded.
 static void connected(void) {
   s_host.connecting = false;
-  s_host.linked = true;
+  s_link->linked = true;
   struct ble_gap_event event = {.type = BLE_GAP_EVENT_CONNECT};
   event.connect.conn_handle = CONN;
   deliver(&event);
@@ -873,7 +935,8 @@ static void encryption_result(int status) {
   struct ble_gap_event event = {.type = BLE_GAP_EVENT_ENC_CHANGE};
   event.enc_change.conn_handle = CONN;
   event.enc_change.status = status;
-  s_host.encrypted = status == 0; // As NimBLE: set before the event.
+  s_link->encrypted = status == 0; // As NimBLE: set before the event.
+  s_link->securing = false;
   deliver(&event);
 }
 
@@ -881,11 +944,11 @@ static void encryption_result(int status) {
 // services. Only the location tests answer discovery requests.
 static void mtu_answered(void) {
   struct ble_gatt_error ok = {.status = 0};
-  if (!s_host.mtu_cb) {
+  if (!s_link->mtu_cb) {
     check("MTU exchange started", false);
     return;
   }
-  s_host.mtu_cb(CONN, &ok, ble_att_mtu(CONN), s_host.mtu_arg);
+  s_link->mtu_cb(CONN, &ok, ble_att_mtu(CONN), s_link->mtu_arg);
 }
 
 // ---- Tests ----
@@ -975,12 +1038,12 @@ static void test_answer_from_old_link(void) {
   camera_advert();
   connected();
   encryption_result(0);
-  ble_gatt_mtu_fn *old_cb = s_host.mtu_cb;
-  void *old_arg = s_host.mtu_arg;
+  ble_gatt_mtu_fn *old_cb = s_link->mtu_cb;
+  void *old_arg = s_link->mtu_arg;
   assert(old_cb);
   link_lost();
 
-  s_host.mtu_cb = NULL;
+  s_link->mtu_cb = NULL;
   check("reconnect on the same handle", camera_advert());
   connected();
   encryption_result(0);
@@ -1265,11 +1328,11 @@ static void test_encryption_reported_but_off(void) {
   // Status 0, but the link is not encrypted.
   struct ble_gap_event event = {.type = BLE_GAP_EVENT_ENC_CHANGE};
   event.enc_change.conn_handle = CONN;
-  s_host.encrypted = false;
+  s_link->encrypted = false;
   deliver(&event);
   check("unencrypted link is not taken as paired", !ble_client_is_bonded());
   check("unencrypted link is ended", s_host.terminates == 1);
-  check("unencrypted link never starts discovery", s_host.mtu_cb == NULL);
+  check("unencrypted link never starts discovery", s_link->mtu_cb == NULL);
 }
 
 // NimBLE's bond store takes the all-zero address as "any peer".
@@ -1284,7 +1347,7 @@ static void test_all_zero_address(void) {
   check("valid camera accepted",
         advert(&CAMERA, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
   connected();
-  s_host.peer = ZERO; // The controller reports a wildcard during rebonding.
+  s_link->peer = ZERO; // The controller reports a wildcard during rebonding.
   encryption_result(BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING));
   check("all-zero address: no pairing deleted",
         s_host.bonded_count == 2 && s_host.peer_key_count == 2);
@@ -1386,7 +1449,7 @@ static void prepare_camera(uint16_t mtu) {
   boot(true);
   s_camera.mtu = mtu;
   check("camera reply timer",
-        ble_npl_callout_init(&s_camera.reply, NULL, camera_reply, NULL) == 0);
+        ble_npl_callout_init(&s_camera.reply, NULL, camera_reply, s_link) == 0);
   s_fix = (gps_fix_t){.valid = true, .time_valid = true,
                       .year = 2026, .month = 12, .day = 24};
   ble_client_set_focus_callback(send_fix, NULL);
@@ -1425,7 +1488,7 @@ static void test_mtu_unanswered(void) {
   camera_advert();
   connected();
   encryption_result(0);
-  check("MTU requested", s_host.mtu_cb != NULL);
+  check("MTU requested", s_link->mtu_cb != NULL);
   run_for(5 * SECOND);
   check("allow five seconds for MTU reply", !s_host.terminates);
   run_for(SECOND);
@@ -1433,11 +1496,11 @@ static void test_mtu_unanswered(void) {
   mtu_answered();
   check("late MTU reply ignored", !s_host.svc_discoveries);
   link_lost();
-  s_host.mtu_cb = NULL;
+  s_link->mtu_cb = NULL;
   check("reconnect after MTU timeout", camera_advert());
   connected();
   encryption_result(0);
-  check("skip MTU on retry", !s_host.mtu_cb && s_host.svc_discoveries == 1);
+  check("skip MTU on retry", !s_link->mtu_cb && s_host.svc_discoveries == 1);
   run_for(10 * SECOND);
   check("deliver with long writes", s_host.terminates == 1 &&
         s_camera.long_writes == 1 && ble_client_location_delivered());
@@ -1615,25 +1678,25 @@ static void test_service_change(uint16_t handle, bool indication) {
   uint8_t partial[] = {0x10, 0, 0x20, 0};
   uint8_t longer[] = {1, 0, 0xFF, 0xFF, 0};
   for (int i = 0; i < 10; ++i) {
-    if (!s_host.linked) {
+    if (!s_link->linked) {
       check("camera reconnects after service change", camera_advert());
       connected();
       encryption_result(0);
     }
     notify(handle, partial, sizeof(partial), indication);
-    check("partial service change keeps link", !s_host.terminating);
+    check("partial service change keeps link", !s_link->terminating);
     notify(handle, longer, sizeof(longer), indication);
-    check("matching prefix alone keeps link", !s_host.terminating);
+    check("matching prefix alone keeps link", !s_link->terminating);
     notify(handle, changed, sizeof(changed), indication);
-    if (s_host.terminating) {
+    if (s_link->terminating) {
       // A duplicate before disconnect must not use up the next retry.
       notify(handle, changed, sizeof(changed), indication);
       link_lost();
     }
   }
   check("keep third link despite repeated service changes",
-        s_host.connects == 3 && s_host.terminates == 2 && s_host.linked);
-  if (!s_host.linked) {
+        s_host.connects == 3 && s_host.terminates == 2 && s_link->linked);
+  if (!s_link->linked) {
     return;
   }
   mtu_answered();
@@ -1642,9 +1705,9 @@ static void test_service_change(uint16_t handle, bool indication) {
         ble_client_location_delivered());
   notify(DD01, changed, sizeof(changed), indication);
   notify(FF02, changed, sizeof(changed), indication);
-  check("Sony messages never trigger rediscovery", !s_host.terminating);
+  check("Sony messages never trigger rediscovery", !s_link->terminating);
   notify(handle, changed, sizeof(changed), indication);
-  check("accepted location resets service change count", s_host.terminating);
+  check("accepted location resets service change count", s_link->terminating);
 }
 
 static void test_service_change_per_camera(void) {
@@ -1658,7 +1721,7 @@ static void test_service_change_per_camera(void) {
     encryption_result(0);
     notify(3, changed, sizeof(changed), true);
     check("each camera has its own reconnect limit",
-          s_host.terminating == (i < 3));
+          s_link->terminating == (i < 3));
     link_lost();
   }
 }
@@ -1676,7 +1739,7 @@ static void test_interrupted_write(void) {
   run_for(10000);
   uint8_t changed[] = {1, 0, 0xFF, 0xFF};
   notify(3, changed, sizeof(changed), false);
-  check("service change ends link", s_host.terminating);
+  check("service change ends link", s_link->terminating);
   link_lost();
   connect_camera();
 
@@ -1941,8 +2004,8 @@ static void test_controller_dead(void) {
 // The camera does not answer the MTU request, so the client ends the link.
 static void force_reconnect(void) {
   struct ble_gatt_error error = {.status = BLE_HS_ETIMEOUT};
-  assert(s_host.mtu_cb);
-  s_host.mtu_cb(CONN, &error, 0, s_host.mtu_arg);
+  assert(s_link->mtu_cb);
+  s_link->mtu_cb(CONN, &error, 0, s_link->mtu_arg);
 }
 
 // The controller never reports the end of a connection attempt.
@@ -2016,7 +2079,7 @@ static void test_link_vanished(void) {
   boot(true);
   camera_advert();
   connected();
-  s_host.linked = false;
+  s_link->linked = false;
   run_for(10 * SECOND);
   check("vanished link noticed by the scan check",
         !ble_client_is_connected() && s_host.scanning);
@@ -2026,7 +2089,7 @@ static void test_link_vanished(void) {
   camera_advert();
   connected();
   encryption_result(0);
-  s_host.linked = false;
+  s_link->linked = false;
   force_reconnect();
   check("vanished link noticed when ending it",
         s_host.terminates == 1 && !ble_client_is_connected() &&
@@ -2069,7 +2132,7 @@ static void test_scan_round_stuck(void) {
 // A link is reported although no connection attempt is waiting for it.
 static void test_unexpected_link(void) {
   boot(true);
-  s_host.peer = CAMERA;
+  s_link->peer = CAMERA;
   connected();
   check("unexpected link closed",
         s_host.terminates == 1 && !ble_client_is_connected());
@@ -2087,7 +2150,7 @@ static void test_unreported_link(void) {
   boot(true);
   camera_advert();
   s_host.connecting = false;
-  s_host.linked = true;
+  s_link->linked = true;
   int scans = s_host.scans;
   run_for(61 * SECOND);
   check("unreported link closed",
@@ -2177,7 +2240,7 @@ static void test_link_vanished_while_ending(void) {
   connected();
   encryption_result(0);
   force_reconnect();
-  s_host.linked = false;
+  s_link->linked = false;
   run_for(5 * SECOND);
   check("vanished link noticed by the retry",
         s_host.terminates == 2 && !ble_client_is_connected());
@@ -2205,6 +2268,347 @@ static void test_scan_start_recovers(void) {
   s_host.scan_rc = 0;
   run_for(60 * SECOND);
   check("scanning continues", s_host.scanning && !s_restart_at_us);
+}
+
+// ---- Two cameras ----
+
+static bool camera_b_advert(void) {
+  return advert(&CAMERA_B, SONY_ADV, sizeof(SONY_ADV));
+}
+
+static ble_camera_status_t first_status(void) {
+  return ble_client_camera_status(0);
+}
+
+static ble_camera_status_t second_status(void) {
+  return ble_client_camera_status(1);
+}
+
+// The camera that was just selected gets a link and answers.
+static void answer_setup(void) {
+  s_camera.mtu = 256;
+  check("camera reply timer",
+        ble_npl_callout_init(&s_camera.reply, NULL, camera_reply, s_link) == 0);
+  connected();
+  encryption_result(0);
+  mtu_answered();
+}
+
+// Two paired cameras are allowed and the first one is connected.
+static void start_first_of_two(void) {
+  prepare_camera(256);
+  add_bond(&CAMERA_B);
+  s_cfg.max_cameras = 2;
+  connect_camera();
+}
+
+static void start_two_cameras(void) {
+  start_first_of_two();
+  check("second camera selected", camera_b_advert());
+  answer_setup();
+  run_for(2 * SECOND);
+  check("both cameras receive locations",
+        first_status() == BLE_CAMERA_OK && second_status() == BLE_CAMERA_OK);
+}
+
+static void test_one_camera_allowed(void) {
+  prepare_camera(256);
+  add_bond(&CAMERA_B);
+  connect_camera();
+  int scans = s_host.scans;
+  ble_client_set_pairing_window(true);
+  run_for(600 * SECOND);
+  check("no search with one camera allowed",
+        s_host.scans == scans && !s_host.scanning);
+  check("second camera not connected", !camera_b_advert());
+  check("no second status", second_status() == BLE_CAMERA_OFF);
+}
+
+static void test_second_camera(void) {
+  start_two_cameras();
+  check("no search with both connected", !s_host.scanning);
+  int scans = s_host.scans;
+  run_for(60 * SECOND);
+  check("no search while both stay", s_host.scans == scans);
+
+  int first = s_links[0].camera.writes;
+  int second = s_links[1].camera.writes;
+  s_fix.second = 7;
+  send_fix(NULL);
+  run_for(SECOND);
+  check("one position goes to both cameras",
+        s_links[0].camera.writes == first + 1 &&
+            s_links[1].camera.writes == second + 1 &&
+            s_links[0].camera.last_second == 7 &&
+            s_links[1].camera.last_second == 7);
+  for (uint16_t handle = 1; handle <= 2; ++handle) {
+    ON_LINK(handle);
+    first = s_links[0].camera.writes;
+    second = s_links[1].camera.writes;
+    focus();
+    run_for(SECOND);
+    check("focus on either camera updates both",
+          s_links[0].camera.writes == first + 1 &&
+              s_links[1].camera.writes == second + 1);
+  }
+  check("a third camera does not fit",
+        !advert(&CAMERA_C, SONY_ADV, sizeof(SONY_ADV)));
+}
+
+static void test_search_rate(void) {
+  prepare_camera(256);
+  add_bond(&CAMERA_B);
+  s_cfg.max_cameras = 2;
+  check("full rate without a camera", s_host.scan_pct == 90);
+  camera_advert();
+  connected();
+  check("low rate during setup", s_host.scanning && s_host.scan_pct == 10);
+  encryption_result(0);
+  mtu_answered();
+  run_for(8 * SECOND);
+  check("full rate after setup", s_host.scanning && s_host.scan_pct == 90);
+  run_for(30 * SECOND);
+  check("low rate after 30 s", s_host.scanning && s_host.scan_pct == 10);
+  check("connected camera is not connected again", !camera_advert());
+
+  for (int i = 0; i < 12 * 360; ++i) {
+    run_for(10 * SECOND);
+    send_fix(NULL);
+  }
+  check("12 h with one camera switched off",
+        s_host.scan_pct == 10 && first_status() == BLE_CAMERA_OK &&
+            !s_restart_at_us && !s_host.host_resets && !s_host.terminates);
+
+  link_lost();
+  run_for(4 * SECOND);
+  check("full rate once no camera is connected", s_host.scan_pct == 90);
+  check("camera selected again", camera_advert());
+  connected();
+  check("low rate during setup right after a lost link",
+        s_host.scanning && s_host.scan_pct == 10);
+}
+
+// All paired cameras are connected, so there is nothing to look for.
+static void test_no_needless_search(void) {
+  prepare_camera(256);
+  s_cfg.max_cameras = 2;
+  connect_camera();
+  run_for(10 * SECOND);
+  check("no search if no camera is missing", !s_host.scanning);
+  ble_client_set_pairing_window(true);
+  run_for(11 * SECOND);
+  check("search while the pairing window is open", s_host.scanning);
+  check("new camera connects next to the first", stranger_advert());
+  connected();
+  check("new camera pairs", s_host.pairings == 1 &&
+        second_status() == BLE_CAMERA_PAIR);
+  link_lost();
+  ble_client_set_pairing_window(false);
+  run_for(4 * SECOND);
+  check("search ends with the pairing window", !s_host.scanning);
+  check("first camera undisturbed", first_status() != BLE_CAMERA_OFF &&
+        s_host.terminates == 0);
+}
+
+static void test_one_of_two_lost(uint16_t handle) {
+  start_two_cameras();
+  ble_camera_status_t (*other)(void) = handle == 1 ? second_status
+                                                   : first_status;
+  ble_camera_status_t (*lost)(void) = handle == 1 ? first_status
+                                                  : second_status;
+  s_link = &s_links[handle - 1];
+  link_lost();
+  check("lost camera reported", lost() == BLE_CAMERA_OFF);
+  check("other camera keeps its link", other() == BLE_CAMERA_OK);
+  check("search for the lost camera", s_host.scanning && s_host.scan_pct == 90);
+  fake_camera_t *kept = &s_links[2 - handle].camera;
+  int before = kept->writes;
+  send_fix(NULL);
+  run_for(SECOND);
+  check("other camera still gets positions", kept->writes == before + 1);
+  check("lost camera selected again",
+        handle == 1 ? camera_advert() : camera_b_advert());
+  answer_setup();
+  run_for(2 * SECOND);
+  check("both work again", first_status() == BLE_CAMERA_OK &&
+        second_status() == BLE_CAMERA_OK && !s_host.scanning);
+}
+
+// One camera stops answering while a position is on its way.
+static void test_one_of_two_stalls(void) {
+  start_two_cameras();
+  s_links[0].camera.silent = true;
+  int before = s_links[1].camera.writes;
+  for (int i = 0; i < 5; ++i) {
+    send_fix(NULL);
+    run_for(5 * SECOND);
+  }
+  check("stalled camera does not hold up the other",
+        s_links[1].camera.writes == before + 5 &&
+            second_status() == BLE_CAMERA_OK);
+  check("stalled camera has one write outstanding",
+        s_links[0].camera.outstanding == 1);
+  check("stall is visible", first_status() == BLE_CAMERA_IDLE);
+
+  start_two_cameras();
+  s_links[1].camera.write_status = BLE_HS_ATT_ERR(0x9D);
+  send_fix(NULL);
+  run_for(SECOND);
+  check("refusal concerns one camera", first_status() == BLE_CAMERA_OK &&
+        second_status() == BLE_CAMERA_WAIT);
+}
+
+static void test_second_camera_unreachable(void) {
+  start_first_of_two();
+  run_for(40 * SECOND);
+  check("second camera seen", camera_b_advert());
+  run_for(10 * SECOND);
+  connect_failed(BLE_HS_ETIMEOUT);
+  check("failed attempt keeps the low rate",
+        s_host.scanning && s_host.scan_pct == 10);
+  check("no new attempt at once", !camera_b_advert());
+  run_for(15 * SECOND);
+  check("new attempt after 15 s", camera_b_advert());
+  connect_failed(BLE_HS_ETIMEOUT);
+
+  s_host.scanning = false;
+  s_host.scan_rc = BLE_HS_ECONTROLLER;
+  run_for(300 * SECOND);
+  check("failing search does not cost the first camera its link",
+        first_status() != BLE_CAMERA_OFF && !s_restart_at_us);
+}
+
+// The other camera lost its key and fails again every 15 s.
+static void test_second_camera_key_failure(void) {
+  start_first_of_two();
+  run_for(40 * SECOND);
+  for (int i = 0; i < 4; ++i) {
+    check("camera without key tried", camera_b_advert());
+    connected();
+    encryption_result(BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING));
+    link_lost();
+    s_link = &s_links[0];
+    run_for(4 * SECOND);
+    check("failed encryption keeps the low rate",
+          s_host.scanning && s_host.scan_pct == 10);
+    run_for(11 * SECOND);
+  }
+  send_fix(NULL);
+  run_for(SECOND);
+  check("first camera undisturbed", first_status() == BLE_CAMERA_OK &&
+        s_host.bonded_count == 2);
+}
+
+// NimBLE can encrypt or pair on one link at a time.
+static void test_security_busy(void) {
+  prepare_camera(256);
+  add_bond(&CAMERA_B);
+  s_cfg.max_cameras = 2;
+  camera_advert();
+  connected();
+  check("second camera seen during encryption", camera_b_advert());
+  connected();
+  link_t *second = s_link;
+  s_link = &s_links[0];
+  s_camera.mtu = 0;
+  encryption_result(0);
+  int starts = s_host.security_starts;
+  run_for(5 * SECOND);
+  check("security retried on the second link",
+        s_host.security_starts == starts + 1 && second->securing &&
+            !s_host.terminates);
+}
+
+// The first pairing is allowed at any time, but only for one camera.
+static void test_pair_one_at_a_time(void) {
+  boot(true);
+  s_cfg.max_cameras = 2;
+  s_host.bonded_count = 0;
+  s_host.peer_key_count = 0;
+  check("first camera pairs outside the window", stranger_advert());
+  connected();
+  check("pairing", s_host.pairings == 1);
+  run_for(SECOND);
+  check("no search during the first pairing", !s_host.scanning);
+  check("no second pairing outside the window",
+        !advert(&CAMERA_B, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+
+  boot(true);
+  s_cfg.max_cameras = 2;
+  s_host.bonded_count = 0;
+  s_host.peer_key_count = 0;
+  ble_client_set_pairing_window(true);
+  check("first camera", stranger_advert());
+  connected();
+  check("second new camera waits",
+        !advert(&CAMERA_B, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+  add_bond(&STRANGER);
+  encryption_result(0);
+  check("then it can pair",
+        advert(&CAMERA_B, SONY_ADV_OPEN, sizeof(SONY_ADV_OPEN)));
+}
+
+static void test_camera_count_changed(void) {
+  start_two_cameras();
+  s_cfg.max_cameras = 1;
+  run_for(11 * SECOND);
+  check("second camera told to disconnect",
+        s_links[1].terminating && !s_links[0].terminating);
+  s_link = &s_links[1];
+  link_lost();
+  run_for(60 * SECOND);
+  check("one camera left, no search", first_status() != BLE_CAMERA_OFF &&
+        second_status() == BLE_CAMERA_OFF && !s_host.scanning);
+  s_cfg.max_cameras = 2;
+  run_for(11 * SECOND);
+  check("search starts without a restart", s_host.scanning);
+  check("second camera connects again", camera_b_advert());
+}
+
+static void test_forget_two(void) {
+  start_two_cameras();
+  check("forget accepted", ble_client_forget_cameras());
+  run_for(SECOND);
+  check("both links told to end",
+        s_links[0].terminating && s_links[1].terminating);
+  check("no camera accepts positions", !ble_client_send_location(&s_fix));
+}
+
+static void test_reset_with_two(void) {
+  start_two_cameras();
+  host_reset();
+  check("reset ends both links", first_status() == BLE_CAMERA_OFF &&
+        second_status() == BLE_CAMERA_OFF && s_host.scanning);
+
+  start_two_cameras();
+  s_links[0].linked = false; // NimBLE dropped it without an event.
+  run_for(11 * SECOND);
+  check("vanished link noticed next to a good one",
+        first_status() == BLE_CAMERA_OFF && second_status() != BLE_CAMERA_OFF);
+}
+
+static void test_filter_lists(void) {
+  boot(true);
+  add_bond(&CAMERA_B);
+  strcpy(s_cfg.camera_mac_prefix, "03:03,06:05:04"); // Reversed in ble_addr_t.
+  check("MAC not in the list", !camera_b_advert());
+  check("second MAC in the list", camera_advert());
+
+  boot(true);
+  ble_client_set_pairing_window(true);
+  strcpy(s_cfg.camera_name_prefix, "ILCE-7, ZV-E1");
+  run_for(11 * SECOND);
+  const uint8_t other[] = "DSC-RX1";
+  const uint8_t name[] = "ZV-E1";
+  struct ble_hs_adv_fields fields = {
+      .mfg_data = SONY_ADV_OPEN, .mfg_data_len = sizeof(SONY_ADV_OPEN),
+      .name = other, .name_len = sizeof(other) - 1};
+  check("name not in the list",
+        !advert_report(&STRANGER, BLE_HCI_ADV_RPT_EVTYPE_ADV_IND, fields));
+  fields.name = name;
+  fields.name_len = sizeof(name) - 1;
+  check("second name in the list",
+        advert_report(&STRANGER, BLE_HCI_ADV_RPT_EVTYPE_ADV_IND, fields));
 }
 
 int main(void) {
@@ -2278,6 +2682,21 @@ int main(void) {
   test_no_false_restart();
   test_link_vanished_while_ending();
   test_scan_start_recovers();
+  test_one_camera_allowed();
+  test_second_camera();
+  test_search_rate();
+  test_no_needless_search();
+  test_one_of_two_lost(1);
+  test_one_of_two_lost(2);
+  test_one_of_two_stalls();
+  test_second_camera_unreachable();
+  test_second_camera_key_failure();
+  test_security_busy();
+  test_pair_one_at_a_time();
+  test_camera_count_changed();
+  test_forget_two();
+  test_reset_with_two();
+  test_filter_lists();
   printf(s_failures ? "%d FAILED\n" : "OK\n", s_failures);
   return s_failures != 0;
 }

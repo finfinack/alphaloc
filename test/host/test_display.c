@@ -149,6 +149,19 @@ int main(int argc, char **argv) {
     b.gps = (display_gps_t)(gps + 1);
     check_differs("gps", &a, &b);
   }
+  // Two cameras take turns on one line.
+  display_status_t two = widest;
+  two.two_cameras = true;
+  two.camera_2 = DISPLAY_CAMERA_PAIR;
+  check_shift("first of two cameras", &two);
+  check_differs("camera number", &widest, &two);
+  display_status_t second = two;
+  second.alternate = true;
+  check_shift("second of two cameras", &second);
+  check_differs("cameras take turns", &two, &second);
+  display_status_t second_off = second;
+  second_off.camera_2 = DISPLAY_CAMERA_OFF;
+  check_differs("second camera status", &second, &second_off);
   display_status_t wifi = widest;
   wifi.wifi_on = true;
   check_shift("wifi", &wifi);

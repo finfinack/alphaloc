@@ -95,28 +95,44 @@ int main(void) {
   run(&status, 10);
   check("bright after WiFi went off", true, false, 2);
 
+  run(&status, 300);
+  check("off before the second camera changes", false, false, 2);
+  status.two_cameras = true;
+  status.camera_2 = DISPLAY_CAMERA_OK;
+  run(&status, 1);
+  check("on when the second camera changes", true, false, 3);
+  // Taking turns on the display is not a change.
+  for (int i = 0; i < 400; ++i) {
+    status.alternate = !status.alternate;
+    run(&status, 1);
+  }
+  check("off while the cameras take turns", false, false, 3);
+  status.two_cameras = false;
+  run(&status, 10);
+  check("on for the setting", true, false, 4);
+
   // The panel loses power for a while.
   s_answers = false;
   s_lit = false;
   s_set_up = false;
   run(&status, 25);
-  int attempts = s_inits - 2;
+  int attempts = s_inits - 4;
   if (attempts < 2 || attempts > 3) {
     printf("FAIL %d attempts in 25 s\n", attempts);
     s_failures++;
   }
   s_answers = true;
   run(&status, 11);
-  check("recovers after a fault", true, false, 2 + attempts + 1);
+  check("recovers after a fault", true, false, 4 + attempts + 1);
   run(&status, 60);
-  check("dims after a fault", true, true, 2 + attempts + 1);
+  check("dims after a fault", true, true, 4 + attempts + 1);
 
   // One failed update is not a fault.
   s_answers = false;
   run(&status, 1);
   s_answers = true;
   run(&status, 5);
-  check("one failed update", true, true, 2 + attempts + 1);
+  check("one failed update", true, true, 4 + attempts + 1);
 
   // A button.
   int inits_before = s_inits;

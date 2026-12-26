@@ -32,3 +32,44 @@ bool mac_prefix_normalize(char prefix[MAC_PREFIX_LEN]) {
   memcpy(prefix, out, len + 1);
   return true;
 }
+
+bool mac_prefix_list_normalize(char list[MAC_PREFIX_LIST_LEN]) {
+  char out[MAC_PREFIX_LIST_LEN];
+  size_t out_len = 0;
+  const char *entry = list;
+  for (;;) {
+    entry += strspn(entry, " ");
+    size_t end = strcspn(entry, ",");
+    if (end > 0) {
+      char prefix[MAC_PREFIX_LEN];
+      if (end >= sizeof(prefix)) {
+        return false;
+      }
+      memcpy(prefix, entry, end);
+      prefix[end] = '\0';
+      if (!mac_prefix_normalize(prefix)) {
+        return false;
+      }
+      size_t len = strlen(prefix);
+      size_t comma = out_len > 0 ? 1 : 0;
+      if (out_len + comma + len >= sizeof(out)) {
+        return false;
+      }
+      if (comma) {
+        out[out_len++] = ',';
+      }
+      memcpy(out + out_len, prefix, len);
+      out_len += len;
+    }
+    if (entry[end] == '\0') {
+      break;
+    }
+    entry += end + 1;
+  }
+  if (out_len == 0 && list[0] != '\0') {
+    return false;
+  }
+  out[out_len] = '\0';
+  memcpy(list, out, out_len + 1);
+  return true;
+}

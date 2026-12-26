@@ -241,6 +241,29 @@ static bool battery_empty_at_start(void) {
 #endif
 
 #ifdef ALPHALOC_NEOPIXEL_PIN
+// Green if the camera receives locations, cyan if it accepts them but none was
+// sent recently, yellow if bonded but not accepting them, blue if connected
+// only, red if not connected.
+static void set_camera_led(ble_camera_status_t status) {
+  switch (status) {
+  case BLE_CAMERA_OK:
+    neopixel_set_rgb(0, 255, 0);
+    break;
+  case BLE_CAMERA_IDLE:
+    neopixel_set_rgb(0, 255, 255);
+    break;
+  case BLE_CAMERA_WAIT:
+    neopixel_set_rgb(255, 180, 0);
+    break;
+  case BLE_CAMERA_PAIR:
+    neopixel_set_rgb(0, 0, 255);
+    break;
+  default:
+    neopixel_set_rgb(255, 0, 0);
+    break;
+  }
+}
+
 static void status_led_task(void *arg) {
   const app_config_t *cfg = (const app_config_t *)arg;
   const uint8_t brightness = 8;
@@ -253,27 +276,19 @@ static void status_led_task(void *arg) {
   while (true) {
     TickType_t cycle_start = xTaskGetTickCount();
 
-    // Camera status: green if it receives locations, cyan if it accepts them
-    // but none was sent recently, yellow if bonded but not accepting them, blue
-    // if connected only, red if not connected.
-    bool camera_connected = ble_client_is_connected();
-    bool camera_bonded = ble_client_is_bonded();
-    if (camera_connected && camera_bonded) {
-      if (!ble_client_is_accepting_location()) {
-        neopixel_set_rgb(255, 180, 0);
-      } else if (!ble_client_location_delivered()) {
-        neopixel_set_rgb(0, 255, 255);
-      } else {
-        neopixel_set_rgb(0, 255, 0);
-      }
-    } else if (camera_connected) {
-      neopixel_set_rgb(0, 0, 255);
-    } else {
-      neopixel_set_rgb(255, 0, 0);
+    app_config_t cfg_snapshot;
+    if (!config_get_snapshot(cfg, &cfg_snapshot)) {
+      cfg_snapshot = *cfg;
+      config_validate(&cfg_snapshot);
     }
-    vTaskDelay(on_ms);
-    neopixel_set_rgb(0, 0, 0);
-    vTaskDelay(off_ms);
+
+    // One flash for each camera that can be connected.
+    for (unsigned i = 0; i < cfg_snapshot.max_cameras; ++i) {
+      set_camera_led(ble_client_camera_status(i));
+      vTaskDelay(on_ms);
+      neopixel_set_rgb(0, 0, 0);
+      vTaskDelay(off_ms);
+    }
 
     // GPS status: green if currently locked, yellow if the fix is weak or the
     // last position is still sent without a lock, red otherwise. Fake GPS
@@ -282,11 +297,6 @@ static void status_led_task(void *arg) {
     bool gps_ok = gps_get_status(&gps_status) && gps_status.has_lock;
     bool gps_held = false;
     if (!gps_ok) {
-      app_config_t cfg_snapshot;
-      if (!config_get_snapshot(cfg, &cfg_snapshot)) {
-        cfg_snapshot = *cfg;
-        config_validate(&cfg_snapshot);
-      }
       gps_fix_t fix;
       gps_held = get_location_for_send(&fix) &&
                  gps_fix_usable(&fix, esp_timer_get_time(),
@@ -347,21 +357,36 @@ static void status_led_task(void *arg) {
 #endif
 
 #if ALPHALOC_DISPLAY
+static display_camera_t display_camera(unsigned camera) {
+  switch (ble_client_camera_status(camera)) {
+  case BLE_CAMERA_OK:
+    return DISPLAY_CAMERA_OK;
+  case BLE_CAMERA_IDLE:
+    return DISPLAY_CAMERA_IDLE;
+  case BLE_CAMERA_WAIT:
+    return DISPLAY_CAMERA_WAIT;
+  case BLE_CAMERA_PAIR:
+    return DISPLAY_CAMERA_PAIR;
+  default:
+    return DISPLAY_CAMERA_OFF;
+  }
+}
+
 static void fill_display_status(const app_config_t *cfg,
                                 display_status_t *status) {
   memset(status, 0, sizeof(*status));
-
-  if (!ble_client_is_connected()) {
-    status->camera = DISPLAY_CAMERA_OFF;
-  } else if (!ble_client_is_bonded()) {
-    status->camera = DISPLAY_CAMERA_PAIR;
-  } else if (!ble_client_is_accepting_location()) {
-    status->camera = DISPLAY_CAMERA_WAIT;
-  } else if (!ble_client_location_delivered()) {
-    status->camera = DISPLAY_CAMERA_IDLE;
-  } else {
-    status->camera = DISPLAY_CAMERA_OK;
+  app_config_t cfg_snapshot;
+  if (!config_get_snapshot(cfg, &cfg_snapshot)) {
+    cfg_snapshot = *cfg;
+    config_validate(&cfg_snapshot);
   }
+
+  status->camera = display_camera(0);
+  status->two_cameras = cfg_snapshot.max_cameras > 1;
+  if (status->two_cameras) {
+    status->camera_2 = display_camera(1);
+  }
+  status->alternate = (esp_timer_get_time() / 5000000) % 2 != 0;
 
   gps_status_t gps_status;
   bool gps_lock = false;
@@ -381,11 +406,6 @@ static void fill_display_status(const app_config_t *cfg,
 
   gps_fix_t fix;
   if (get_location_for_send(&fix)) {
-    app_config_t cfg_snapshot;
-    if (!config_get_snapshot(cfg, &cfg_snapshot)) {
-      cfg_snapshot = *cfg;
-      config_validate(&cfg_snapshot);
-    }
     int64_t now = esp_timer_get_time();
     int64_t age_us = now - fix.last_fix_time_us;
     status->position_known = true;
@@ -409,14 +429,11 @@ static void fill_display_status(const app_config_t *cfg,
 #if ALPHALOC_WIFI_WEB
   status->wifi_on = atomic_load(&s_config_window_active);
   wifi_web_get_address(status->wifi_address, sizeof(status->wifi_address));
-  app_config_t wifi_cfg;
-  if (config_get_snapshot(cfg, &wifi_cfg) &&
-      wifi_web_password_needed(&wifi_cfg) &&
-      config_ap_pass_is_generated(&wifi_cfg)) {
-    strncpy(status->hotspot_pass, wifi_cfg.ap_pass,
+  if (wifi_web_password_needed(&cfg_snapshot) &&
+      config_ap_pass_is_generated(&cfg_snapshot)) {
+    strncpy(status->hotspot_pass, cfg_snapshot.ap_pass,
             sizeof(status->hotspot_pass) - 1);
   }
-  status->alternate = (esp_timer_get_time() / 5000000) % 2 != 0;
 #endif
 }
 

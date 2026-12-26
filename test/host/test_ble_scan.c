@@ -12,6 +12,10 @@ int main(void) {
     assert(mode->interval == (choices[i] == 30 ? 160 : 80));
     assert(mode->window * 100U == mode->interval * choices[i]);
   }
+  // The slow search for a second camera is not a choice.
+  assert(k_background_scan_mode.window * 100U ==
+         k_background_scan_mode.interval * 10U);
+  assert(!ble_scan_mode(k_background_scan_mode.percent));
   assert(!ble_scan_mode(0));
   assert(!ble_scan_mode(50));
   assert(!ble_scan_mode(99));

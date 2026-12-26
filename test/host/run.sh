@@ -27,12 +27,14 @@ run nmea_gsa src/nmea_gsa.c $t/test_nmea_gsa.c
 run nmea_gsv src/nmea_gsv.c $t/test_nmea_gsv.c
 run timezone src/timezone.c $t/test_timezone.c
 run mac_prefix src/mac_prefix.c $t/test_mac_prefix.c
+run prefix_list src/prefix_list.c $t/test_prefix_list.c
 run web_form src/web_form.c $t/test_web_form.c
 run config -I$t/stubs src/config.c src/timezone.c src/mac_prefix.c \
   $t/test_config.c
 run sony_adv src/sony_adv.c $t/test_sony_adv.c
 run ble_client -I$t/stubs src/ble_client.c src/sony_adv.c src/gps_parse.c \
   src/nmea_gsa.c src/nmea_gsv.c src/location_payload.c src/timezone.c \
+  src/prefix_list.c \
   $t/test_ble_client.c
 run ble_scan $t/test_ble_scan.c
 run location_payload src/location_payload.c $t/test_location_payload.c

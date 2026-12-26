@@ -10,4 +10,11 @@
 // not the start of a MAC address. Empty is valid.
 bool mac_prefix_normalize(char prefix[MAC_PREFIX_LEN]);
 
+#define MAC_PREFIX_LIST_LEN 64 // Three full addresses.
+
+// Rewrites a comma-separated list the same way, without spaces and empty
+// entries. Leaves it unchanged and returns false if an entry is not valid, there
+// are only commas, or the result is too long. Empty is valid.
+bool mac_prefix_list_normalize(char list[MAC_PREFIX_LIST_LEN]);
+
 #endif

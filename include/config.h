@@ -22,6 +22,7 @@
 #define CONFIG_WINDOW_MAX_S 3600U
 #define DISPLAY_OFF_MAX_S 3600U
 #define TRACK_DAYS_MAX 90U
+#define CAMERAS_MAX 2U // That can be connected at the same time.
 
 typedef struct
 {
@@ -32,8 +33,10 @@ typedef struct
   bool track_log;         // Needs a hotspot password, see wifi_web.c.
   uint8_t scan_pct;       // Bluetooth scan duty cycle while looking for a camera.
   uint32_t track_days;    // Older points are deleted.
-  char camera_name_prefix[CONFIG_STR_MAX_32];
-  char camera_mac_prefix[MAC_PREFIX_LEN];
+  uint8_t max_cameras;    // Connected at the same time, 1 to CAMERAS_MAX.
+  // Comma-separated, see prefix_list.h.
+  char camera_name_prefix[CONFIG_STR_MAX_64];
+  char camera_mac_prefix[MAC_PREFIX_LIST_LEN];
   char tz_rule[CONFIG_STR_MAX_64]; // See timezone.h; empty uses the offsets.
   int16_t tz_offset_min;
   int16_t dst_offset_min;

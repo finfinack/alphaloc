@@ -226,6 +226,7 @@ static void test_first_start(void) {
   CHECK(s_cfg.config_window_s == 300);
   CHECK(s_cfg.display_off_s == 30);
   CHECK(s_cfg.scan_pct == BLE_SCAN_DEFAULT_PCT);
+  CHECK(s_cfg.max_cameras == 1);
   CHECK(!s_cfg.track_log);
   CHECK(s_cfg.track_days == 7);
   CHECK(s_cfg.wifi_ssid[0] == '\0'); // No network: the hotspot starts.
@@ -308,6 +309,13 @@ static void test_validate_numbers(void) {
     config_validate(&cfg);
     CHECK(cfg.scan_pct == k_scan[i][1]);
   }
+  static const uint8_t k_cameras[][2] = {{0, 1}, {1, 1}, {2, 2}, {3, 1}};
+  for (size_t i = 0; i < sizeof(k_cameras) / sizeof(k_cameras[0]); ++i) {
+    config_set_defaults(&cfg);
+    cfg.max_cameras = k_cameras[i][0];
+    config_validate(&cfg);
+    CHECK(cfg.max_cameras == k_cameras[i][1]);
+  }
   config_validate(NULL); // Must not crash.
 }
 
@@ -375,13 +383,14 @@ static void test_save_and_load(void) {
   next.config_window_s = 120;
   next.display_off_s = 0;
   next.scan_pct = 30;
+  next.max_cameras = 2;
   next.track_log = true;
   next.track_days = 90;
   next.tz_offset_min = -300;
   next.dst_offset_min = 60;
   strcpy(next.tz_rule, "EST5EDT,M3.2.0,M11.1.0");
-  strcpy(next.camera_name_prefix, "ILCE-7");
-  strcpy(next.camera_mac_prefix, "aa:bb");
+  strcpy(next.camera_name_prefix, "ILCE-7, ZV-E1");
+  strcpy(next.camera_mac_prefix, "aa:bb, ccdd");
   // The longest WiFi name has 32 bytes.
   _Static_assert(sizeof(next.wifi_ssid) == 33 && sizeof(next.ap_ssid) == 33,
                  "SSID buffers must fit 32 bytes and a terminator");
@@ -391,7 +400,7 @@ static void test_save_and_load(void) {
   strcpy(next.ap_pass, "hotspot password");
   CHECK(config_apply(&s_cfg, &next));
   CHECK(!any_mutex_held());
-  CHECK(strcmp(s_cfg.camera_mac_prefix, "AA:BB") == 0); // Applied validated.
+  CHECK(strcmp(s_cfg.camera_mac_prefix, "AA:BB,CC:DD") == 0); // Applied validated.
 
   app_config_t loaded;
   CHECK(config_load(&loaded));
@@ -400,13 +409,14 @@ static void test_save_and_load(void) {
   CHECK(loaded.config_window_s == 120);
   CHECK(loaded.display_off_s == 0);
   CHECK(loaded.scan_pct == 30);
+  CHECK(loaded.max_cameras == 2);
   CHECK(loaded.track_log);
   CHECK(loaded.track_days == 90);
   CHECK(loaded.tz_offset_min == -300);
   CHECK(loaded.dst_offset_min == 60);
   CHECK(strcmp(loaded.tz_rule, "EST5EDT,M3.2.0,M11.1.0") == 0);
-  CHECK(strcmp(loaded.camera_name_prefix, "ILCE-7") == 0);
-  CHECK(strcmp(loaded.camera_mac_prefix, "AA:BB") == 0);
+  CHECK(strcmp(loaded.camera_name_prefix, "ILCE-7, ZV-E1") == 0);
+  CHECK(strcmp(loaded.camera_mac_prefix, "AA:BB,CC:DD") == 0);
   CHECK(strcmp(loaded.wifi_ssid, "12345678901234567890123456789012") == 0);
   CHECK(strcmp(loaded.wifi_pass, "network password") == 0);
   CHECK(strcmp(loaded.ap_ssid, "abcdefghijklmnopqrstuvwxyzABCDEF") == 0);
